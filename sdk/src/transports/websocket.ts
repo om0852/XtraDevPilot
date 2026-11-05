@@ -1,4 +1,7 @@
 import WebSocket from 'ws';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { BaseTransport } from './base.js';
 import { Logger } from '../utils/logger.js';
 import { ConnectionError, DevPilotError, TimeoutError } from '../errors/index.js';
@@ -39,11 +42,25 @@ export class WebSocketTransport extends BaseTransport {
     'download_sources': 'DOWNLOAD_SOURCES'
   };
 
-  constructor(logger: Logger, host: string = '127.0.0.1', port: number = 42819, timeoutMs: number = 10000) {
+  private token: string;
+
+  constructor(logger: Logger, host: string = '127.0.0.1', port: number = 42819, timeoutMs: number = 10000, token?: string) {
     super(logger);
     this.host = host;
     this.port = port;
     this.timeoutMs = timeoutMs;
+    this.token = token || WebSocketTransport.readBridgeToken();
+  }
+
+  // The bridge only relays commands from clients holding its pairing token,
+  // which it writes to ~/.xtradevpilot/bridge-token (or takes from XTRADEVPILOT_TOKEN).
+  private static readBridgeToken(): string {
+    if (process.env.XTRADEVPILOT_TOKEN) return process.env.XTRADEVPILOT_TOKEN;
+    try {
+      return fs.readFileSync(path.join(os.homedir(), '.xtradevpilot', 'bridge-token'), 'utf8').trim();
+    } catch {
+      return '';
+    }
   }
 
   public async connect(): Promise<void> {
@@ -51,10 +68,13 @@ export class WebSocketTransport extends BaseTransport {
 
     const url = `ws://${this.host}:${this.port}`;
     this.logger.debug(`Connecting directly via WebSocket to: ${url}`);
+    if (!this.token) {
+      this.logger.warn('No bridge pairing token found; start the xtradevpilot MCP server once or set XTRADEVPILOT_TOKEN.');
+    }
 
     return new Promise((resolve, reject) => {
       try {
-        this.ws = new WebSocket(url);
+        this.ws = new WebSocket(this.token ? `${url}/?token=${encodeURIComponent(this.token)}` : url);
 
         const connectionTimeout = setTimeout(() => {
           if (this.ws && this.ws.readyState !== WebSocket.OPEN) {

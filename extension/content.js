@@ -2218,29 +2218,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.action === 'EXECUTE_SCRIPT') {
-    const execId = 'exec_' + Math.random().toString(36).substring(2, 9);
-    const timeout = setTimeout(() => {
-      window.removeEventListener('message', handleResult);
-      sendResponse({ error: 'Timeout waiting for script execution to complete (10000ms)' });
-    }, 10000);
-
-    const handleResult = (event) => {
-      if (event.source !== window || !event.data || event.data.type !== 'DEVPILOT_EXEC_RESULT' || event.data.execId !== execId) return;
-      clearTimeout(timeout);
-      window.removeEventListener('message', handleResult);
-      if (event.data.error) {
-        sendResponse({ error: event.data.error });
-      } else {
-        sendResponse({ result: event.data.result });
-      }
-    };
-
-    window.addEventListener('message', handleResult);
-    window.postMessage({ type: 'DEVPILOT_EXEC_SCRIPT', execId, script: request.script }, '*');
-    return true;
-  }
-
   if (request.action === 'SCROLL_PAGE') {
     try {
       let target = window;

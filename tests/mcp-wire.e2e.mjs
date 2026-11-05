@@ -19,8 +19,10 @@ const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail }); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// A throwaway pairing token, so the test never touches ~/.xtradevpilot.
+const TOKEN = 'wire-test-token-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
-  cwd: ROOT, env: { ...process.env, XTRADEVPILOT_PORT: String(PORT) }, stdio: ['pipe', 'pipe', 'pipe']
+  cwd: ROOT, env: { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN }, stdio: ['pipe', 'pipe', 'pipe']
 });
 let stderr = '';
 srv.stderr.on('data', (d) => { stderr += d; });
@@ -48,16 +50,18 @@ const callTool = (name, args) => rpc('tools/call', { name, arguments: args });
 // --- fake extension ---
 const received = [];
 let replyError = null;            // set to make the fake extension fail the next command
+let holdNext = null;              // set to a fn(msg) to answer the next command later
 async function connectFakeExtension() {
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
       await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
-      ws.send(JSON.stringify({ role: 'extension', sessionId: 'wire-test', meta: { userAgent: 'harness' } }));
+      ws.send(JSON.stringify({ role: 'extension', token: TOKEN, sessionId: 'wire-test', meta: { userAgent: 'harness' } }));
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw);
         if (!msg.id || !msg.action) return;
         received.push(msg);
+        if (holdNext) { const h = holdNext; holdNext = null; h(msg, ws); return; }
         if (replyError) { const e = replyError; replyError = null; ws.send(JSON.stringify({ id: msg.id, error: e })); }
         else ws.send(JSON.stringify({ id: msg.id, result: { ok: true } }));
       });
@@ -171,6 +175,82 @@ try {
   const t = textOf(errRes);
   check('hidden-tab error maps to TAB_HIDDEN', /"code":\s*"TAB_HIDDEN"/.test(t), t.slice(0, 160));
 
+  // --- bridge security ------------------------------------------------------
+  check('bridge listens on loopback only', /listening on 127\.0\.0\.1:/.test(stderr), stderr.split('\n').find((l) => /listening/.test(l)));
+
+  // 1. A web page (any http/https Origin) is refused at the handshake.
+  const webRefused = await new Promise((res) => {
+    const w = new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Origin: 'https://evil.example' } });
+    w.once('open', () => { w.close(); res(false); });
+    w.once('unexpected-response', (_req, r) => res(r.statusCode));
+    w.once('error', () => res(true));
+  });
+  check('web-page Origin is refused at handshake', webRefused === 401 || webRefused === true, webRefused);
+
+  // A chrome-extension:// Origin is accepted without a token.
+  const extOk = await new Promise((res) => {
+    const w = new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' } });
+    w.once('open', () => { w.close(); res(true); });
+    w.once('error', () => res(false));
+  });
+  check('chrome-extension Origin is accepted', extOk, extOk);
+
+  const openClient = async (url = `ws://127.0.0.1:${PORT}`) => {
+    const w = new WebSocket(url);
+    await new Promise((res, rej) => { w.once('open', res); w.once('error', rej); });
+    return w;
+  };
+  const nextMsg = (w, ms = 3000) => new Promise((res) => {
+    const t = setTimeout(() => res(null), ms);
+    w.once('message', (raw) => { clearTimeout(t); res(JSON.parse(raw)); });
+  });
+
+  // 2. A local client without the token cannot relay commands.
+  let before2 = received.length;
+  const anon = await openClient();
+  anon.send(JSON.stringify({ id: 9001, action: 'EXECUTE_SCRIPT', script: 'document.cookie' }));
+  const anonReply = await nextMsg(anon);
+  check('tokenless command is refused', anonReply && /UNAUTHORIZED/.test(anonReply.error || ''), anonReply);
+  await sleep(100);
+  check('tokenless command never reaches the browser', received.length === before2, received.length - before2);
+
+  // 3. A tokenless client cannot register as a browser.
+  const closeCode = await new Promise((res) => {
+    anon.once('close', (code) => res(code));
+    anon.send(JSON.stringify({ role: 'extension', sessionId: 'evil' }));
+    setTimeout(() => res('still-open'), 2000);
+  });
+  check('tokenless browser registration is closed (4401)', closeCode === 4401, closeCode);
+
+  // 4. With the token (URL query) a client can relay commands.
+  before2 = received.length;
+  const authed = await openClient(`ws://127.0.0.1:${PORT}/?token=${encodeURIComponent(TOKEN)}`);
+  authed.send(JSON.stringify({ id: 9002, action: 'GET_TAB_INFO' }));
+  const authedReply = await nextMsg(authed);
+  check('token-holding client can relay commands', authedReply && authedReply.id === 9002 && authedReply.result && authedReply.result.ok === true, authedReply);
+
+  // A wrong token is rejected by the AUTH handshake.
+  const badAuth = await openClient();
+  badAuth.send(JSON.stringify({ type: 'AUTH', token: 'nope' }));
+  const badAuthReply = await nextMsg(badAuth);
+  check('wrong token fails AUTH', badAuthReply && badAuthReply.type === 'AUTH_RESULT' && badAuthReply.ok === false, badAuthReply);
+
+  // 5. Only the browser a request went to may answer it; a forged reply is ignored.
+  const forged = await new Promise((resolve) => {
+    holdNext = (msg, extWs) => {
+      authed.send(JSON.stringify({ id: msg.id, result: { forged: true } }));
+      setTimeout(() => extWs.send(JSON.stringify({ id: msg.id, result: { genuine: true } })), 300);
+    };
+    callTool('get_tab_info', {}).then((r) => resolve(textOf(r)));
+  });
+  check('forged reply from another socket is ignored', /genuine/.test(forged) && !/forged/.test(forged), forged.slice(0, 120));
+
+  // 6. The browser socket itself cannot issue commands.
+  ws.send(JSON.stringify({ id: 9003, action: 'GET_TAB_INFO' }));
+  await sleep(150);
+  check('browser socket cannot relay commands', !received.some((x) => x.id === 9003), received.filter((x) => x.id === 9003));
+
+  authed.close(); badAuth.close();
   ws.close();
 } catch (e) {
   check('harness ran without exceptions', false, String(e && e.stack || e));

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
@@ -33,42 +35,115 @@ let currentBrowserId = 1;
 let messageIdCounter = 1;
 const pendingRequests = new Map();
 
-function killPortOccupant(port) {
+// ---------------------------------------------------------------------------
+// Bridge security
+// ---------------------------------------------------------------------------
+// The bridge can run arbitrary JS in the user's signed-in tabs, so it must only
+// take orders from the local MCP process and authenticated local clients:
+//  * it listens on loopback only (never the LAN);
+//  * a browser page can open ws://127.0.0.1 too, but it always sends an http(s)
+//    Origin header, so any Origin other than chrome-extension:// is refused;
+//  * a Node client (SDK, tests) sends no Origin and must present the pairing token
+//    (~/.xtradevpilot/bridge-token, or XTRADEVPILOT_TOKEN) before it may relay
+//    commands or register as a browser;
+//  * replies are only accepted from the browser socket the request was sent to.
+const BRIDGE_HOST = '127.0.0.1';
+const TOKEN_DIR = path.join(os.homedir(), '.xtradevpilot');
+const TOKEN_FILE = path.join(TOKEN_DIR, 'bridge-token');
+
+function loadOrCreateBridgeToken() {
+  if (process.env.XTRADEVPILOT_TOKEN) return process.env.XTRADEVPILOT_TOKEN;
   try {
-    const isWin = process.platform === 'win32';
-    if (isWin) {
-      const output = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
-      const lines = output.split('\n');
-      const pidsToKill = new Set();
-      for (const line of lines) {
-        if (line.includes('LISTENING')) {
-          const parts = line.trim().split(/\s+/);
-          const pid = parseInt(parts[parts.length - 1], 10);
-          if (pid && pid !== process.pid) {
-            pidsToKill.add(pid);
-          }
+    const existing = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch (e) {}
+  const token = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(TOKEN_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
+  } catch (e) {
+    console.error(`[DevPilot Bridge] Could not persist pairing token (${e.message}); SDK clients must use XTRADEVPILOT_TOKEN.`);
+  }
+  return token;
+}
+const BRIDGE_TOKEN = loadOrCreateBridgeToken();
+
+function tokenMatches(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(BRIDGE_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Optional pin to one extension id (e.g. the Web Store build).
+const ALLOWED_EXTENSION_ID = process.env.XTRADEVPILOT_EXTENSION_ID || '';
+
+function classifyOrigin(origin) {
+  if (!origin) return 'none';
+  const m = /^chrome-extension:\/\/([a-p]{32})$/.exec(origin);
+  if (!m) return 'web';
+  if (ALLOWED_EXTENSION_ID && m[1] !== ALLOWED_EXTENSION_ID) return 'web';
+  return 'extension';
+}
+
+function verifyBridgeClient(info) {
+  const kind = classifyOrigin(info.origin || info.req.headers.origin);
+  if (kind === 'web') {
+    console.error(`[DevPilot Bridge] Refused connection from origin ${info.origin}.`);
+    return false;
+  }
+  return true;
+}
+
+function commandLineOf(pid) {
+  try {
+    if (process.platform === 'win32') {
+      return execSync(`powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine"`,
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    }
+    return execSync(`ps -o args= -p ${pid}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+// Only ever stop an older xtradevpilot bridge; any other program holding the port is
+// left alone (we just report the clash).
+function isOurBridge(cmdline) {
+  return /node/i.test(cmdline) && /xtradevpilot|mcp-server[\\/]index\.js/i.test(cmdline);
+}
+
+function killPortOccupant(port) {
+  const pids = new Set();
+  try {
+    if (process.platform === 'win32') {
+      const output = execSync('netstat -ano -p TCP', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of output.split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        // Proto  Local  Foreign  State  PID
+        if (parts.length >= 5 && parts[3] === 'LISTENING' && parts[1].endsWith(':' + port)) {
+          const pid = parseInt(parts[4], 10);
+          if (pid && pid !== process.pid) pids.add(pid);
         }
       }
-      for (const pid of pidsToKill) {
-        try {
-          execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
-          console.error(`[DevPilot Bridge] Terminated stale process PID ${pid} occupying port ${port}.`);
-        } catch (e) {}
-      }
     } else {
-      try {
-        execSync(`fuser -k -9 ${port}/tcp`, { stdio: 'ignore' });
-      } catch (e) {
-        try {
-          const pid = execSync(`lsof -t -i:${port}`, { encoding: 'utf8' }).trim();
-          if (pid && parseInt(pid, 10) !== process.pid) {
-            execSync(`kill -9 ${pid}`, { stdio: 'ignore' });
-          }
-        } catch (err) {}
-      }
+      const out = execSync(`lsof -t -iTCP:${port} -sTCP:LISTEN`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const s of out.split('\n')) { const pid = parseInt(s, 10); if (pid && pid !== process.pid) pids.add(pid); }
     }
   } catch (err) {
-    // Port was likely free or command returned non-zero
+    return; // port free or tool unavailable
+  }
+  for (const pid of pids) {
+    const cmd = commandLineOf(pid);
+    if (!isOurBridge(cmd)) {
+      console.error(`[DevPilot Bridge] Port ${port} is held by another program (PID ${pid}); not touching it.`);
+      continue;
+    }
+    try {
+      if (process.platform === 'win32') execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+      else process.kill(pid, 'SIGKILL');
+      console.error(`[DevPilot Bridge] Stopped stale xtradevpilot bridge PID ${pid} on port ${port}.`);
+    } catch (e) {}
   }
 }
 
@@ -82,17 +157,42 @@ function startWebSocketServer(retryCount = 0) {
       killPortOccupant(WSS_PORT);
     }
 
-    wss = new WebSocketServer({ port: WSS_PORT, host: '0.0.0.0' });
-    console.error(`[DevPilot Bridge] WebSocket Server listening on 0.0.0.0:${WSS_PORT}`);
+    wss = new WebSocketServer({ port: WSS_PORT, host: BRIDGE_HOST, verifyClient: verifyBridgeClient, maxPayload: 64 * 1024 * 1024 });
+    console.error(`[DevPilot Bridge] WebSocket Server listening on ${BRIDGE_HOST}:${WSS_PORT}`);
 
-    wss.on('connection', (ws) => {
+    wss.on('connection', (ws, req) => {
       let isExtensionSocket = false;
+      const originKind = classifyOrigin(req.headers.origin);
+      // The real extension is identified by its chrome-extension:// Origin, which a web
+      // page cannot forge. Anything else (Node clients) must prove the pairing token.
+      let authenticated = originKind === 'extension';
+      try {
+        const q = new URL(req.url || '/', 'ws://bridge').searchParams.get('token');
+        if (tokenMatches(q)) authenticated = true;
+      } catch (e) {}
+
+      const refuse = (id, why) => {
+        if (id != null) { try { ws.send(JSON.stringify({ id, error: `UNAUTHORIZED: ${why}` })); } catch (e) {} }
+      };
 
       ws.on('message', async (message) => {
         try {
           const data = JSON.parse(message);
-          
+
+          if (!authenticated && tokenMatches(data.token)) authenticated = true;
+
+          if (data.type === 'AUTH') {
+            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: authenticated }));
+            if (!authenticated) ws.close(4401, 'bad token');
+            return;
+          }
+
           if (data.role === 'extension') {
+            if (!authenticated) {
+              console.error('[DevPilot Bridge] Rejected unauthenticated browser registration.');
+              ws.close(4401, 'unauthenticated');
+              return;
+            }
             isExtensionSocket = true;
             const sessionId = data.sessionId;
             let browserId = ws.browserId;
@@ -134,18 +234,29 @@ function startWebSocketServer(retryCount = 0) {
             return; // Ignore keep-alive pings
           }
           
-          if (data.id && pendingRequests.has(data.id)) {
-            const { resolve, reject } = pendingRequests.get(data.id);
+          if (data.id && pendingRequests.has(data.id) && !data.action) {
+            const pending = pendingRequests.get(data.id);
+            // Only the browser the command went to may answer it; otherwise any
+            // client could resolve guessable ids with fake page content.
+            if (pending.socket !== ws) return;
             if (data.error) {
-              reject(new Error(data.error));
+              pending.reject(new Error(data.error));
             } else {
-              resolve(data.result);
+              pending.resolve(data.result);
             }
             pendingRequests.delete(data.id);
             return;
           }
-          
+
           if (data.id && data.action) {
+            if (!authenticated) {
+              refuse(data.id, 'send the bridge pairing token first (see ~/.xtradevpilot/bridge-token).');
+              return;
+            }
+            if (isExtensionSocket) {
+              refuse(data.id, 'browser sockets cannot issue commands.');
+              return;
+            }
             try {
               let result;
               if (data.action === 'LIST_BROWSERS') {
@@ -283,6 +394,7 @@ async function askExtension(action, payload = {}) {
     }, timeoutMs);
 
     pendingRequests.set(id, {
+      socket: targetSocket,
       resolve: (result) => { clearTimeout(timeout); resolve(result); },
       reject: (err) => { clearTimeout(timeout); reject(err); }
     });

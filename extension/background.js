@@ -616,9 +616,49 @@ async function handleAction(action, payload = {}) {
 // Runs page JS. Fast path = MAIN-world injection (content/injected.js). If the page's
 // Content-Security-Policy blocks eval there, transparently fall back to the Chrome
 // DevTools Protocol, which evaluates in the page context and is not subject to CSP.
+// The MAIN-world run goes through chrome.scripting, so the result comes straight back
+// over the extension's own channel. (The old route posted the script and its result
+// through window.postMessage, where the page could read it and forge the answer.)
+async function executeInMainWorld(payload) {
+  const tab = await resolveTargetTab(payload);
+  if (tab.url && /^(chrome|edge|about|devtools):/i.test(tab.url)) {
+    throw new Error('Cannot run scripts on browser-internal pages.');
+  }
+  const [injection] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id, frameIds: [0] },
+    world: 'MAIN',
+    args: [String(payload.script || '')],
+    func: async (code) => {
+      try {
+        const src = code.trim();
+        let fn;
+        if (/^\s*return\b/m.test(src)) {
+          fn = new Function(`return (async () => { ${src}\n})()`);
+        } else {
+          try {
+            // newline before ")" so a trailing // comment can't swallow it
+            fn = new Function(`return (async () => { return (${src}\n); })()`);
+          } catch (e) {
+            if (e && e.name !== 'SyntaxError') throw e;
+            fn = new Function(`return (async () => { ${src}\n})()`);
+          }
+        }
+        const value = await fn();
+        return { ok: true, value: value === undefined ? null : value };
+      } catch (e) {
+        return { ok: false, error: String((e && (e.name === 'EvalError' ? 'EvalError: ' + e.message : e.message)) || e) };
+      }
+    }
+  });
+  const out = injection && injection.result;
+  if (!out) return null;
+  if (!out.ok) throw new Error(out.error);
+  return out.value;
+}
+
 async function executeScriptWithFallback(payload) {
   try {
-    return await askContentScript('EXECUTE_SCRIPT', payload);
+    return await executeInMainWorld(payload);
   } catch (err) {
     const msg = String((err && err.message) || err);
     // CSP eval blocks and Trusted Types (e.g. Gemini) both stop the in-page path;
