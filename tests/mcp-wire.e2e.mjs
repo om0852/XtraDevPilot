@@ -335,6 +335,23 @@ try {
   check('original bridge still serves after a second server started', /"ok": true/.test(stillUp), stillUp.slice(0, 120));
   srv2.kill();
 
+  // 14. An older bridge bound to 0.0.0.0 (2.7.1 did that) on the same port must be noticed.
+  //     Windows lets a new 127.0.0.1 socket bind beside it, which silently split clients
+  //     between two bridges. Here a plain server stands in for the old bridge: it never
+  //     answers AUTH and is not an xtradevpilot process, so it must be left alone.
+  const PORT3 = PORT + 2;
+  const blocker = new WebSocket.Server({ port: PORT3, host: '0.0.0.0' });
+  await new Promise((r) => blocker.once('listening', r));
+  const srv3 = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: { ...SERVER_ENV, XTRADEVPILOT_PORT: String(PORT3) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let err3 = '';
+  srv3.stderr.on('data', (d) => { err3 += d; });
+  for (let t = 0; t < 60 && !/does not answer as a current bridge/.test(err3); t++) await sleep(100);
+  check('bridge detects an older bridge on 0.0.0.0 before binding', /does not answer as a current bridge/.test(err3), err3.slice(-400));
+  check('...and does not bind beside it', !/listening on 127\.0\.0\.1:/.test(err3), err3.slice(-400));
+  check('...and leaves a non-xtradevpilot program running', !!blocker.address(), err3.slice(-200));
+  srv3.kill();
+  await new Promise((r) => blocker.close(r));
+
   authed.close(); badAuth.close();
   ws.close();
 } catch (e) {

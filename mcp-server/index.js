@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
+import net from 'net';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -142,7 +143,21 @@ function commandLineOf(pid) {
 // Only ever stop an older xtradevpilot bridge; any other program holding the port is
 // left alone (we just report the clash).
 function isOurBridge(cmdline) {
-  return /node/i.test(cmdline) && /xtradevpilot|mcp-server[\\/]index\.js/i.test(cmdline);
+  return /node/i.test(cmdline) &&
+    (/mcp-server[\\/]index\.js/i.test(cmdline) || /devpilot\.js["']?\s+mcp\b/i.test(cmdline) || /xtradevpilot-mcp/i.test(cmdline));
+}
+
+// Is anything accepting TCP connections on 127.0.0.1:port? On Windows a socket bound to
+// 127.0.0.1 can coexist with an older bridge bound to 0.0.0.0 on the same port, so a
+// successful bind alone does not prove the port is ours.
+function portAnswers(port, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: BRIDGE_HOST, port });
+    const done = (v) => { try { sock.destroy(); } catch (e) {} resolve(v); };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
 }
 
 function killPortOccupant(port) {
@@ -179,7 +194,10 @@ function killPortOccupant(port) {
   }
 }
 
-function startWebSocketServer(retryCount = 0) {
+async function startWebSocketServer(retryCount = 0) {
+  if (await portAnswers(WSS_PORT)) {
+    return handlePortInUse(retryCount);
+  }
   try {
     if (wss) {
       try { wss.close(); } catch (e) {}
@@ -436,7 +454,7 @@ async function handlePortInUse(retryCount) {
   const live = await probeBridge(WSS_PORT);
   if (live) return enterClientMode(live);
   if (retryCount < 3) {
-    console.error(`[DevPilot Bridge] Port ${WSS_PORT} is in use and does not answer as a bridge. Clearing a stale xtradevpilot occupant...`);
+    console.error(`[DevPilot Bridge] Port ${WSS_PORT} is in use and does not answer as a current bridge (an older xtradevpilot, or another program). Clearing a stale xtradevpilot occupant...`);
     killPortOccupant(WSS_PORT);
     setTimeout(() => startWebSocketServer(retryCount + 1), 500);
   } else {
@@ -1242,7 +1260,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 // Maps a raw error message to a stable, machine-readable code + a fix hint so the
 // calling agent can recover instead of parsing a stack trace.
 const CODE_HINTS = {
-  POLICY_DENIED: 'Blocked by policy; call get_policy to see the rules.',
+  POLICY_DENIED: 'Blocked by policy (for files: the bridge folder, ~/.ssh and the machine policy folder are protected). Choose another path or target.',
   POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
   CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
