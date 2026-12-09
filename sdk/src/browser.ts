@@ -22,7 +22,8 @@ export class Browser {
         this.logger,
         options.wsHost || '127.0.0.1',
         options.wsPort || 42819,
-        options.timeoutMs || 10000
+        options.timeoutMs || 10000,
+        options.token
       );
     } else {
       this.transport = new StdioTransport(this.logger, options.serverPath);
@@ -69,7 +70,7 @@ export class Browser {
     if (url) {
       await this.activePageInstance.openTab(url);
     } else {
-      await this.activePageInstance.openTab('https://google.com');
+      await this.activePageInstance.openTab('about:blank');
     }
     return this.activePageInstance;
   }

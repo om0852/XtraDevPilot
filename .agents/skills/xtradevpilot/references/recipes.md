@@ -30,8 +30,8 @@ Instead of making 10-20 separate MCP tool calls to type into inputs one by one, 
 ```javascript
 batch_fill_form({
   actions: [
-    { selector: "#firstName", value: "Om", action: "type" },
-    { selector: "#lastName", value: "Salunke", action: "type" },
+    { selector: "#firstName", value: "Ada", action: "type" },
+    { selector: "#lastName", value: "Lovelace", action: "type" },
     { selector: "#email", value: "om@example.com", action: "type" },
     { selector: "#role", value: "Full Stack Engineer", action: "type" },
     { selector: "#country", value: "IN", action: "select" },
@@ -70,7 +70,7 @@ Upload files directly into file inputs or dropzones without manual file picker d
 ### Pattern:
 ```javascript
 upload_file({
-  filePath: "Om_Salunke_Resume_AI_SDE.pdf", // relative to workspace or absolute
+  filePath: "resume.pdf", // relative to workspace or absolute
   selector: "input[type='file']"
 });
 ```
@@ -154,7 +154,7 @@ mock_network_response({
   urlPattern: "/api/user/profile",
   responseBody: JSON.stringify({
     id: 1,
-    name: "Om Salunke",
+    name: "Ada Lovelace",
     tier: "Enterprise",
     permissions: ["ADMIN", "DEV"]
   }),

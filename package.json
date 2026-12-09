@@ -22,9 +22,13 @@
     "cli": "node bin/devpilot.js",
     "mcp": "node mcp-server/index.js",
     "mcp:check": "node --check mcp-server/index.js",
-    "test": "node --test tests/cli_100_tests.test.js",
-    "test:cli": "node --test tests/cli_100_tests.test.js",
-    "test:wire": "node tests/mcp-wire.e2e.mjs"
+    "test": "node tests/run-unit.mjs && node tests/mcp-wire.e2e.mjs",
+    "test:unit": "node tests/run-unit.mjs",
+    "test:wire": "node tests/mcp-wire.e2e.mjs",
+    "test:live": "node --test tests/cli_100_tests.test.js",
+    "version:sync": "node scripts/sync-version.mjs",
+    "version:check": "node scripts/sync-version.mjs --check",
+    "pack:extension": "node scripts/pack-extension.mjs"
   },
   "repository": {
     "type": "git",
@@ -44,5 +48,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

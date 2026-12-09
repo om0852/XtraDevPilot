@@ -1086,10 +1086,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  // When a new command arrives, ensure stop flag is reset
-  if (request.action && request.action !== 'STOP_AUTOMATION') {
+  // Only an explicit resume (from the background, after the user or an allowed agent
+  // resumed) clears the stop flag. A new command no longer silently re-arms automation.
+  if (request.action === 'RESUME_AUTOMATION') {
     isAutomationStopped = false;
     window.__XTRADEVPILOT_STOPPED__ = false;
+    // Drop the "Stopped / Dismiss" badge; the next command draws a fresh live one.
+    const oldBadge = document.getElementById('xtradevpilot-mcp-badge');
+    if (oldBadge) oldBadge.remove();
+    sendResponse({ result: { resumed: true } });
+    return true;
   }
 
   if (request.action === 'GET_DOM') {
@@ -2218,29 +2224,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.action === 'EXECUTE_SCRIPT') {
-    const execId = 'exec_' + Math.random().toString(36).substring(2, 9);
-    const timeout = setTimeout(() => {
-      window.removeEventListener('message', handleResult);
-      sendResponse({ error: 'Timeout waiting for script execution to complete (10000ms)' });
-    }, 10000);
-
-    const handleResult = (event) => {
-      if (event.source !== window || !event.data || event.data.type !== 'DEVPILOT_EXEC_RESULT' || event.data.execId !== execId) return;
-      clearTimeout(timeout);
-      window.removeEventListener('message', handleResult);
-      if (event.data.error) {
-        sendResponse({ error: event.data.error });
-      } else {
-        sendResponse({ result: event.data.result });
-      }
-    };
-
-    window.addEventListener('message', handleResult);
-    window.postMessage({ type: 'DEVPILOT_EXEC_SCRIPT', execId, script: request.script }, '*');
-    return true;
-  }
-
   if (request.action === 'SCROLL_PAGE') {
     try {
       let target = window;
@@ -2473,10 +2456,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               timestamp: Date.now()
             });
           } else if (e.type === 'change' || (e.type === 'input' && target.tagName.toLowerCase() === 'textarea')) {
+            // Never store what is typed into a password field: the generated test
+            // reads it from an environment variable instead.
+            const isSecret = (target.type || '').toLowerCase() === 'password';
             window.__DEVPILOT_RECORDING__.events.push({
               type: 'type',
               selector,
-              value: target.value,
+              value: isSecret ? null : target.value,
+              secret: isSecret,
               timestamp: Date.now()
             });
           }
@@ -2506,13 +2493,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         let script = `import { test, expect } from '@playwright/test';\n\n`;
         script += `test('recorded user flow', async ({ page }) => {\n`;
-        script += `  await page.goto('${rec.startUrl}');\n\n`;
+        // JSON.stringify gives a valid, escaped JS string literal, so quotes in ids,
+        // selectors or typed text can neither break nor inject into the test.
+        const lit = (v) => JSON.stringify(String(v == null ? '' : v));
+        script += `  await page.goto(${lit(rec.startUrl)});\n\n`;
 
+        let secretN = 0;
         for (const evt of rec.events) {
           if (evt.type === 'click') {
-            script += `  await page.click('${evt.selector}');\n`;
+            script += `  await page.click(${lit(evt.selector)});\n`;
           } else if (evt.type === 'type') {
-            script += `  await page.fill('${evt.selector}', '${evt.value.replace(/'/g, "\\'")}');\n`;
+            if (evt.secret) {
+              secretN++;
+              script += `  await page.fill(${lit(evt.selector)}, process.env.XDP_PASSWORD_${secretN} ?? '');\n`;
+            } else {
+              script += `  await page.fill(${lit(evt.selector)}, ${lit(evt.value)});\n`;
+            }
           }
         }
         script += `});\n`;

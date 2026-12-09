@@ -7,11 +7,20 @@ import * as fmt from './formatters.js';
 import { reconstructCodebaseFromDirectory, unpackSourceMap } from '../src/reconstruction/sourcemap-unpacker.js';
 import { scanEndpoints } from '../src/reconstruction/endpoint-scanner.js';
 import { buildReaEvidenceBundle, exportReaEvidenceToFile } from '../src/bridge/rea-exporter.js';
+import { saveSources } from '../src/io/files.js';
+import { redactHarHeaders } from '../src/redact/index.js';
+import { resolveWithin } from '../src/util/safe-path.js';
+
+const readPath = (p) => resolveWithin(undefined, p, { mode: 'read' });
+const writePath = (p) => resolveWithin(undefined, p, { mode: 'write' });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Helper to parse flags and arguments manually for maximum compatibility
+// Flags that never take a value, so "--json status" keeps "status" as the command.
+export const BOOLEAN_FLAGS = new Set(['json', 'background', 'append', 'keystrokes', 'contains', 'help', 'h', 'version', 'v', 'no-maps', 'all', 'full', 'clean', 'c', 'clear', 'raw', 'global', 'cursor']);
+
 export function parseArgs(rawArgs) {
   const flags = {};
   const positional = [];
@@ -23,6 +32,8 @@ export function parseArgs(rawArgs) {
       if (keyVal.includes('=')) {
         const [k, ...v] = keyVal.split('=');
         flags[k] = v.join('=');
+      } else if (BOOLEAN_FLAGS.has(keyVal)) {
+        flags[keyVal] = true;
       } else {
         const next = rawArgs[i + 1];
         const isNegativeNum = next && /^-\d+(\.\d+)?$/.test(next);
@@ -35,6 +46,7 @@ export function parseArgs(rawArgs) {
       }
     } else if (arg.startsWith('-') && arg.length > 1) {
       const shortKey = arg.slice(1);
+      if (BOOLEAN_FLAGS.has(shortKey)) { flags[shortKey] = true; continue; }
       const next = rawArgs[i + 1];
       const isNegativeNum = next && /^-\d+(\.\d+)?$/.test(next);
       if (next && (!next.startsWith('-') || isNegativeNum)) {
@@ -119,9 +131,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (flags.version || flags.v) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-      console.log(pkg.version || '2.3.0');
+      console.log(pkg.version || '2.7.1');
     } catch {
-      console.log('2.3.0');
+      console.log('2.7.1');
     }
     return 0;
   }
@@ -242,7 +254,10 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
   }
 
   const browserId = flags.browser || flags.b ? parseInt(flags.browser || flags.b, 10) : undefined;
-  const client = new BridgeClient(42819, '127.0.0.1', browserId);
+  const port = parseInt(flags.port || process.env.XTRADEVPILOT_PORT, 10) || 42819;
+  const client = new BridgeClient(port, '127.0.0.1', browserId, {
+    token: typeof flags.token === 'string' ? flags.token : undefined
+  });
 
   try {
 
@@ -388,7 +403,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         }
 
         if (outputPath) {
-          const resolvedPath = path.resolve(process.cwd(), outputPath);
+          const resolvedPath = writePath(outputPath);
           const dir = path.dirname(resolvedPath);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(resolvedPath, res, 'utf8');
@@ -534,8 +549,8 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         }
         let actions;
         try {
-          if (fs.existsSync(inputArg)) {
-            actions = JSON.parse(fs.readFileSync(inputArg, 'utf8'));
+          if (/\.json$/i.test(inputArg) || fs.existsSync(inputArg)) {
+            actions = JSON.parse(fs.readFileSync(readPath(inputArg), 'utf8'));
           } else {
             actions = JSON.parse(inputArg);
           }
@@ -573,7 +588,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
           else console.error(fmt.error("Usage: devpilot upload <filePath> [--selector <sel>]"));
           return 2;
         }
-        const resolvedPath = path.resolve(process.cwd(), inputPath);
+        const resolvedPath = readPath(inputPath);
         if (!fs.existsSync(resolvedPath)) {
           if (isJson) fmt.printJson({ error: `File not found: ${resolvedPath}`, code: 1 });
           else console.error(fmt.error(`File not found: ${resolvedPath}`));
@@ -591,13 +606,14 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       }
 
       case 'screenshot': {
-        const targetPath = flags.output || flags.o ? path.resolve(process.cwd(), flags.output || flags.o) : path.resolve(process.cwd(), '.devpilot-screenshot.png');
+        const targetPath = writePath(flags.output || flags.o || '.devpilot-screenshot.png');
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
         const base64DataUrl = await client.call('CAPTURE_SCREENSHOT', { tabId });
-        if (base64DataUrl && base64DataUrl.startsWith('data:image/png;base64,')) {
-          const base64 = base64DataUrl.replace(/^data:image\/png;base64,/, '');
+        const shot = typeof base64DataUrl === 'string' ? /^data:image\/(png|jpeg|webp);base64,(.*)$/s.exec(base64DataUrl) : null;
+        if (shot) {
+          const base64 = shot[2];
           fs.writeFileSync(targetPath, base64, 'base64');
           if (isJson) fmt.printJson({ status: 'success', filePath: targetPath, sizeBytes: Buffer.byteLength(base64, 'base64') });
           else console.log(fmt.success(`Screenshot saved to ${targetPath}`));
@@ -611,7 +627,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         const selector = flags.selector || flags.s;
         const clean = Boolean(flags.clean || flags.c);
         const defaultName = selector ? 'downloaded-feature.html' : 'downloaded-page.html';
-        const targetPath = flags.output || flags.o ? path.resolve(process.cwd(), flags.output || flags.o) : path.resolve(process.cwd(), defaultName);
+        const targetPath = writePath(flags.output || flags.o || defaultName);
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
@@ -635,14 +651,14 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       }
 
       case 'export-har': {
-        const targetPath = flags.output || flags.o ? path.resolve(process.cwd(), flags.output || flags.o) : path.resolve(process.cwd(), 'network-traffic.har');
+        const targetPath = writePath(flags.output || flags.o || 'network-traffic.har');
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
         const clearAfterExport = Boolean(flags.clear);
         const har = await client.call('EXPORT_HAR', { clearAfterExport, tabId });
 
-        fs.writeFileSync(targetPath, JSON.stringify(har, null, 2), 'utf8');
+        fs.writeFileSync(targetPath, JSON.stringify(redactHarHeaders(har, flags.raw ? 'off' : 'mask'), null, 2), 'utf8');
         const stats = fs.statSync(targetPath);
 
         const out = {
@@ -659,49 +675,17 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       }
 
       case 'download-sources': {
-        const targetDir = flags.output || flags.o ? path.resolve(process.cwd(), flags.output || flags.o) : path.resolve(process.cwd(), 'downloaded-sources');
-        if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+        const targetDir = writePath(flags.output || flags.o || 'downloaded-sources');
 
         const types = flags.types ? flags.types.split(',').map(s => s.trim()) : undefined;
         const selector = flags.selector || flags.s;
         const includeSourceMaps = flags['no-maps'] ? false : true;
 
-        const data = await client.call('DOWNLOAD_SOURCES', { outputDir: targetDir, types, selector, includeSourceMaps, tabId }, 90000);
+        const data = await client.call('DOWNLOAD_SOURCES', { types, selector, includeSourceMaps, tabId }, 90000);
 
-        const breakdown = { scripts: 0, styles: 0, sourcemaps: 0, images: 0, fonts: 0, other: 0 };
-        let totalBytes = 0;
-
-        if (Array.isArray(data.files)) {
-          for (const f of data.files) {
-            const fullPath = path.resolve(targetDir, f.relativePath);
-            const subDir = path.dirname(fullPath);
-            if (!fs.existsSync(subDir)) fs.mkdirSync(subDir, { recursive: true });
-
-            if (f.isBinary && f.base64) {
-              fs.writeFileSync(fullPath, Buffer.from(f.base64, 'base64'));
-              totalBytes += f.size || 0;
-            } else if (f.content !== undefined) {
-              fs.writeFileSync(fullPath, f.content, 'utf8');
-              totalBytes += Buffer.byteLength(f.content, 'utf8');
-            }
-
-            const prefix = f.relativePath.split('/')[0];
-            if (breakdown[prefix] !== undefined) breakdown[prefix]++;
-            else breakdown.other++;
-          }
-        }
-
-        const manifestPath = path.resolve(targetDir, 'manifest.json');
-        fs.writeFileSync(manifestPath, JSON.stringify(data.manifest || [], null, 2), 'utf8');
-
-        const out = {
-          status: 'success',
-          outputDir: targetDir,
-          totalFiles: data.totalFiles || 0,
-          totalSizeKB: Math.round((totalBytes / 1024) * 100) / 100,
-          manifestPath,
-          breakdown
-        };
+        const out = saveSources(targetDir, data);
+        const breakdown = out.breakdown;
+        if (out.skipped.length) console.error(fmt.dim(`Skipped ${out.skipped.length} file(s) whose path would escape the output folder.`));
 
         if (isJson) fmt.printJson(out);
         else {
@@ -764,7 +748,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
 
       case 'network': {
         const limit = flags.limit || flags.n ? parseInt(flags.limit || flags.n, 10) : 50;
-        const logs = await client.call('GET_NETWORK_LOGS');
+        const logs = await client.call('GET_NETWORK_LOGS', { tabId });
         const sliced = Array.isArray(logs) ? logs.slice(-limit) : [];
         if (isJson) {
           fmt.printJson(sliced);
@@ -777,7 +761,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
 
       case 'console': {
         const limit = flags.limit || flags.n ? parseInt(flags.limit || flags.n, 10) : 50;
-        const logs = await client.call('GET_CONSOLE_LOGS');
+        const logs = await client.call('GET_CONSOLE_LOGS', { tabId });
         const sliced = Array.isArray(logs) ? logs.slice(-limit) : [];
         if (isJson) {
           fmt.printJson(sliced);
@@ -820,12 +804,21 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
 
       case 'record': {
         const action = args[0]?.toLowerCase() || 'status';
+        const recordOut = flags.output || flags.o;
+        // Check the output path before stopping, so a refused path never discards the recording.
+        const recordTarget = action === 'stop' && recordOut ? writePath(recordOut) : null;
         const res = await client.call('RECORD_FLOW', { subAction: action, tabId });
 
-        if (action === 'stop' && flags.output) {
-          const target = path.resolve(process.cwd(), flags.output);
-          fs.writeFileSync(target, res.testScript || '', 'utf8');
-          if (isJson) fmt.printJson({ ...res, savedTo: target });
+        if (action === 'stop' && recordTarget) {
+          const target = recordTarget;
+          const script = typeof res === 'string' ? res : (res && (res.testScript || res.script)) || '';
+          if (!script) {
+            if (isJson) fmt.printJson({ error: 'Nothing was recorded, so no file was written.', code: 1 });
+            else console.error(fmt.error('Nothing was recorded, so no file was written.'));
+            return 1;
+          }
+          fs.writeFileSync(target, script, 'utf8');
+          if (isJson) fmt.printJson({ ...(res && typeof res === 'object' ? res : {}), savedTo: target });
           else console.log(fmt.success(`Playwright test script saved to ${target}`));
           return 0;
         }
@@ -873,8 +866,8 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
 
       case 'unpack-sources':
       case 'reconstruct': {
-        const inputTarget = args[0] || flags.input || flags.i || 'downloaded-sources';
-        const outputTarget = flags.output || flags.o || 'reconstructed-codebase';
+        const inputTarget = readPath(args[0] || flags.input || flags.i || 'downloaded-sources');
+        const outputTarget = writePath(flags.output || flags.o || 'reconstructed-codebase');
         const res = reconstructCodebaseFromDirectory(inputTarget, outputTarget);
         if (isJson) {
           fmt.printJson(res);
@@ -913,6 +906,10 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         try {
           res = await client.call('TRACE_ACTION', { selector, action: actionType, text: textVal, waitDurationMs: waitMs, tabId });
         } catch (e) {
+          // Only fall back when the extension does not know TRACE_ACTION. On any other
+          // error (e.g. a timeout after the click already happened) re-running the
+          // action would click or type twice.
+          if (!/unknown action|UNKNOWN_ACTION/i.test(e.message || '')) throw e;
           const beforeHar = await client.call('EXPORT_HAR', { tabId });
           const initialCount = beforeHar?.log?.entries?.length || 0;
 
@@ -968,19 +965,19 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       }
 
       case 'extract-endpoints': {
-        const inputTarget = args[0] || flags.input || flags.i || 'downloaded-sources';
-        const outputPath = flags.output || flags.o;
+        const inputTarget = readPath(args[0] || flags.input || flags.i || 'downloaded-sources');
+        const outputPath = flags.output || flags.o ? writePath(flags.output || flags.o) : null;
         const res = scanEndpoints(inputTarget);
 
         if (outputPath) {
-          const resolvedOut = path.resolve(process.cwd(), outputPath);
+          const resolvedOut = outputPath;
           const dir = path.dirname(resolvedOut);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(resolvedOut, JSON.stringify(res.openApiSpec, null, 2), 'utf8');
         }
 
         if (isJson) {
-          fmt.printJson({ ...res, savedSpecTo: outputPath ? path.resolve(process.cwd(), outputPath) : undefined });
+          fmt.printJson({ ...res, savedSpecTo: outputPath || undefined });
         } else {
           console.log(fmt.success(`Discovered ${res.totalEndpoints} API endpoints from ${inputTarget}`));
           const rows = res.endpoints.slice(0, 30).map(e => [
@@ -991,14 +988,14 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
           ]);
           fmt.printTable(['METHOD', 'PATH', 'CALLS', 'SOURCES'], rows);
           if (outputPath) {
-            console.log(fmt.cyan(`OpenAPI 3.0 specification saved to ${path.resolve(process.cwd(), outputPath)}`));
+            console.log(fmt.cyan(`OpenAPI 3.0 specification saved to ${outputPath}`));
           }
         }
         return 0;
       }
 
       case 'export-rea': {
-        const outputPath = flags.output || flags.o || 'xtradevpilot-rea-evidence.json';
+        const outputPath = writePath(flags.output || flags.o || 'xtradevpilot-rea-evidence.json');
         const tabInfo = await client.call('GET_TAB_INFO', { tabId });
         const harLog = await client.call('EXPORT_HAR', { tabId });
         const domSnapshot = await client.call('GET_CLEAN_DOM', { tabId });

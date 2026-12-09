@@ -53,13 +53,83 @@ function setStickyTab(id) { if (id != null) stickyTabId = id; }
 // Forget the sticky tab if the user closes it, so we cleanly fall back next time.
 chrome.tabs.onRemoved.addListener((tabId) => { if (tabId === stickyTabId) stickyTabId = null; });
 
-// Unique session ID generated per browser instance lifetime
-const BROWSER_SESSION_ID = 'devpilot_session_' + Math.random().toString(36).slice(2, 10);
+// Stable per-install session id. The MV3 service worker restarts often; a fresh random
+// id each time made the bridge treat every restart as a new browser.
+const PROTOCOL_VERSION = 2;
+let BROWSER_SESSION_ID = 'devpilot_session_' + Math.random().toString(36).slice(2, 10);
+let sessionLoaded = false;
+const sessionReady = new Promise((resolve) => {
+  const finish = () => { sessionLoaded = true; resolve(); };
+  try {
+    chrome.storage.local.get(['xdp.installSessionId'], (r) => {
+      const existing = r && r['xdp.installSessionId'];
+      if (existing) {
+        BROWSER_SESSION_ID = existing;
+        finish();
+      } else {
+        chrome.storage.local.set({ 'xdp.installSessionId': BROWSER_SESSION_ID }, () => finish());
+      }
+    });
+  } catch (e) { finish(); }
+});
 
-const BRIDGE_URLS = ['ws://127.0.0.1:42819', 'ws://localhost:42819', 'ws://127.0.0.1:42820', 'ws://localhost:42820'];
+// ---------------------------------------------------------------------------
+// Stop / resume. The authoritative flag lives here (not in each tab) and survives
+// service-worker restarts via chrome.storage.session. While it is set, every command
+// fails with AUTOMATION_STOPPED until the user (popup) or, when allowed, the agent
+// (RESUME_AUTOMATION) resumes. A new command no longer silently re-arms automation.
+// ---------------------------------------------------------------------------
+const STOP_KEY = 'xdp.stop';
+const AGENT_CAN_RESUME = true; // Community default; Phase 1 policy can turn it off
+const STOP_EXEMPT = new Set(['STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE']);
+let stopState = { stopped: false, reason: null, at: null };
+const stopReady = new Promise((resolve) => {
+  try {
+    chrome.storage.session.get([STOP_KEY], (r) => {
+      if (r && r[STOP_KEY]) stopState = r[STOP_KEY];
+      automationStopped = !!stopState.stopped;
+      resolve();
+    });
+  } catch (e) { resolve(); }
+});
+
+function broadcastToTabs(message) {
+  chrome.tabs.query({}, (tabs) => {
+    for (const t of tabs || []) {
+      try { chrome.tabs.sendMessage(t.id, message, () => void chrome.runtime.lastError); } catch (e) {}
+    }
+  });
+}
+
+function setStopped(reason) {
+  stopState = { stopped: true, reason: reason || 'user', at: Date.now() };
+  automationStopped = true; // aborts in-flight trusted gestures
+  try { chrome.storage.session.set({ [STOP_KEY]: stopState }); } catch (e) {}
+  broadcastToTabs({ action: 'STOP_AUTOMATION' });
+  try { chrome.action.setBadgeText({ text: 'STOP' }); chrome.action.setBadgeBackgroundColor({ color: '#71717a' }); } catch (e) {}
+}
+
+function clearStopped() {
+  stopState = { stopped: false, reason: null, at: null };
+  automationStopped = false;
+  try { chrome.storage.session.set({ [STOP_KEY]: stopState }); } catch (e) {}
+  broadcastToTabs({ action: 'RESUME_AUTOMATION' });
+  try { chrome.action.setBadgeText({ text: '' }); } catch (e) {}
+}
+
+// 42820 is the fallback port of a second bridge. Only 127.0.0.1: "localhost" can resolve
+// to ::1 and stall against the IPv4-only bridge.
+const BRIDGE_URLS = ['ws://127.0.0.1:42819', 'ws://127.0.0.1:42820'];
 let bridgeUrlIndex = 0;
 
+let connectQueued = false;
 function connectWebSocket() {
+  // Every caller (startup, tab events, RECONNECT) waits for the persisted session id, so a
+  // service-worker restart never registers as a new browser.
+  if (!sessionLoaded) {
+    if (!connectQueued) { connectQueued = true; sessionReady.then(() => { connectQueued = false; connectWebSocket(); }); }
+    return;
+  }
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -84,6 +154,8 @@ function connectWebSocket() {
     socket.send(JSON.stringify({
       role: 'extension',
       sessionId: BROWSER_SESSION_ID,
+      protocol: PROTOCOL_VERSION,
+      extVersion: chrome.runtime.getManifest ? chrome.runtime.getManifest().version : undefined,
       meta: {
         userAgent: navigator.userAgent,
         platform: navigator.platform || (navigator.userAgentData ? navigator.userAgentData.platform : 'unknown'),
@@ -106,13 +178,17 @@ function connectWebSocket() {
       if (!message.id || !message.action) return;
 
       const { id, action, ...payload } = message;
-      automationStopped = false; // a new command from the IDE resumes automation
 
       try {
+        await stopReady;
+        if (stopState.stopped && !STOP_EXEMPT.has(action)) {
+          throw new Error(`[AUTOMATION_STOPPED] Automation was stopped by the user${stopState.reason && stopState.reason !== 'user' ? ' (' + stopState.reason + ')' : ''}. Ask them to resume it from the extension popup${AGENT_CAN_RESUME ? ', or call resume_automation' : ''}.`);
+        }
         let result = await handleAction(action, payload);
         socket.send(JSON.stringify({ id, result }));
       } catch (err) {
-        socket.send(JSON.stringify({ id, error: err.message }));
+        const m = /^\[([A-Z_]+)\]/.exec(err.message || '');
+        socket.send(JSON.stringify({ id, error: err.message, ...(m ? { errorCode: m[1] } : {}) }));
       }
 
     } catch (e) {
@@ -138,7 +214,7 @@ function ensureConnected() {
 }
 
 // Initial connection
-connectWebSocket();
+sessionReady.then(connectWebSocket);
 
 // Reconnect triggers on user tab activity
 chrome.tabs.onActivated.addListener(ensureConnected);
@@ -157,10 +233,22 @@ async function getActiveTabLogs(logsObj, payload) {
 
 async function handleAction(action, payload = {}) {
   switch (action) {
+    case 'STOP_AUTOMATION':
+      setStopped(payload.reason || 'agent');
+      return { stopped: true };
+    case 'RESUME_AUTOMATION':
+      if (!stopState.stopped) return { resumed: false, stopped: false };
+      if (!AGENT_CAN_RESUME || stopState.reason !== 'user' && stopState.reason !== 'agent') {
+        throw new Error(`[AUTOMATION_STOPPED] Automation was stopped (${stopState.reason}); only the user can resume it from the extension popup.`);
+      }
+      clearStopped();
+      return { resumed: true };
+    case 'GET_AUTOMATION_STATE':
+      return { ...stopState };
     case 'OPEN_TAB':
     case 'NAVIGATE':
       return new Promise((resolve, reject) => {
-        const url = payload.url || 'https://google.com';
+        const url = payload.url || 'about:blank';
         // open_tab may open in the background (active:false) so it never steals
         // focus from what the user is doing; it still becomes the sticky target.
         if (action === 'OPEN_TAB' || payload.newTab) {
@@ -616,14 +704,62 @@ async function handleAction(action, payload = {}) {
 // Runs page JS. Fast path = MAIN-world injection (content/injected.js). If the page's
 // Content-Security-Policy blocks eval there, transparently fall back to the Chrome
 // DevTools Protocol, which evaluates in the page context and is not subject to CSP.
+// The MAIN-world run goes through chrome.scripting, so the result comes straight back
+// over the extension's own channel. (The old route posted the script and its result
+// through window.postMessage, where the page could read it and forge the answer.)
+async function executeInMainWorld(payload) {
+  const tab = await resolveTargetTab(payload);
+  if (tab.url && /^(chrome|edge|devtools|chrome-extension):/i.test(tab.url) || (/^about:/i.test(tab.url || '') && !/^about:blank/i.test(tab.url))) {
+    throw new Error('Cannot run scripts on browser-internal pages.');
+  }
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id, frameIds: [0] },
+    world: 'MAIN',
+    args: [String(payload.script || '')],
+    func: async (code) => {
+      try {
+        const src = code.trim();
+        let fn;
+        if (/^\s*return\b/m.test(src)) {
+          fn = new Function(`return (async () => { ${src}\n})()`);
+        } else {
+          try {
+            // newline before ")" so a trailing // comment can't swallow it
+            fn = new Function(`return (async () => { return (${src}\n); })()`);
+          } catch (e) {
+            if (e && e.name !== 'SyntaxError') throw e;
+            fn = new Function(`return (async () => { ${src}\n})()`);
+          }
+        }
+        const value = await fn();
+        if (value === undefined) return { ok: true, value: null };
+        // Only structured-cloneable data survives the trip back; DOM nodes, functions
+        // and window objects become a short description instead of a DataCloneError.
+        try {
+          return { ok: true, value: JSON.parse(JSON.stringify(value)) };
+        } catch (e) {
+          return { ok: true, value: Object.prototype.toString.call(value) };
+        }
+      } catch (e) {
+        return { ok: false, error: String((e && (e.name === 'EvalError' ? 'EvalError: ' + e.message : e.message)) || e) };
+      }
+    }
+  });
+  const injection = Array.isArray(results) ? results[0] : null;
+  const out = injection && injection.result;
+  if (!out) return null;
+  if (!out.ok) throw new Error(out.error);
+  return out.value;
+}
+
 async function executeScriptWithFallback(payload) {
   try {
-    return await askContentScript('EXECUTE_SCRIPT', payload);
+    return await executeInMainWorld(payload);
   } catch (err) {
     const msg = String((err && err.message) || err);
     // CSP eval blocks and Trusted Types (e.g. Gemini) both stop the in-page path;
     // the DevTools protocol evaluates outside those policies.
-    if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type/i.test(msg)) {
+    if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type|trusted.?script/i.test(msg)) {
       return await evaluateViaDebugger(payload);
     }
     throw err;
@@ -643,7 +779,7 @@ async function executeScriptWithFallback(payload) {
 const DBG_IDLE_MS = 20000;        // keep the session warm between actions
 const CURSOR_LEAD_MS = 110;       // let the overlay cursor glide before a click lands
 const dbgSession = { tabId: null, attaching: null, idleTimer: null, dragData: null };
-let automationStopped = false;    // set by the in-page Stop badge
+var automationStopped = false;    // mirrors stopState.stopped; checked inside long gestures
 let inputChain = Promise.resolve();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1575,7 +1711,9 @@ async function askContentScript(action, payload = {}) {
         if (chrome.runtime.lastError) {
           const errMsg = chrome.runtime.lastError.message || '';
           if (errMsg.includes('Receiving end does not exist') || errMsg.includes('Could not establish connection')) {
-            // Auto-inject content script and retry
+            // Auto-inject the page-world helper and the content script, then retry
+            // (after an extension reload, open tabs have neither).
+            chrome.scripting.executeScript({ target: { tabId }, files: ['injected.js'], world: 'MAIN' }, () => void chrome.runtime.lastError);
             chrome.scripting.executeScript({
               target: { tabId },
               files: ['content.js']
@@ -1856,8 +1994,22 @@ if (chrome.webRequest) {
 // Listen for messages from content.js or popup.js
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === 'AUTOMATION_STOPPED') {
-    automationStopped = true; // aborts an in-flight trusted drag
+    setStopped('user'); // the in-page Stop badge; also aborts an in-flight trusted drag
     return false;
+  }
+  if (message && message.type === 'XDP_STOP') {
+    setStopped('user');
+    sendResponse({ stopped: true });
+    return false;
+  }
+  if (message && message.type === 'XDP_RESUME') {
+    clearStopped();
+    sendResponse({ resumed: true });
+    return false;
+  }
+  if (message && message.type === 'XDP_GET_STATE') {
+    stopReady.then(() => sendResponse({ ...stopState }));
+    return true;
   }
 
   if (message.action === 'START_SELECTION' && message.tabId) {

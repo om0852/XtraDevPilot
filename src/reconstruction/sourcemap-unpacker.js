@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { safeJoin } from '../util/safe-path.js';
 
 /**
  * Normalizes virtual sourcemap paths into clean relative file paths.
@@ -29,6 +30,10 @@ export function normalizeSourcePath(rawPath) {
 
   // Convert all slashes to standard forward slashes for internal path resolution
   cleaned = cleaned.replace(/\\/g, '/');
+
+  // Drop every '.' and '..' segment (not just leading ones): sourcemap sources come from
+  // arbitrary websites, and "a/../../x" or "./../x" must never climb out of outputDir.
+  cleaned = cleaned.split('/').filter((seg) => seg && seg !== '.' && seg !== '..').join('/');
 
   // If path is empty or just dots after sanitization, assign a safe fallback
   if (!cleaned || cleaned === '.' || cleaned === '..') {
@@ -140,7 +145,8 @@ export function unpackSourceMap(mapData, outputDir, sourceLabel = 'sourcemap') {
     }
     writtenPaths.add(targetRelative);
 
-    const fullTargetPath = path.resolve(outputDir, targetRelative);
+    const fullTargetPath = safeJoin(outputDir, targetRelative);
+    if (!fullTargetPath) continue;
     const targetFolder = path.dirname(fullTargetPath);
 
     if (!fs.existsSync(targetFolder)) {
@@ -226,7 +232,8 @@ export function extractBundleModules(jsContent, outputDir, chunkName = 'bundle')
     if (endIdx !== -1) {
       const codeSlice = jsContent.slice(startIdx, endIdx);
       const safeName = modIdentifier.replace(/[^a-zA-Z0-9._-]/g, '_') + (modIdentifier.includes('.') ? '' : '.js');
-      const targetPath = path.resolve(modulesDir, safeName);
+      const targetPath = safeJoin(modulesDir, safeName);
+      if (!targetPath) continue;
 
       if (!fs.existsSync(modulesDir)) fs.mkdirSync(modulesDir, { recursive: true });
 

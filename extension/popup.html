@@ -273,7 +273,7 @@
   <div class="container">
     <div class="header">
       <div class="title">
-        <img src="icon.png" class="logo-img" alt="Logo">
+        <img src="icon-128.png" class="logo-img" alt="Logo">
         Xtra DevPilot
       </div>
       <div>
@@ -302,7 +302,7 @@
     <button id="stopAllBtn" class="tool-btn btn-stop">
       <span style="display: flex; align-items: center; gap: 6px;">
         <span style="display:inline-block; width: 6px; height: 6px; background: #000000; border-radius: 1px;"></span>
-        Stop Browser Automation
+        <span id="stopBtnText">Stop Browser Automation</span>
       </span>
       <span style="font-size: 0.72rem; opacity: 0.7;">Halt</span>
     </button>
@@ -314,7 +314,11 @@
     <!-- 1-Click Profile Autofill -->
     <button id="autofillBtn" class="tool-btn">
       <span>Autofill Form Profile</span>
-      <span style="font-size: 0.72rem; color: #71717a;">Om Salunke</span>
+      <span style="font-size: 0.72rem; color: #71717a;">Your saved profile</span>
+    </button>
+    <button id="editProfileBtn" class="tool-btn">
+      <span>Edit Autofill Profile</span>
+      <span style="font-size: 0.72rem; color: #71717a;">Stored locally</span>
     </button>
 
     <!-- Playwright Test Recorder -->
@@ -354,6 +358,7 @@
     <textarea id="drawerText" readonly></textarea>
     <div class="drawer-actions">
       <button id="copyDrawerBtn" class="btn-copy">Copy</button>
+      <button id="saveProfileBtn" class="btn-copy" style="display: none;">Save profile</button>
       <button id="closeDrawerBtn" style="background: transparent; border: none; color: #71717a; cursor: pointer; font-size: 0.72rem;">Close</button>
     </div>
   </div>

@@ -3,7 +3,7 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.7.1-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
@@ -208,7 +208,7 @@ npx xtradevpilot export-rea -o session-evidence.json
 ### Step 1: Install the Chrome Extension
 
 #### Option A: 1-Click ZIP Download
-1. Download [xtradevpilot-extension.zip](file:///c:/Users/salun/OneDrive%20-%20smarttech/Desktop/D%20folder/xtradevpilot/xtradevpilot-extension.zip) from the repository root (or download via the [Website](http://localhost:3000)).
+1. Download [xtradevpilot-extension.zip](xtradevpilot-extension.zip) from the repository root (or rebuild it with `npm run pack:extension`).
 2. Extract the ZIP file into a folder on your machine.
 
 #### Option B: Clone via Git
@@ -403,7 +403,7 @@ async function main() {
   // 3. Batch fill registration form fields in 1 single roundtrip (<200ms)
   await client.batchFillForm({
     actions: [
-      { selector: "#name", value: "Om Salunke", action: "type" },
+      { selector: "#name", value: "Ada Lovelace", action: "type" },
       { selector: "#roleSelect", value: "Full Stack Engineer", action: "select" },
       { selector: "#terms", action: "check" }
     ]
@@ -482,6 +482,6 @@ xtradevpilot/
 
 ## 📄 License
 
-This project is licensed under the **MIT License** — see the [LICENSE](file:///c:/Users/salun/OneDrive%20-%20smarttech/Desktop/D%20folder/xtradevpilot/LICENSE) file for details.
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
 
 Developed with ❤️ by the **XtraDevPilot Team** (Om Salunke).

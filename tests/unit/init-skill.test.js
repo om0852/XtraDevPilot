@@ -4,17 +4,23 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const cliPath = path.resolve(__dirname, '..', 'bin', 'devpilot.js');
+const cliPath = path.resolve(__dirname, '..', '..', 'bin', 'devpilot.js');
+// Run in a temp folder: init-skill writes into the current directory, and this test used
+// to overwrite the repo's own checked-in copies.
+const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-init-skill-'));
+test.after(() => fs.rmSync(WORK, { recursive: true, force: true }));
 
 async function runCli(args = []) {
   try {
     const { stdout, stderr } = await execFileAsync('node', [cliPath, ...args], {
       timeout: 10000,
+      cwd: WORK,
       env: { ...process.env, NODE_ENV: 'test' }
     });
     return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() };
@@ -63,7 +69,7 @@ test('init-skill CLI command suite', async (t) => {
   });
 
   await t.test('5. generated SKILL.md contains all 10 superpowers, not just REA', async () => {
-    const skillPath = path.resolve(__dirname, '..', '.agents', 'skills', 'xtradevpilot', 'SKILL.md');
+    const skillPath = path.join(WORK, '.agents', 'skills', 'xtradevpilot', 'SKILL.md');
     assert.ok(fs.existsSync(skillPath), 'SKILL.md must exist in .agents/skills/xtradevpilot/');
     const content = fs.readFileSync(skillPath, 'utf8');
 

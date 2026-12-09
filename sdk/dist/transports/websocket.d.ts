@@ -8,10 +8,19 @@ export declare class WebSocketTransport extends BaseTransport {
     private messageIdCounter;
     private pendingRequests;
     private static readonly ACTION_MAP;
-    constructor(logger: Logger, host?: string, port?: number, timeoutMs?: number);
+    private explicitToken?;
+    private token;
+    constructor(logger: Logger, host?: string, port?: number, timeoutMs?: number, token?: string);
+    private static readBridgeToken;
     connect(): Promise<void>;
     private handleMessage;
     sendRequest(action: string, payload?: Record<string, any>): Promise<any>;
+    /**
+     * Turn an SDK/MCP tool call into the extension's wire command. Most tools map 1:1;
+     * a few are shaped differently on the wire (the MCP server does the same mapping).
+     */
+    private static translate;
+    private static readonly MIME;
     disconnect(): Promise<void>;
 }
 //# sourceMappingURL=websocket.d.ts.map

@@ -1,6 +1,8 @@
 import { spawn } from 'child_process';
 import net from 'net';
 import path from 'path';
+import fs from 'fs';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { Logger } from './logger.js';
 
@@ -25,8 +27,19 @@ export async function isPortListening(port: number = 42819, host: string = '127.
 }
 
 function getDefaultServerPath(): string {
+  // 1. The installed xtradevpilot package (npm i xtradevpilot next to the SDK).
+  const anchors = [process.cwd()];
+  if (typeof __dirname !== 'undefined') anchors.unshift(__dirname);
+  for (const anchor of anchors) {
+    try {
+      const req = createRequire(path.join(anchor, 'noop.js'));
+      return req.resolve('xtradevpilot/mcp-server/index.js');
+    } catch {}
+  }
+  // 2. Running from inside this repository (sdk/dist/utils -> repo root).
   if (typeof __dirname !== 'undefined') {
-    return path.resolve(__dirname, '../../../mcp-server/index.js');
+    const repoPath = path.resolve(__dirname, '../../../mcp-server/index.js');
+    if (fs.existsSync(repoPath)) return repoPath;
   }
   return path.resolve(process.cwd(), 'mcp-server/index.js');
 }
@@ -48,12 +61,17 @@ export async function ensureServerRunning(
   }
 
   const targetPath = serverPath || getDefaultServerPath();
+  if (!fs.existsSync(targetPath)) {
+    logger.warn(`Cannot auto-start the bridge: ${targetPath} does not exist. Install it with "npm i xtradevpilot" or pass serverPath.`);
+    return false;
+  }
   logger.info(`XtraDevPilot server not detected on port ${port}. Auto-starting background server at: ${targetPath}`);
 
   try {
-    const child = spawn('node', [targetPath], {
+    const child = spawn(process.execPath, [targetPath], {
       detached: true,
       stdio: 'ignore',
+      env: { ...process.env, XTRADEVPILOT_PORT: String(port) },
       windowsHide: true
     });
 

@@ -1,4 +1,7 @@
 (function () {
+  // Re-injection guard: never wrap console/fetch twice.
+  if (window.__xdpInjectedLoaded) return;
+  window.__xdpInjectedLoaded = true;
   const originalConsole = {
     log: console.log,
     warn: console.warn,
@@ -6,9 +9,28 @@
     info: console.info
   };
 
+  // Errors stringify to "{}", and circular objects or BigInts throw, which used to drop
+  // the whole log line. Keep it short and never throw.
+  function safeText(a) {
+    if (a instanceof Error) return `${a.name}: ${a.message}`;
+    if (typeof a !== 'object' || a === null) return String(a);
+    try {
+      const seen = new WeakSet();
+      const out = JSON.stringify(a, (k, v) => {
+        if (typeof v === 'bigint') return v.toString() + 'n';
+        if (v instanceof Error) return `${v.name}: ${v.message}`;
+        if (typeof v === 'object' && v !== null) { if (seen.has(v)) return '[Circular]'; seen.add(v); }
+        return v;
+      });
+      return out && out.length > 2000 ? out.slice(0, 2000) + '…' : String(out);
+    } catch (e) {
+      return Object.prototype.toString.call(a);
+    }
+  }
+
   function sendLog(level, args) {
     try {
-      const text = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
+      const text = args.map(safeText).join(' ');
       window.postMessage({ type: 'DEVPILOT_CONSOLE_LOG', level, text, timestamp: Date.now() }, '*');
     } catch (e) { }
   }
@@ -43,26 +65,8 @@
       activeMocks = [];
       originalConsole.info(`[DevPilot] Cleared all network mocks`);
     }
-    if (event.data && event.data.type === 'DEVPILOT_EXEC_SCRIPT') {
-      const { execId, script } = event.data;
-      try {
-        const cleanScript = (script || '').trim();
-        let fn;
-        if (/^\s*return\b/m.test(cleanScript)) {
-          fn = new Function(`return (async () => { ${cleanScript} })()`);
-        } else {
-          try {
-            fn = new Function(`return (async () => { return (${cleanScript}); })()`);
-          } catch {
-            fn = new Function(`return (async () => { ${cleanScript} })()`);
-          }
-        }
-        const result = await fn();
-        window.postMessage({ type: 'DEVPILOT_EXEC_RESULT', execId, result: result !== undefined ? result : null }, '*');
-      } catch (err) {
-        window.postMessage({ type: 'DEVPILOT_EXEC_RESULT', execId, error: err.message }, '*');
-      }
-    }
+    // execute_script no longer travels through window.postMessage (the page could read
+    // and forge it); background.js runs it with chrome.scripting in the MAIN world.
   });
 
   window.addEventListener('error', function (event) {
