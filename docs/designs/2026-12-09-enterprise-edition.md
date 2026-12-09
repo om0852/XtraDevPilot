@@ -1,0 +1,782 @@
+# XtraDevPilot Enterprise Edition (Team + Enterprise tiers)
+
+- **Date:** 2026-12-09   **Status:** Approved by the owner 2026-12-09 (Phase 0 started). Section 9 questions 4, 5 and 7 use the recommended defaults until the owner says otherwise.
+- **Owner:** Om (om0852)
+- **Repos:** `xtradevpilot`, this repo (`extension/`, `mcp-server/`, `cli/`, `src/`, `sdk/`). A new private package `@xtradevpilot/enterprise` comes in Phase 2.
+- **Consumers that must keep working:**
+  - XtraOS (`xtraos-agent/core/xtraos-core/src/browser.rs`): connects as a raw WebSocket client to `ws://127.0.0.1:42819` and already reads the pairing token from `~/.xtradevpilot/bridge-token`.
+  - Magnus AI: offers the 51 MCP tools over stdio.
+
+## 1. Problem
+
+XtraDevPilot drives a user's real, signed-in Chrome from an AI agent. Companies want exactly that, and a security team will refuse it today.
+
+1. **The published build is not safe to deploy.**
+   - npm `xtradevpilot@2.7.1` (= `main`) binds the bridge to `0.0.0.0:42819` with no auth (`mcp-server/index.js:85`). Any LAN host, local process or local web page can send `EXECUTE_SCRIPT` or `MANAGE_COOKIES` into signed-in tabs.
+   - Commit `2a4e51b` fixes most of this (loopback bind, Origin check, pairing token). It lives only on the unmerged branch `claude/xtradevpilot-mcp-setup-6a4e3e`.
+   - That fix still has a hole. Any `chrome-extension://` Origin counts as authenticated when no ID is pinned (`classifyOrigin`, branch `mcp-server/index.js:81-87`, `168`), and an authenticated socket that never sends `role:'extension'` may relay commands (`:251-259`). So any installed extension can drive the browser.
+2. **No admin control.** Nobody can limit sites, tools or redaction. The Stop badge is undone by the next command: `background.js:109` resets `automationStopped=false` on every message, and `content.js:1089-1093` does the same. The popup sends `STOP_AUTOMATION` only to the active tab's content script (`popup.js:128`), so the background never learns about it.
+3. **No audit trail** of what an agent did, where, and when.
+4. **No fleet story.** There is no pinned extension ID, self-hosted update URL, managed-policy schema or protocol handshake. A stale v1.0.0 `xtradevpilot-extension.zip` is committed twice.
+5. **Data hygiene a buyer's review will find:**
+   - The owner's real name, email, phone and employer are shipped as an autofill preset with generic selectors (`extension/popup.js:2-39`, also in npm and both zips).
+   - The owner's local path is hard-coded at `mcp-server/index.js:1176`.
+   - Cookies, storage and HAR auth headers are exported unredacted (`src/bridge/rea-exporter.js:69-72`, `content.js:2207-2213`).
+   - The recorder captures password values (`content.js:2475-2515`).
+   - Path traversal from page data: `src/reconstruction/sourcemap-unpacker.js:23-25`, `cli/index.js:676-684`, and `download_sources` in `mcp-server/index.js`.
+   - Agent-supplied paths are not restricted. `upload_file` and `drop_files` can read any file (e.g. `~/.ssh/*`, the bridge token), and the export tools can write anywhere.
+6. **Quality:**
+   - Versions disagree in 8 places: the server says `1.0.0` at `:321`, the manifest says 1.3.1, the package says 2.7.1, and the README says "33 tools / 2.2.0". There are actually 51 tools.
+   - `npm test` needs a live Chrome: 132/136 pass and 4 fail. The browser-free wire test passes 31/31 but is not part of `npm test`.
+
+There is no customer data yet; demand comes from the owner's request.
+
+## 2. Goals and non-goals
+
+**Goals**
+- **G1. A security team can approve it.**
+  - Loopback bridge where only token holders send commands.
+  - Pinned extension, least-privilege manifest.
+  - No PII in the package; secrets redacted when **written to disk**.
+  - Agent file access limited to configured folders.
+  - The product makes no outbound calls of its own (checked by a test that greps for non-loopback hosts).
+- **G2. Admins set policy centrally**, through Chrome enterprise policy and a machine-wide policy file:
+  - allowed/blocked domains;
+  - tool allow/deny lists by tool or category;
+  - redaction;
+  - confirmation-required categories;
+  - session limits;
+  - file roots.
+  - Policy is enforced in the extension (the trust anchor for anything touching the browser) and in the Node bridge (Node-only tools and file paths).
+- **G3. Hash-chained local audit (JSONL)** of every command and its policy decision, with an HTTPS webhook forwarder to a customer-owned endpoint. We never receive customer data.
+- **G4. Offline licensing** (Ed25519 signed file, no phone-home) for the paid package.
+- **G5. Backward compatible.**
+  - The 51 tool names, argument shapes and the wire format `{id, action, ...}` with a string `error` stay the same.
+  - New things are additive: fields, error codes, tools.
+  - Only one intentional break, for raw WS clients: they must present the pairing token. XtraOS already does; the CLI and SDK get it in Phase 0.
+- **G6. Performance targets** in 6.7.
+- **G7. Releases:** one version source, CI without a browser, changelog.
+
+**Non-goals for now**
+- Hosted SaaS console with SAML/OIDC login: Phase 3, only on customer demand.
+- Splunk HEC and syslog forwarders, disk spool, ADMX/ADML generator, an LTS branch: built when the first paying customer asks. Until then the admin guide shows shipping the JSONL files with Fluent Bit, Vector or the Splunk Universal Forwarder.
+- Firefox/Safari builds. DRM.
+- Changing what existing tools do, beyond bug fixes.
+
+## 3. Constraints
+
+- Free tools only for development: GitHub Actions free tier, `node:crypto`, Chrome's own CRX packing.
+- No secrets in the repo. The license private key stays offline with the owner; only the public key is embedded.
+- Ask the owner before any commit, push, npm publish or Chrome Web Store submission.
+- MV3 limits:
+  - The service worker (SW) can be killed after about 30 s idle, so all state goes to `chrome.storage.session` / `local`.
+  - The SW cannot read OS environment variables or write files.
+  - A new required permission disables auto-updated installs until the user accepts it, so no new required permissions are added.
+- `npx xtradevpilot` must keep working as a single MIT package for free users.
+
+## 4. What exists today
+
+| Area | File | Notes |
+|---|---|---|
+| MCP server + WS bridge | `mcp-server/index.js` | Two command paths: the MCP `CallToolRequestSchema` handler (`:977`, tool names) and the raw WS relay (`:148-187`, wire actions such as `CLICK_ELEMENT`). Both end in `askExtension()` (`:239`). `list_browsers` is implemented twice (`:151`, `:987`). `classifyError()` is at `:958`. |
+| Security fix | branch `claude/xtradevpilot-mcp-setup-6a4e3e`, `2a4e51b` | Loopback bind, Origin check, token (`~/.xtradevpilot/bridge-token` / `XTRADEVPILOT_TOKEN`), reply-socket pinning, `execute_script` via `chrome.scripting`, SDK token, 10 wire tests. Gaps: the extension-Origin hole above. `killPortOccupant` still SIGKILLs a running xtradevpilot bridge. `sdk/dist` was not rebuilt. The SDK reads the token before auto-start creates it. |
+| Extension SW | `extension/background.js` | `handleAction()` dispatch. `BRIDGE_URLS` (`:59`): 42819 is primary and 42820 is a second-bridge fallback; `ws://localhost` entries can resolve to `::1` and stall. `BROWSER_SESSION_ID` (`:57`) is regenerated on every SW restart. HAR, network and console buffers are per tab and cleared only when the tab closes. `MANAGE_COOKIES get_all` with no filter returns every cookie in Chrome. |
+| Content / page | `extension/content.js`, `extension/injected.js` | The Stop flag is reset at `content.js:1089`. Console hooks and stringify are in `injected.js:11-19`, which has no re-injection guard. Clean DOM keeps `data-automation-id` / `data-ph-at-id` (`content.js:1126`), which Workday/Phenom form tools need. |
+| CLI | `cli/index.js`, `cli/bridge-client.js` | Hard-coded port, no token. Replies are dropped when the `ws` package is used (`:41,:64`). File writers duplicate the MCP server's. |
+| SDK | `sdk/src` | `websocket.ts:141` lets the payload `action` override the command. `ACTION_MAP` points at missing handlers: `RECORD_USER_FLOW`, `MANAGE_STORAGE_AND_COOKIES`, `CLICK_TEXT`, `TRACE_ACTION_NETWORK`. |
+| Roadmap | `ROADMAP.md` Tier 4 | Already plans "confirmation layer, domain allowlist, audit log". This design delivers it. |
+
+## 5. Options considered
+
+### 5a. Edition model
+
+| Option | How it works | Pros | Cons |
+|---|---|---|---|
+| **A. Open core** | MIT `xtradevpilot` gets the guardrails: policy engine, redaction, local audit, webhook forwarder. Paid private package `@xtradevpilot/enterprise` gets the license, the fleet kit, admin CLI commands, signed Enterprise CRX, compliance pack and support. | Safety is never paywalled. Paid value is what MNCs buy: manageability, evidence, support. The MIT package stays clean for compliance scanners. | Small teams may never pay. |
+| B. Guardrails paid | Policy and audit sit behind the license. | More reasons to pay. | Gates safety. An expired license must not loosen restrictions, which gets awkward. |
+| C. Hosted SaaS control plane | Cloud console, SSO, policy sync, audit we store. | Best admin UX, recurring revenue. | Hosting cost, custody of customer data, long security reviews, against the free-tools constraint. |
+
+**Chosen: A.**
+- B is rejected because it gates safety.
+- C is rejected for now (cost and data custody before any customer exists); it is Phase 3.
+- The paid code is a **separate package**, not a folder in the MIT tarball, so SCA tools (FOSSA, Snyk) see a pure MIT `xtradevpilot`.
+
+### 5b. Where policy is enforced
+- **Extension:** every browser-touching action, checked against real tab URLs and target URLs. The policy comes from `chrome.storage.managed`, which the user cannot edit.
+- **Bridge:** tool/category checks on both command paths, file-path roots for Node-side tools, and audit.
+- Server-only enforcement was rejected: a user could run another server or a raw WS client.
+
+### 5c. License check
+Offline Ed25519 with `node:crypto` (chosen). Online activation was rejected because it phones home and breaks air-gapped installs.
+
+## 6. Design
+
+### 6.1 Editions
+
+| | Community (MIT, free) | Team | Enterprise |
+|---|---|---|---|
+| 51 tools, CLI, SDK | ✓ | ✓ | ✓ |
+| Hardened bridge, redaction, policy engine, local hash-chained audit, HTTPS webhook forwarder | ✓ | ✓ | ✓ |
+| `@xtradevpilot/enterprise`: `xtradevpilot license`, `policy apply` (validate and install a team policy file), `audit export --format csv\|jsonl --from --to`, audit retention controls | - | ✓ | ✓ |
+| Fleet kit: managed-policy schema docs and examples, `ExtensionInstallForcelist`/`ExtensionSettings` templates, self-hosted CRX with `update.xml` and a pinned ID, Windows install script with ACLs, Intune/Jamf/Google Admin guide, security whitepaper, DPA template, SBOM | - | - | ✓ |
+| Support | GitHub issues | email | SLA (owner decides) |
+
+- `get_bridge_status` reports the edition from the Node license verifier, never from what the extension claims.
+- The Enterprise CRX is the same source as Community, packed with a separate key, so it has its own pinned ID.
+
+### 6.2 Policy
+
+**Module.** `extension/policy-core.cjs`: a UMD/CommonJS file with pure functions and no Chrome or Node APIs.
+- Extension: `importScripts('policy-core.cjs')` in the SW.
+- Node: `createRequire(import.meta.url)('../extension/policy-core.cjs')` from `src/policy/index.js`.
+- It exports:
+  - `TOOL_CATEGORY` (tool → category);
+  - `ACTION_TOOL` (wire action → tool, including legacy SDK names);
+  - `compile(policyDoc)`;
+  - `decide(layers, request)`;
+  - `redactionLevel(layers, kind)`.
+
+**Policy document** (`schemaVersion: 1`; every field optional; an absent field means "no constraint from this layer"):
+```jsonc
+{
+  "schemaVersion": 1,
+  "domains": { "allow": ["*.corp.example.com", "corp.example.com"], "block": ["*.bank.com"] },
+  "tools":   { "allow": [], "deny": ["execute_script"], "denyCategories": ["cookies"] },
+  "redaction": { "cookies": "mask", "storage": "mask", "authHeaders": "mask", "passwords": "drop", "headerPatterns": ["^x-api-key$"] },
+  "confirm": { "categories": ["file_write", "script"] },
+  "session": { "maxMinutes": 240, "allowMultiBrowser": true },
+  "stopButton": { "agentCanResume": false },
+  "files": { "readRoots": ["~/Documents/uploads"], "writeRoots": ["~/xtradevpilot-out"] },
+  "audit": { "enabled": true, "includeArgs": "redacted", "retentionDays": 30,
+             "webhook": { "url": "https://siem.corp.example/hook", "authEnv": "XTRADEVPILOT_AUDIT_AUTH" } },
+  "bridge": { "extensionIdPin": ["abcdefghijklmnopabcdefghijklmnop"] }
+}
+```
+
+**Layers, not merged lists.** Each source is compiled into a separate layer. `decide()` allows a request only if **every** layer allows it. Within one layer:
+- `block` wins over `allow`.
+- A missing or empty `allow` means "anything".
+- Redaction: the strictest level across layers wins, in the order `drop` > `mask` > `off`.
+- `confirm` categories add up across layers.
+- `maxMinutes` takes the minimum.
+- `agentCanResume` is false if any layer says false.
+
+The sources:
+1. Chrome managed policy (`chrome.storage.managed`, schema `extension/managed_schema.json`, declared in the manifest under `storage.managed_schema`). The SW reports this layer to the bridge in its hello, so the bridge and `get_policy` know it.
+2. Machine policy file: `%ProgramData%\XtraDevPilot\policy.json` (Windows; the Enterprise install script sets ACLs with `icacls` to Administrators/SYSTEM:F, Users:RX) or `/etc/xtradevpilot/policy.json`.
+3. User policy: `XTRADEVPILOT_POLICY_FILE` if set, else `~/.xtradevpilot/policy.json`.
+4. Built-in defaults, which are always present:
+   - deny reading or writing `~/.xtradevpilot/**`, `~/.ssh/**` and the policy files;
+   - redaction `passwords:"drop"`, `authHeaders:"mask"`;
+   - cookie/storage *exports to disk* `mask`.
+
+Policy files are re-read when they change (`fs.watch`, debounced 500 ms). The extension listens to `chrome.storage.onChanged` for managed changes.
+
+**Glob rules.**
+- `example.com` matches exactly that host. `*.example.com` matches any subdomain but not the apex. Ports are ignored.
+- IPs and `localhost` match literally.
+- `about:blank` and `data:` are always allowed.
+- `chrome://`, `chrome-extension://`, `file://` and `devtools://` are denied unless a pattern names the scheme, e.g. `file://*`.
+- Each compiled policy is cached by its SHA-256.
+
+**Tool categories** (`TOOL_CATEGORY`, all 51 tools; a unit test fails if a tool in `ListTools` is missing):
+
+| Category | Tools |
+|---|---|
+| `read` | get_tab_info, list_tabs, get_dom_snapshot, get_clean_dom_snapshot, get_ax_tree, capture_screenshot, get_web_vitals, get_console_logs, get_network_logs, extract_structured_data, extract_job_details, assert_element_state, run_accessibility_audit, run_security_audit |
+| `navigate` | open_tab, navigate, list_browsers, switch_browser, set_viewport_size, scroll_page |
+| `input` | click_element, click_text, type_text, press_key, press_keys, mouse_action, touch_action, batch_execute, batch_fill_form, smart_select_combobox, wait_for_element, wait_for_user_click, highlight_element, upload_file, drop_files |
+| `script` | execute_script, inject_css, toggle_layout_debug_mode |
+| `network` | mock_network_response, clear_network_mocks, export_har, trace_action_network (also needs `input`) |
+| `cookies` | get_storage, manage_storage_and_cookies |
+| `file_write` | download_page_html, download_sources, reconstruct_source_tree, extract_api_endpoints, export_rea_evidence |
+| `admin` | reload_extension, record_user_flow |
+
+New tools `get_bridge_status`, `get_policy` and `resume_automation` are in category `meta`, which is always allowed.
+
+**Enforcement in the extension** (`background.js`):
+- `handleAction()` first awaits a module-level `policyReady` promise. It loads managed, session and local storage. If the managed read errors, every action except `meta` fails closed with `POLICY_UNAVAILABLE`. The hello v2 message is sent only after `policyReady`.
+- Then `decide()` runs on:
+  - the tool, via `ACTION_TOOL`;
+  - the **real** tab URL from `chrome.tabs.get`;
+  - every target URL in the action:
+    - `NAVIGATE`/`OPEN_TAB`: the destination;
+    - `MANAGE_COOKIES`: `url`/`domain`. `get_all` without a filter is rewritten to only return cookies of allowed domains when an allow list exists, and always drops blocked domains;
+    - `DOWNLOAD_SOURCES`: each fetched URL; blocked ones are skipped and reported.
+- Composite actions: `BATCH_EXECUTE` and `BATCH_FILL_FORM` check every step's tool before running any step. `TRACE_ACTION` needs both `network` and `input`.
+- Reads are filtered by origin:
+  - `LIST_TABS` replaces the URL and title of blocked tabs with `"[blocked by policy]"`;
+  - HAR, network and console entries whose origin is blocked are dropped at read time.
+- Navigation guard: `chrome.tabs.onUpdated` (`changeInfo.url`, so no new permission) re-checks the sticky working tab. If it lands on a blocked origin, later actions on it fail with `POLICY_DENIED` until it navigates back.
+
+**Enforcement in the bridge** (`mcp-server/index.js`):
+- Both command paths call one new function `dispatch(action, payload, ctx)`.
+- `ctx` is `{via:'mcp'|'ws', tool, client}`:
+  - MCP calls map tool → action as today;
+  - WS relays map action → tool with `ACTION_TOOL`.
+- `dispatch` does three things:
+  - tool/category check against the Node-side layers plus the managed layer the extension reported;
+  - file-root checks for every agent-supplied path (`upload_file.filePath`, `drop_files.filePaths[]`, `outputPath`/`outputDir`/`inputDir`/`inputPath` of the file tools), using `src/util/safe-path.js` (`resolveWithin(roots, p)`);
+  - audit.
+- Domain checks stay in the extension, which knows the real URLs.
+- Community default: `files.*Roots` is unset, so paths are unconstrained except for the built-in deny list. That keeps today's behaviour.
+
+**Stop / resume**:
+- The authoritative flag lives in `background.js` and is persisted in `chrome.storage.session` as `{stopped, reason, at}`.
+- `handleAction()` rejects every action with `AUTOMATION_STOPPED` while it is set. Exceptions: `RESUME_AUTOMATION`, `STOP_AUTOMATION`, and `meta`.
+- The resets at `background.js:109` and `content.js:1090-1093` are removed.
+- The popup Stop button and the in-page badge both message the background, which forwards to all content scripts.
+- `resume_automation` works only when `agentCanResume` is true. That is the Community default, so XtraOS keeps working. Otherwise only the popup's Resume button clears the flag.
+- **Session limit:** `maxMinutes` counts from the first command after the last resume. When it runs out, the flag is set with `reason:"session_expired"`. `allowMultiBrowser:false` makes the bridge refuse a second browser registration.
+
+**Confirmation**:
+- For a `confirm` category, the SW opens an **extension-origin** window: `chrome.windows.create({type:'popup', url:'confirm.html?req=…', focused:true})`, so page JS cannot see or click it. It shows tool, origin and summarized args, with Allow once / Allow for this session / Deny.
+- "This session" is scoped to `(category, origin)` and lasts until the next Stop or SW restart; it is kept in `chrome.storage.session`.
+- No answer in 60 s counts as Deny (`CONFIRMATION_DENIED`). Stop takes precedence: a stopped session never prompts.
+- Timeouts: the bridge already extends timeouts from `payload.timeoutMs`. For confirm categories, `dispatch` sets 75 s. The CLI and SDK use `policy-core` to know the category and raise their own client timeout to 80 s for those actions.
+
+### 6.3 Audit
+
+**Record** (one JSON line):
+```json
+{"v":1,"src":"bridge","ts":"2026-12-09T10:00:00.000Z","seq":42,"prev":"<sha256 hex of previous line>","host":"LAPTOP-1","osUser":"om",
+ "client":{"via":"mcp","name":"claude-code","version":"x"},"browserId":1,"tabOrigin":"https://app.corp.example.com",
+ "tool":"click_element","action":"CLICK_ELEMENT","category":"input","args":{"selector":"#save"},
+ "decision":"allow","rule":null,"outcome":"ok","errorCode":null,"durationMs":120}
+```
+- `client` comes from MCP `initialize.clientInfo`. For WS clients it is `{via:"ws", name: hello.clientName || "unknown"}`. The CLI, SDK and XtraOS will send `clientName` (an additive field).
+- `args` are redacted:
+  - `type_text.text` becomes `{"len":N}` unless `includeArgs:"full"`;
+  - URLs are reduced to origin + path;
+  - file paths are kept, because admins need them.
+- `tabOrigin` comes from the extension's reply. Every reply now carries an additive `meta:{tabUrl}` field that old servers ignore.
+
+**Writer** (`src/audit/index.js`):
+- `fs.appendFileSync` of one line per event to `~/.xtradevpilot/audit/bridge-YYYY-MM-DD.jsonl`, created with mode 0700 on POSIX; on Windows the default per-user profile ACL applies.
+- The chain continues across days and restarts. On startup the writer reads the last line of the newest file. A partial last line is truncated and recorded as a `{"event":"audit_recovered"}` record.
+- `retentionDays` (default 30) deletes older files at startup and daily.
+- `xtradevpilot audit verify [--from]` recomputes the chain.
+
+**Extension copy**:
+- The SW keeps its own chain (`src:"extension"`) in `chrome.storage.local`:
+  - a ring of the last 5000 events;
+  - a persistent `installSessionId`, created once and stored, so SW restarts no longer change it;
+  - a monotonic `seq`.
+- All writes go through an in-memory promise mutex, so concurrent completions do not drop events.
+- On each hello the extension sends the events after the bridge's `lastAckedSeq`. The bridge writes them to `extension-YYYY-MM-DD.jsonl` (a separate chain, never merged).
+- The popup has **Export audit**, which downloads the ring as JSONL. This keeps the record of actions sent by a modified or foreign server, without any extension-side network forwarding.
+
+**Webhook forwarder** (`src/audit/webhook.js`, MIT):
+- Batches of up to 100 events or every 5 s, `POST` JSON to `audit.webhook.url`.
+- The `Authorization` header value is read from the env var named in `authEnv`, never from the file.
+- Retry backoff: 1, 2, 4 … 60 s. Buffered in memory up to 10 000 events; overflow drops the oldest and writes an `audit_dropped` record to the local file.
+- The local file is the source of truth, so nothing is lost.
+
+**Shutdown:** `cleanupAndExit` (`mcp-server/index.js:1586`) flushes the webhook queue with a 2 s cap before exit. Local writes are already synchronous.
+
+### 6.4 Bridge protocol (backward compatible)
+
+- **Merge `2a4e51b`, then close its hole.**
+  - A socket whose Origin is `chrome-extension://` may only **register as a browser**. Relaying commands (`{id, action}` from the client) always requires the pairing token, whatever the Origin.
+  - If `bridge.extensionIdPin` (any layer) or `XTRADEVPILOT_EXTENSION_ID` is set, other extension IDs are refused at the handshake.
+  - Community has no pin by default. `list_browsers` shows each browser's `extensionId`, and the bridge logs a warning when two different IDs register.
+  - The official Chrome Web Store ID is added to the default pin list once the listing exists (open question 8).
+- **No more killing a live bridge.** On `EADDRINUSE` a new server process checks whether the occupant answers with a valid `HELLO_ACK` to the token (500 ms timeout).
+  - If it answers, the new process runs in **client mode**: its MCP tool calls are relayed over WS to the existing bridge with the token. The existing bridge does policy and audit, so there is one writer.
+  - It kills the occupant only if it is an xtradevpilot process (the command-line check from `2a4e51b`) that does not answer.
+- **Hello v2:**
+  - The extension sends `{role:'extension', sessionId: installSessionId, meta, protocol:2, extVersion, managedPolicy, lastAuditSeq}`.
+  - The bridge replies `{type:'HELLO_ACK', protocol:2, serverVersion, lastAckedSeq}`.
+  - No `protocol` field means protocol 1: it still works, `get_bridge_status.outdatedExtension=true`, and a warning is logged.
+  - The current server only reads `role/sessionId/meta`, so the extra fields are safe with an old server.
+- **Clients:** the CLI and SDK send `{type:'AUTH', token, clientName, protocol:2}` first.
+  - SDK: `readBridgeToken()` moves from the constructor into `WebSocketTransport.connect()`, after `ensureServerRunning()`. `ClientOptions.token` is optional, and `sdk/dist` is rebuilt.
+  - CLI: `--port`, `--token`, and the env vars `XTRADEVPILOT_PORT`/`XTRADEVPILOT_TOKEN`.
+- **Errors:**
+  - The wire `error` stays a string, prefixed `"[CODE] message"`, with an additive field `errorCode`.
+  - `classifyError()` reads a leading `[CODE]` before its regexes.
+  - The MCP result shape stays `{error:{code,message,hint},durationMs}`.
+  - New codes: `POLICY_DENIED`, `POLICY_UNAVAILABLE`, `CONFIRMATION_DENIED`, `AUTOMATION_STOPPED`, `LICENSE_REQUIRED`, `OUTDATED_EXTENSION`, `UNKNOWN_ACTION`.
+- **New MCP tools:**
+  - `get_bridge_status`: `{serverVersion, protocol, browsers:[{browserId, extensionId, extVersion, protocol}], policyHash, edition, licenseExpiresAt, audit:{file, lastSeq, webhook:{ok, queued}}, stopped}`.
+  - `get_policy`: `{layers:[{source, hash, doc}], effective:{…}}`.
+  - `resume_automation`: `{}` → `{resumed:true}` or `AUTOMATION_STOPPED` / `POLICY_DENIED`.
+- `mcp-server/index.js:321` reports the real version from `package.json`.
+- `BRIDGE_URLS` drops the `ws://localhost:*` entries; 42820 stays as the second-bridge fallback.
+
+### 6.5 Licensing (`@xtradevpilot/enterprise`)
+
+**File:**
+```json
+{"licenseId","org","tier":"team|enterprise","seats","features":["audit-export","policy-apply","fleet-kit"],"issuedAt","expiresAt","graceDays":14,"sig"}
+```
+- `sig` is Ed25519 over the canonical JSON of the other fields: keys sorted recursively, no whitespace, UTF-8.
+- Lookup order: `XTRADEVPILOT_LICENSE` (a path, or inline JSON), then `~/.xtradevpilot/license.json`, then the machine path next to the machine policy.
+- `xtradevpilot` loads the paid package with an optional `import('@xtradevpilot/enterprise')`. If it is missing, paid CLI commands print an install hint.
+- Seats are contractual and shown in `get_bridge_status`; no metering.
+
+**Expiry:**
+- After `expiresAt + graceDays`, the paid CLI commands return `LICENSE_REQUIRED`.
+- Policy enforcement, local audit and the webhook **keep running**. Expiry never creates a compliance gap or loosens a restriction.
+
+**Issuing:** `enterprise/tools/issue-license.mjs` lives in the private repo. It takes `--key <path>`; the key is never committed and `*.key` is in `.gitignore`.
+
+### 6.6 Fleet deployment and identity (Enterprise kit)
+
+- The kit uses force-install by pinned ID with `ExtensionSettings`, and blocks developer mode (`ExtensionDeveloperModeSettings`) so a modified unpacked copy cannot replace it.
+- `runtime_blocked_hosts` mirrors `domains.block` as defence in depth.
+- Self-hosted CRX plus a `update.xml` template.
+- A Windows install script installs Node, the bridge, the machine policy and ACLs.
+- Identity in the audit is `osUser`, plus an optional managed-policy field `userLabel` that admins can fill per user via MDM variables.
+- No `identity` permission; real SSO comes with Phase 3.
+
+### 6.7 Performance targets
+
+Measured by `tests/perf.e2e.mjs`, which uses the fake-extension harness of the wire test for bridge numbers and a fixture page `tests/fixtures/big-form.html` (5 000 nodes) for live numbers.
+
+| Metric | Today | Target | How |
+|---|---|---|---|
+| JSON tool results (`list_tabs`, `list_browsers`, `get_ax_tree`, `extract_structured_data`, `get_network_logs`) | pretty-printed at `:1568` | ≥15% fewer bytes | compact JSON; `XTRADEVPILOT_PRETTY=1` restores pretty output. `get_clean_dom_snapshot` returns HTML and is unaffected. |
+| `get_clean_dom_snapshot` | keeps every `data-*` and our own HUD nodes | ≥10% smaller on fixture | drop `#xtradevpilot-*` nodes; keep only `data-testid`, `data-test`, `data-cy`, `data-qa`, `data-automation-id`, `data-ph-at-id`; blank `value` on password inputs |
+| `click_text` on 5 000 nodes | `findAllByText` already uses one TreeWalker pass with a per-search cache; `wait_for_element`/`batch_fill_form` poll every 100 ms (`content.js:337-361`) | p95 < 150 ms | measure first and change nothing if already under target. If over: in `waitForElement`, replace the 100 ms poll with a `MutationObserver` retry, and fall back to a 250 ms poll |
+| `list_browsers`, N browsers | serial 2 s calls, implemented twice | ≤2.1 s for any N | one shared `listBrowsers()` with `Promise.all` |
+| Console capture | one IPC message per line, sync stringify (`injected.js:11-19`) | ≤1 IPC message per 250 ms | safe-stringify (circular/BigInt) and batching in `injected.js`, flush on `pagehide`; `window.__xdpInjectedLoaded` guard |
+| Policy check | - | <2 ms p95 | compiled and cached by hash |
+| Audit append | - | <1 ms p95 | `appendFileSync` of one line |
+| Extension size | 2.4 MB `icon.png` | <300 KB | resized PNGs |
+
+### 6.8 Known issues to fix (verified)
+
+| P | Issue | Evidence | Fix |
+|---|---|---|---|
+| P0 | Unauthenticated bridge; extension-Origin hole | `:85`; branch `:81-87,:251-259` | 6.4 |
+| P0 | Owner PII in popup; owner path in server | `popup.js:2-39`; `mcp-server/index.js:1176` | delete; autofill uses a profile the user saves in `chrome.storage.local` |
+| P0 | Path traversal and unrestricted agent file paths | `sourcemap-unpacker.js:23-25`, `cli/index.js:676-684`, server `download_sources`, `upload_file`, `drop_files`, export tools | `src/util/safe-path.js` + built-in deny list + `files` roots (6.2) |
+| P0 | Stop undone by next command; popup Stop never reaches the background | `background.js:109`, `content.js:1089-1093`, `popup.js:128` | 6.2 Stop/resume |
+| P0 | Unredacted exports to disk; passwords in recorder | `rea-exporter.js:69-72`, `content.js:2475-2515` | `src/redact/index.js` at export; recorder writes `process.env.XDP_PASSWORD` placeholders |
+| P0 | CLI has no token; SDK first-run token race; stale `sdk/dist` | `cli/bridge-client.js`; `websocket.ts` (branch) | 6.4 clients |
+| P1 | CLI drops all replies with `ws` package | `cli/bridge-client.js:41,64` | `data.toString()`; `"engines":{"node":">=18"}` |
+| P1 | SDK payload overrides action; 4 unmapped actions | `websocket.ts:141`, `ACTION_MAP` | `subAction`; map to `RECORD_FLOW`, `MANAGE_COOKIES`/`GET_STORAGE`, `CLICK_ELEMENT` + `text=`, `TRACE_ACTION` |
+| P1 | Tab-scoped tools drop `args.tabId` | `mcp-server/index.js`: `wait_for_user_click` :1044, `clear_network_mocks` :1285, `inject_css` :1288, `toggle_layout_debug_mode` :1291, `get_web_vitals` :1294, `run_security_audit` :1297, `run_accessibility_audit` :1300, `get_network_logs` :1309, `get_console_logs` :1312, `get_storage` :1324; plus any multi-line call the new wire test `tabId passthrough` catches | pass `tabId`; the wire test sends `tabId:7` to every tab-scoped tool and asserts the fake extension receives it |
+| P1 | `browserId` argument permanently switches the default browser | `:983` | per-call only |
+| P1 | `extract_api_endpoints` swallows write errors | `catch (e) {}` in the handler | return `saveError` |
+| P1 | Re-injection: `injected.js` not re-injected, no guards | `background.js:1579-1581` | inject both, add guards |
+| P1 | `trace-action` CLI fallback repeats the action | `cli/index.js:913-924` | fall back only on `UNKNOWN_ACTION` |
+| P1 | REA exporter counts 0 requests | `rea-exporter.js:24,54` | accept `{log:{entries}}` and `{entries}` |
+| P1 | Version drift (8 places) | survey | `scripts/sync-version.mjs`, CI check |
+| P1 | Duplicate file writers in CLI and server | `cli/index.js`, `mcp-server/index.js` | shared `src/io/*.js` (`saveSources`, `saveHar`, `saveHtml`, `saveScreenshot`) |
+| P2 | Unused `pageCapture`, redundant `activeTab` | `manifest.json` | remove (removing permissions doesn't disable installs) |
+| P2 | Stale zips, 2.4 MB icon, dead devtools files, duplicate templates, stray SDK outputs, legacy `sdk/index.js` | survey | delete; zip built in CI only |
+| P2 | CLI flag parser; `--tab-id` ignored; empty record save; non-PNG screenshots | `cli/index.js:27-34,767,780,825,599` | fix, each with a unit test |
+| P2 | Highlights/attributes left behind; unescaped generated Playwright code | `content.js:1341-1383,2509-2513` | restore; `JSON.stringify` the literals |
+| P2 | SDK auto-start path; `waitForSelector` string-matches the DOM | `server-manager.ts`, `page.ts` | add `"exports"` to root `package.json` (keeping every current deep path) and resolve from it, forward `XTRADEVPILOT_PORT`; use `WAIT_FOR_ELEMENT` |
+| P2 | Tests: `npm test` needs a browser; `init_skill.test.js` writes into the repo | `package.json`, `tests/init_skill.test.js:39-66` | `npm test` = unit + wire; `npm run test:live` = CLI suite; init-skill test uses `os.tmpdir()` and checks there |
+
+## 7. Implementation plan
+
+Every step comes with tests and is committed only with the owner's OK. Phases ship on their own.
+
+**Phase 0: safe base (Community 2.8.0).**
+
+| # | Files | Change |
+|---|---|---|
+| 0.1 | merge `claude/xtradevpilot-mcp-setup-6a4e3e` | then close the Origin hole, add client mode in place of kill (6.4), rebuild `sdk/dist`; wire tests for all three |
+| 0.2 | `extension/popup.js`, `popup.html`, `mcp-server/index.js:1176` | remove PII and the owner path |
+| 0.3 | `src/util/safe-path.js` (new), `sourcemap-unpacker.js`, `cli/index.js`, `mcp-server/index.js` | containment + built-in deny list; tests with `../`, `./../`, `a/../../`, absolute, UNC, symlink |
+| 0.4 | `cli/bridge-client.js`, `cli/index.js`, `sdk/src/transports/websocket.ts`, `sdk/src/browser.ts` | AUTH handshake, port/token flags, Buffer fix, close handler, `subAction`, ACTION_MAP |
+| 0.5 | `extension/background.js`, `content.js`, `popup.js` | Stop/resume in the background, `resume_automation`, injection guards, `installSessionId` |
+| 0.6 | `src/redact/index.js` (new), `src/bridge/rea-exporter.js`, `extension/content.js` recorder (`:2470-2520`) | redaction on exports (Appendix A.5) |
+| 0.7 | remaining P1 rows | one commit each where practical |
+| 0.8 | `scripts/sync-version.mjs`, `package.json`, `.github/workflows/ci.yml` (new) | version sync; CI runs `npm test` on Node 18/20/22 on Windows and Ubuntu, plus a no-outbound-host grep test |
+| 0.9 | P2 cleanup | Delete `xtradevpilot-extension.zip`, `website/public/xtradevpilot-extension.zip`, `extension/devtools.html`, `extension/devtools.js`, `extension/panel.html`, `sdk/index.js` (and `sdk/examples/test_automation.js` that uses it), stray `sdk/examples/*.{js,d.ts,map}` and `sdk/tests/unit/*.{js,d.ts,map}` outside `sdk/src`. Make `.agents/skills/xtradevpilot/*` and `.cursor/rules/xtradevpilot.mdc` copies generated from `cli/templates/*` by `scripts/sync-version.mjs`. Replace `extension/icon.png` with `icon-16/32/48/128.png` (new) referenced in `manifest.json` and `popup.html`. Remove `pageCapture` and `activeTab`. |
+
+**Phase 1: guardrails (Community 2.9.0).**
+- `extension/policy-core.cjs`, `extension/managed_schema.json`, `extension/confirm.html|js` (new);
+- `src/policy/index.js`, `src/audit/index.js`, `src/audit/webhook.js` (new);
+- `dispatch()` in `mcp-server/index.js`; hello v2; the three meta tools;
+- CLI `policy show|validate`, `audit tail|verify`;
+- perf items from 6.7.
+
+Tests:
+- `tests/unit/policy.test.js`: layers, globs, schemes, all 51 tools categorised, composites;
+- `tests/unit/audit.test.js`: chain, recovery, retention, redaction, mutex ordering;
+- wire tests: `POLICY_DENIED` on both paths, protocol-1 extension, client mode, error prefix parsing.
+
+**Phase 2: paid package (3.0.0 + `@xtradevpilot/enterprise` 1.0.0).** Private repo:
+- `src/license.js`, the `license`, `policy apply` and `audit export` commands;
+- the fleet kit (`deploy/`), Enterprise CRX packing in CI (the key is a GitHub Actions secret the owner provides);
+- `docs/` (admin guide, whitepaper, DPA, SBOM via `npx @cyclonedx/cyclonedx-npm`).
+
+**Phase 3 (on demand):** a self-hosted control plane with OIDC/SAML, Splunk/syslog forwarders, ADMX, an LTS branch. Each gets its own design doc.
+
+Parallel work: after 0.1, steps 0.2, 0.3, 0.4 and 0.6 touch different files. In Phase 1, policy and audit can be built separately and then wired into `dispatch()`.
+
+## 8. Testing and rollout
+
+- **Unit (browser-free, `node --test tests/unit`):** safe-path, redact, policy, audit, license (with a throwaway key pair), version sync, CLI arg parser.
+- **Wire (`tests/mcp-wire.e2e.mjs`, extended):**
+  - token required for relays even with an extension Origin;
+  - pin enforced;
+  - client mode;
+  - policy deny on both paths;
+  - protocol 1 compatibility;
+  - `browserId` not sticky;
+  - compact JSON;
+  - `[CODE]` errors.
+- **Live (`npm run test:live` + manual, owner's Chrome after "Load unpacked"):**
+  - Stop persists across commands and SW restarts;
+  - a blocked domain is refused after navigation;
+  - `cookies get_all` is filtered;
+  - the confirm window works and page JS cannot touch it;
+  - managed policy via `HKCU\Software\Policies\Google\Chrome\3rdparty\extensions\<id>\policy`.
+- **Perf:** `tests/perf.e2e.mjs` before and after, with targets from 6.7.
+- **Compatibility, before each release:**
+  - XtraOS `browser.rs` smoke test (token + `CLICK_ELEMENT` + `GET_TAB_INFO`);
+  - diff the MCP tool list: 51 names present, schemas are supersets.
+- **Rollout:**
+  - 2.8.0 needs no new extension permissions; users reload the extension for the code changes (a known gotcha).
+  - 2.9.0 adds `storage.managed_schema` and no new permissions.
+  - Release notes: raw WS clients need the token.
+- **Rollback:**
+  - `npx xtradevpilot@2.7.1` stays installable.
+  - With no policy files and no managed policy, 2.9.0 behaves like 2.8.0 plus the defaults (Stop fix, redacted exports, file deny list).
+
+## 9. Risks and open questions
+
+**Risks**
+- *A modified extension or bridge ignores policy.* Enterprise must force-install the pinned CRX and block developer mode (6.6). A swapped bridge can drop bridge audit; the extension's own ring still records the actions. Documented.
+- *Same-user processes can read the token and forge Origins.* The threat model treats the local OS user as trusted (Chrome does too). Stated in the whitepaper.
+- *Policy fails closed when managed storage errors.* This could block a fleet on a Chrome bug. `POLICY_UNAVAILABLE` names the cause, and the admin guide covers it.
+- *Raw WS clients we don't know about break on the token requirement.* Release notes; `XTRADEVPILOT_TOKEN` is easy to set.
+- *Solo maintainer workload.* Phase 2/3 scope is kept to what a first customer needs.
+
+**Open questions for the owner.** Phase 0 can start without answers; questions 1-3 are needed before Phase 2.
+1. Accept option A: guardrails free and MIT, fleet/compliance/support paid in a separate private package?
+2. Pricing: suggested Team $15/user/month (minimum 5), Enterprise from $40/user/month billed annually with SLA. Your call.
+3. The SLA you can staff, and the legal entity that signs contracts.
+4. Raw cookie/storage *tool results* by default (backward compatible, recommended), with masking only for disk exports? Or mask results too?
+5. Community `agentCanResume` default true (XtraOS unchanged, recommended) or false?
+6. Brand: "XtraDevPilot Enterprise" or a separate name?
+7. Publish Phase 0 as 2.8.0 to npm as soon as it is done? Recommended: yes, since 2.7.1 is unsafe.
+8. Should the Community extension go on the Chrome Web Store, so a stable ID can be pinned by default?
+
+## 10. Review log (Goldfish)
+
+Codex was over its usage limit (resets Dec 23), so every pass used the first fallback, **Antigravity (Gemini)**, read-only (`--mode plan --sandbox`).
+
+| Pass | CLI | Finding | Decision |
+|---|---|---|---|
+| Comprehension | agy | Summary matched the intent. About 20 ambiguities: allow-list merge vs. "empty = all"; multi-source merge order; glob/apex/schemes; confirmation scope; maxMinutes; extension forward auth; hash chain across restarts; license vs. extension features; canonical JSON; consumer connection; port 42820; payload shapes | Accepted, all answered in 6.2-6.5 (layers, globs, schemes, confirm scope, session semantics, canonical JSON, hello/status shapes). 42820 and XtraOS connection stated in 4 and the header. |
+| Antagonistic | agy | B: any extension Origin can relay commands without the token | Accepted (verified on the branch, `:171`, `:251`); 6.4 requires the token for relays plus optional pin |
+| | | B: `2a4e51b` breaks XtraOS; SDK token race; stale `sdk/dist` | XtraOS part rejected: `browser.rs` already reads the token. SDK race and dist accepted (6.4, step 0.1/0.4) |
+| | | B: domain bypasses (cookies `get_all`, NAVIGATE/OPEN_TAB target, DOWNLOAD_SOURCES fetches, retained logs, LIST_TABS) | Accepted; 6.2 checks target URLs and filters reads |
+| | | B: allow-list intersection inverts policy | Accepted; changed to per-layer evaluation |
+| | | B: SW cold-start race fails open | Accepted; `policyReady` gate, fail closed, `storage.onChanged` |
+| | | B: in-page confirmation HUD spoofable; client timeouts too short | Accepted; extension-origin popup window, `(category, origin)` scope, 75/80 s timeouts |
+| | | B: extension cannot read env vars for SIEM auth | Accepted; dropped extension-side forwarding, the ring is exported from the popup instead |
+| | | B: unrestricted agent file paths; hard-coded owner path `:1176` | Accepted (verified); `files` roots + built-in deny list, P0 |
+| | | M: server-side check lacks URL; two command paths | Accepted; one `dispatch()`, domain checks only in the extension |
+| | | M: composite tools bypass categories | Accepted |
+| | | M: wrong claim, Stop reset is at `background.js:109`, popup never notifies the background | Accepted (verified); 1 and 6.2 corrected |
+| | | M: second MCP server kills the live bridge | Accepted; client mode |
+| | | M: audit ring dedupe/hash chain across SW restarts | Accepted; persistent `installSessionId`, mutex, separate chains |
+| | | M: `identity.email` optional permission unusable; `webNavigation` disables installs | Accepted; both dropped (`tabs.onUpdated`, `userLabel`) |
+| | | M: WS error shape and `classifyError` codes | Accepted; `[CODE]` prefix + `errorCode` |
+| | | M: MIT + commercial code in one tarball | Accepted; separate private package |
+| | | M: Phase 2 too big for zero customers; expiry behaviour undefined | Accepted; Splunk/syslog/spool/ADMX/LTS moved to Phase 3; expiry never stops enforcement or audit |
+| | | M: wrong perf claim (clean DOM is HTML) and stripping Workday/Phenom attributes | Accepted (verified `content.js:1126`); 6.7 corrected |
+| | | M: `node:vm` pitfalls; `require.resolve` needs `exports` | Accepted; `.cjs` + `createRequire`; add `exports` |
+| | | M: more unmapped SDK actions; 13 tools ignore `tabId` | Accepted; P1 rows |
+| | | m: duplicate `list_browsers`/file writers; NTFS modes; `localhost` IPv6 stall; console batching belongs in `injected.js`; maxMinutes lifecycle; init-skill test | Accepted, all reflected |
+| Readiness r1 | agy | NO-GO: line refs shifted (`:1176`, `:1586`, `:983`, branch `:171`/`:251-259`, `websocket.ts:141`); wrong perf claim (`findAllByText` already a TreeWalker with a cache); tabId list wrong; version places 8 not 9; missing signatures, storage keys, wire messages, env vars, hash genesis, webhook contract, error hints, test scripts, cleanup file list, client-mode semantics for Node-side tools | Accepted, all verified. Refs fixed; perf row changed to measure-first; tabId row lists the real tools + wire test; Appendix A added with interfaces. Explicitly left to implementation: popup layout and exact CLI help text. |
+| Readiness r2 | agy | 1st try timed out (no output); narrower retry: NO-GO with 12 gaps (extension chain vs bridge-added fields, retention vs verify, client-mode policy/meta relays and failover, CLI confirm timeouts, merge rules for audit/headerPatterns, which managed policy applies, confirm data fetch, `drop_files` arg is `filePaths`, CLI file roots, cookie domain matching, resume bypassing session expiry, extension audit scope) | Accepted, all verified; answered in A.7. Not re-run: the skill caps readiness at 2 rounds. Remaining risk: smaller gaps will surface during implementation; the doc gets updated before the code when that happens. |
+
+## Appendix A. Interfaces for Phase 0-1
+
+### A.1 Env vars and paths
+
+| Name | Default | Purpose |
+|---|---|---|
+| `XTRADEVPILOT_HOME` | `~/.xtradevpilot` | Root for token, user policy, audit and license. Tests point it at a temp dir. |
+| `XTRADEVPILOT_PORT` | `42819` | Bridge port (exists today) |
+| `XTRADEVPILOT_TOKEN` | contents of `$HOME/bridge-token` | Pairing token (exists on the branch) |
+| `XTRADEVPILOT_EXTENSION_ID` | unset | Pin, comma-separated list |
+| `XTRADEVPILOT_POLICY_FILE` | `$HOME/policy.json` | User policy layer |
+| `XTRADEVPILOT_AUDIT_DIR` | `$HOME/audit` | Audit files |
+| `XTRADEVPILOT_PRETTY` | unset | `1` = pretty JSON results |
+| `XTRADEVPILOT_MACHINE_DIR` | `%ProgramData%\XtraDevPilot` or `/etc/xtradevpilot` | Machine policy and license (override for tests) |
+
+### A.2 `extension/policy-core.cjs`
+
+```js
+// request
+{ tool: string, action?: string, category?: string, urls: string[] /* real tab URL first, then targets; may be [] */,
+  subTools?: string[] /* composite steps */, paths?: {read: string[], write: string[]} /* Node only */ }
+// compile(doc) -> Layer  { source, hash, domains:{allow:RegExp[]|null, block:RegExp[]}, tools:{allow:Set|null, deny:Set, denyCategories:Set},
+//                          redaction:{cookies,storage,authHeaders,passwords,headerPatterns:RegExp[]}, confirm:Set, session, stopButton, files, audit, bridge }
+//   throws PolicyError('[POLICY_INVALID] ...') if schemaVersion !== 1 or a field has the wrong type
+// decide(layers: Layer[], request) -> { allow: boolean, code: null|'POLICY_DENIED', rule: null|string /* e.g. "machine:domains.block:*.bank.com" */,
+//                                       category: string, confirm: boolean }
+// redactionLevel(layers, kind: 'cookies'|'storage'|'authHeaders'|'passwords') -> 'off'|'mask'|'drop'
+// effective(layers) -> plain JSON used by get_policy.effective
+// TOOL_CATEGORY: {tool: category}   ACTION_TOOL: {WIRE_ACTION: tool}
+```
+
+URL rules:
+- An empty `urls` list means only tool checks apply. Examples: `LIST_BROWSERS`, `RELOAD_EXTENSION`, `SET_VIEWPORT_SIZE`.
+- `localhost` also matches `127.0.0.1` and `[::1]`.
+- `blob:` URLs are checked against their inner origin.
+- Our own `chrome-extension://<self>/` pages are always allowed.
+- Hosts are compared case-insensitively.
+
+`ACTION_TOOL` holds every wire action `handleAction()` handles. Extra entries:
+- Internal and legacy actions map to `meta`: `STOP_AUTOMATION`, `RESUME_AUTOMATION`, `PAGE_STATE`, `CURSOR`, `GET_BRIDGE_STATUS`.
+- `GET_CANVAS_SNAPSHOT` maps to `capture_screenshot`.
+- `COLLECT_SOURCE_URLS` maps to `download_sources`.
+- `MANAGE_STORAGE` and `MANAGE_COOKIES` map to `manage_storage_and_cookies`.
+- Legacy SDK names map to their tool: `MANAGE_STORAGE_AND_COOKIES`, `CLICK_TEXT`, `TRACE_ACTION_NETWORK`, `RECORD_USER_FLOW`.
+
+A unit test enumerates the `case`/`if (action ===` strings in `background.js` and `content.js`, and fails on any unmapped action. An unknown action is denied with `UNKNOWN_ACTION`.
+
+`extension/managed_schema.json` is a Chrome policy JSON Schema (`type: object`). It has the same properties as the policy document in 6.2, plus `userLabel` (string). Each nested object declares `properties`, and arrays declare `items: {type: string}`.
+
+### A.3 Storage keys (extension)
+
+- `chrome.storage.local`:
+  - `xdp.installSessionId` (string);
+  - `xdp.audit.seq` (number);
+  - `xdp.audit.prev` (hex);
+  - `xdp.audit.ring` (array, max 5000);
+  - `xdp.audit.lastAcked` (number);
+  - `xdp.autofillProfile` (`{fields: [{selector, value, action}]}`, the same shape the old preset used, with no default content).
+- `chrome.storage.session`:
+  - `xdp.stop` = `{stopped, reason: 'user'|'session_expired'|'policy', at}`;
+  - `xdp.sessionStart` (ms; set on first command after resume, and reset by resume);
+  - `xdp.grants` = `{"<category>|<origin>": true}`.
+
+### A.4 Messages
+
+**Bridge to client WS:**
+- `AUTH` `{type:'AUTH', token, clientName?, protocol?}` gets `{type:'AUTH_RESULT', ok, protocol:2, serverVersion}`. Clients must await `AUTH_RESULT` before sending commands.
+- The branch's `UNAUTHORIZED: ...` error text stays as it is (XtraOS `map_error` matches that prefix); the code is sent in the additive `errorCode` field.
+- A rejected pin or bad token closes the socket with code 4401 and reason `unauthorized`.
+- The pin is checked at the handshake (Origin) and again against `meta.extensionId`. The pin list is re-read on policy change, and already-connected sockets that no longer match are closed with 4401.
+
+**Client mode** (second MCP server):
+- It probes with `AUTH`; `AUTH_RESULT.ok` means a live bridge.
+- Browser-bound tools relay `{id, action, ...}` to that bridge. Node-side tools run locally in the client-mode process: `reconstruct_source_tree`, `extract_api_endpoints`, file reads for `upload_file`/`drop_files`, and writing results to disk.
+  - These local runs use the same `src/policy` layers. They write audit records through the relay message `{type:'AUDIT', event}`, which the bridge writes to its chain.
+- If the bridge connection drops, the client-mode process retries for 5 s. It then tries to become the bridge itself (bind the port), and fails tool calls with `BRIDGE_DISCONNECTED` meanwhile.
+
+**Extension to bridge:**
+- Audit sync: `{type:'AUDIT_SYNC', events:[...]}`, sent after `HELLO_ACK`, at most 200 events per message. The bridge replies `{type:'AUDIT_ACK', lastAckedSeq}`.
+- Reply metadata: `{id, result, meta:{tabUrl}}`. `meta` is a sibling of `result`, so `result` is unchanged. `tabUrl` is absent for non-tab actions.
+
+**Extension-internal** (`chrome.runtime.sendMessage`):
+- `{type:'XDP_STOP'}`, `{type:'XDP_RESUME'}`, `{type:'XDP_EXPORT_AUDIT'}` (popup → SW).
+- `{type:'XDP_CONFIRM_RESULT', reqId, choice: 'once'|'session'|'deny'}` (confirm page → SW). Closing the window (`chrome.windows.onRemoved`) counts as `deny`.
+- Concurrent confirmations are queued: one window at a time, FIFO.
+- Console: `injected.js` posts `{type:'DEVPILOT_CONSOLE_BATCH', entries:[...]}` every 250 ms. `content.js` forwards one `CONSOLE_LOG_BATCH` to the SW, and the SW still accepts the old single `CONSOLE_LOG`.
+
+**Error hints** (`classifyError`):
+
+| Code | Hint |
+|---|---|
+| `POLICY_DENIED` | Blocked by policy rule `<rule>`; call get_policy to see the rules. |
+| `POLICY_UNAVAILABLE` | Managed policy could not be read; ask your admin, or reload the extension. |
+| `CONFIRMATION_DENIED` | The user declined or did not answer within 60 s. |
+| `AUTOMATION_STOPPED` | The user pressed Stop; ask them to resume (or call resume_automation if allowed). |
+| `LICENSE_REQUIRED` | Needs an active Team/Enterprise license; see `xtradevpilot license status`. |
+| `OUTDATED_EXTENSION` | Reload or update the Chrome extension to match the server version. |
+| `UNKNOWN_ACTION` | This extension version does not support the command. |
+| `UNAUTHORIZED` | Missing or wrong pairing token (`$XTRADEVPILOT_HOME/bridge-token`). |
+
+New MCP tools take no arguments except an optional `browserId` (`inputSchema: {type:'object', properties:{browserId:{type:'number'}}}`). With no license:
+- `get_bridge_status.edition` is `"community"`;
+- `licenseExpiresAt` is `null`;
+- with no webhook configured, `audit.webhook` is `null`.
+
+### A.5 Node modules
+
+```js
+// src/util/safe-path.js
+resolveWithin(roots: string[]|undefined, p: string, {mode:'read'|'write', base?: string}) -> string   // throws '[POLICY_DENIED] path outside allowed roots' / built-in deny
+safeJoin(base: string, rel: string) -> string|null   // null when it escapes base; used for page-derived relative paths
+```
+- `~` expands to the home directory. On Windows comparisons are case-insensitive, and UNC and device paths (`\\?\`, `\\.\`) are rejected.
+- Symlinks: `fs.realpathSync` of the nearest existing ancestor.
+- `undefined` roots means only the built-in deny list applies: `$XTRADEVPILOT_HOME/**`, `~/.ssh/**`, the machine dir.
+- Read paths: `upload_file.filePath`, `drop_files.filePaths[]`, `reconstruct_source_tree.inputDir`, `extract_api_endpoints.inputPath`.
+- Write paths: every `outputPath`/`outputDir`.
+
+```js
+// src/redact/index.js
+redactCookies(list, level) -> list      // mask: value -> first 4 chars + '…' (or '…' if <8 chars); drop: remove value field
+redactStorage(obj, level) -> obj        // same rule per value
+redactHarHeaders(har, level, patterns) -> har   // Authorization, Cookie, Set-Cookie, Proxy-Authorization + patterns
+redactArgs(tool, args, includeArgs) -> object   // audit: text -> {len}, script/code -> {len, sha256}, base64 -> {len}, values in batch_fill_form/cookies -> masked, URLs -> origin+path
+```
+
+The recorder in `content.js` (no import) emits `process.env.XDP_PASSWORD_<n>` for `input[type=password]` and never stores the value.
+
+```js
+// src/io/files.js (shared by cli/index.js and mcp-server/index.js)
+saveSources(targetDir, data) -> {outputDir, totalFiles, totalSizeKB, manifestPath, breakdown, skipped:[relPath]}
+saveHar(har, outputPath) -> {savedTo, entries}
+saveHtml(html, outputPath) -> {savedTo, sizeBytes}
+saveScreenshot(dataUrl, outputPath) -> {savedTo, format}   // png|jpeg|webp from the data URL
+// src/io/browsers.js
+listBrowsers(sessions, askExtension) -> Promise<Browser[]> // parallel
+```
+
+**Audit** (`src/audit/index.js`):
+```js
+createAuditLog({dir, retentionDays}) -> { append(event) -> {seq, hash}, appendForeign(srcFile:'extension', event), verify({from?: 'YYYY-MM-DD'}) -> {ok, checked, brokenAt?}, close() }
+```
+- Line format: `JSON.stringify(record)` without a trailing newline is what gets hashed; the file stores it plus `\n`.
+- Genesis record: `seq:1, prev:"0"*64`. `hash = sha256(line)`, and the next record's `prev` = that hash.
+- `audit_recovered` record: `{v, src, ts, seq, prev, event:'audit_recovered', truncatedBytes}`.
+- `audit_dropped` record: `{…, event:'audit_dropped', count}`.
+- Extension records carry `src:'extension'`, `installSessionId`, tool, action, tabOrigin, decision, outcome, errorCode, durationMs, and no `client` or `osUser` (the bridge adds `host` and `osUser` on write).
+
+**Webhook** (`src/audit/webhook.js`):
+- `POST` with `Content-Type: application/json`, body `{events:[...]}`, 10 s timeout.
+- 2xx clears the batch. 408, 429 and 5xx retry. Other 4xx drop the batch and log one `audit_dropped` record.
+
+**CLI** (Phase 1):
+- `xtradevpilot policy show [--json]`, `policy validate <file>`: exit 0 if valid, 2 if invalid.
+- `audit tail [-n 20] [--json]`, `audit verify [--from YYYY-MM-DD]`: exit 0 if ok, 3 if the chain is broken.
+- Boolean flags for `parseArgs`: `--json`, `--background`, `--append`, `--keystrokes`, `--contains`, `--help`, `-v`/`--version`. All other `--x` flags take a value.
+
+### A.6 Versions, tests and CI
+
+**`scripts/sync-version.mjs`** reads root `package.json.version` and writes it to:
+- `mcp-server/package.json`;
+- `extension/manifest.json` `version` (it jumps to the same number, e.g. 2.8.0);
+- `sdk/package.json`;
+- the `README.md` badge;
+- the `src/bridge/rea-exporter.js` generator version;
+- the `cli/index.js` fallback.
+
+The server reads `package.json` at runtime. With `--check`, the script exits 1 on any mismatch.
+
+**`package.json` scripts:**
+- `"test": "node --test tests/unit && node tests/mcp-wire.e2e.mjs"`
+- `"test:live": "node --test tests/cli_100_tests.test.js"`
+- `"test:wire": "node tests/mcp-wire.e2e.mjs"`
+- `"test:perf": "node tests/perf.e2e.mjs"`
+- `"version:sync": "node scripts/sync-version.mjs"`
+
+The 4 current live failures are tests 03, 04, 110 and 115. 03 and 04 are fixed by reading the version from `package.json`; 110 and 115 are investigated in step 0.7.
+
+**New unit files** in `tests/unit/`:
+- `safe-path.test.js`;
+- `redact.test.js`;
+- `policy.test.js`;
+- `audit.test.js`;
+- `sync-version.test.js`;
+- `cli-args.test.js`;
+- `no-outbound.test.js`. It scans `extension/`, `mcp-server/index.js`, `cli/`, `src/` and `sdk/src/` for `https?://` literals. It allows loopback hosts, the Chrome `update.xml` placeholder, URLs inside comments and tool descriptions, and an explicit allow-list file `tests/unit/outbound-allowlist.json`; the SDK `https://google.com` default is removed (default `about:blank`).
+
+**`tests/perf.e2e.mjs`:**
+- Bridge metrics run with the fake extension from the wire test.
+- Page metrics need the owner's Chrome. The script serves `tests/fixtures/big-form.html` (generated by `tests/fixtures/make-big-form.mjs`: 200 sections × 25 labelled inputs/buttons ≈ 5 000 nodes) on `http://127.0.0.1:42900`. It then drives it through the bridge with the token and prints p50/p95.
+- No Playwright or Puppeteer dependency.
+
+**Redaction scope:**
+- `redaction.cookies` and `redaction.storage` always apply to disk exports.
+- They apply to `get_storage` and `manage_storage_and_cookies` *results* only when a policy layer sets them explicitly. With no policy the results stay raw, which is open question 4's default.
+
+**CI** (`.github/workflows/ci.yml`; step 0.8 also commits a root `package-lock.json`, which does not exist today): `npm ci && npm test && node scripts/sync-version.mjs --check` on `ubuntu-latest` and `windows-latest`, Node 18, 20 and 22.
+
+### A.7 Clarifications from readiness round 2
+
+1. **Extension audit chains.**
+   - Each `installSessionId` has its own chain and file: `extension-<installSessionId>-YYYY-MM-DD.jsonl`.
+   - The bridge writes extension records **byte-for-byte as received**. It adds nothing, so their hashes still verify.
+   - `host` and `osUser` go into one `{event:'ext_session', installSessionId, host, osUser}` record in the bridge chain when the browser registers.
+   - `HELLO_ACK.lastAckedSeq` is per `installSessionId`.
+   - Every `handleAction()` call is recorded, including denied and `meta` calls.
+   - If the ring overflowed while offline, the first synced record has `prev` ≠ the last acked hash. The bridge then writes `{event:'audit_gap', installSessionId, fromSeq, toSeq}` to its own chain and continues.
+2. **Retention vs verify.** Before deleting old files, retention writes `{event:'audit_anchor', file, lastSeq, lastHash}` to the current file. `audit verify` starts at the oldest remaining file and trusts its first `prev` only if a matching anchor exists. Otherwise it reports `anchorMissing:true` (exit 3).
+3. **Client mode.**
+   - `AUTH_RESULT` also returns `{policy: {layers}, confirmCategories}`, which includes the managed layers of connected browsers.
+   - `get_bridge_status`, `get_policy` and `resume_automation` are relayed as wire actions `GET_BRIDGE_STATUS`, `GET_POLICY`, `RESUME_AUTOMATION`, which the bridge answers itself (`RESUME_AUTOMATION` is forwarded to the extension).
+   - `SWITCH_BROWSER` stays global, as today.
+   - The bridge re-sequences `{type:'AUDIT', event}` records into its own chain (they are its events).
+   - Failover: a process that loses the bind race (`EADDRINUSE`) goes back to client mode. It never kills a bridge that answers `AUTH`.
+   - The wording in 6.4 ("valid `HELLO_ACK`") means a valid `AUTH_RESULT`.
+4. **Confirm timeouts for the CLI and SDK.** They get `confirmCategories` from `AUTH_RESULT` and use `policy-core.TOOL_CATEGORY` to apply 80 s. `dispatch` uses `max(payload.timeoutMs + 5000, 75000)` for confirm categories.
+5. **Merge rules for the remaining fields.**
+   - `audit.enabled`: true if any layer says true. It defaults to true.
+   - `includeArgs` (valid values `none` < `redacted` < `full`): the least revealing value wins.
+   - `retentionDays`: the maximum (keep longer).
+   - `webhook`: each layer's webhook is used, so several are possible.
+   - `headerPatterns`: union.
+   - `files.*Roots`: every layer must allow the path.
+6. **Which managed policy applies.**
+   - The extension sends `{type:'POLICY_UPDATE', managedPolicy}` on `storage.onChanged`.
+   - `dispatch()` applies the managed layer of the **target** browser.
+   - `get_policy` lists one managed layer per connected browser.
+   - Node-only tools apply the union of the managed layers of all browsers currently or previously seen this bridge run. With none seen, only the machine/user/default layers apply. The machine layer is the admin's control for headless use.
+7. **Confirmation details.**
+   - The SW stores `{tool, origin, argsSummary}` in `chrome.storage.session` key `xdp.confirm.<reqId>`, and `confirm.html` reads it.
+   - A batch prompts once per distinct `(category, origin)` before running any step.
+8. **File roots everywhere.** `src/io/files.js` and the CLI's file reads call `resolveWithin` themselves, so the CLI is covered too. Default output paths (e.g. `capture_screenshot` → `cwd/.devpilot-screenshot.png`) are checked like explicit ones; if `writeRoots` excludes `cwd`, the call fails with `POLICY_DENIED` and a hint to pass `outputPath`.
+9. **Cookies.**
+   - `MANAGE_COOKIES` checks only its target `url`/`domain`, not the tab URL.
+   - A cookie domain `.example.com` is treated as host `example.com` for matching.
+   - `get_all` filtering is as in 6.2.
+   - `DOWNLOAD_SOURCES` returns `blocked:[url]`, and `saveSources` passes it through as `blockedUrls`.
+10. **Resume rules.**
+    - `resume_automation` can clear only `reason:'user'`. `session_expired` and `policy` (set when a managed policy update denies the working tab's origin mid-session) need the popup Resume button.
+    - Resume resets `xdp.sessionStart`.
+
+## 11. Implementation log
+
+**Phase 0 (2026-12-09).** Built in worktree branch `claude/vibrant-carson-aa4aec`. Nothing is committed yet; it waits for the owner's OK.
+
+**Bridge (`mcp-server/index.js`)**
+- Merged `2a4e51b`.
+- A `chrome-extension://` Origin may now only register as a browser. Relaying commands always needs the token.
+- `XTRADEVPILOT_EXTENSION_ID` accepts a comma-separated pin list.
+- The pairing token file is created atomically, so two servers starting together agree on one token.
+- Client mode replaces killing a live bridge.
+- `browserId` now applies per call (via `AsyncLocalStorage`), and an unknown `browserId` is an error.
+- Relays never forward the token, keep the client's `subAction`, and return `[CODE]` errors with `errorCode`. The text of `UNAUTHORIZED: …` is unchanged for XtraOS.
+- `HELLO_ACK` and `AUTH_RESULT` carry `protocol` and `serverVersion`; the server version comes from `package.json`.
+- `tabId` is passed through for 10 more tools.
+- New `resume_automation` tool.
+
+**Files and data**
+- `src/util/safe-path.js` (`safeJoin`, `resolveWithin` + built-in deny list) is applied to every agent and page path in the server, CLI and sourcemap unpacker.
+- `src/io/files.js` holds the shared `saveSources`.
+- `src/redact/index.js` masks secrets in HAR and REA exports.
+- The recorder never stores passwords and escapes the literals it generates.
+- The owner's PII preset and local paths are removed.
+
+**Extension**
+- Stop/resume is authoritative in the background and persisted in `chrome.storage.session`. No command re-arms automation any more.
+- The install session id is persisted.
+- Hello v2.
+- Bridge URLs are loopback IPv4 only.
+- On re-injection, `injected.js` is re-injected too and carries a guard.
+- Console logging is safe-stringified.
+- `pageCapture` and `activeTab` are removed.
+- The 2.4 MB icon is replaced with 16/32/48/128 PNGs.
+
+**CLI and SDK**
+- The CLI does the `AUTH` handshake, with a 1.5 s fallback for older bridges. It has `--port`/`--token` flags, a fix for the `ws` Buffer bug, a close handler, boolean flags, and a trace fallback that runs only on `UNKNOWN_ACTION`.
+- SDK: the token is read at connect time, the action map is complete, `subAction` is used, uploads work over WebSocket, `errorCode` is kept, the server path is resolvable from npm, and `sdk/dist` is rebuilt.
+
+**Repo**
+- `scripts/sync-version.mjs` and `scripts/pack-extension.mjs`, plus CI (`.github/workflows/ci.yml`).
+- `npm test` is browser-free: 28 unit tests and 56 wire tests.
+- `init-skill` tests run in a temp folder.
+- Dead and duplicate files are deleted.
+
+**Code review (Antigravity; Codex was out of quota).** 3 high, 9 medium and 6 low findings. All were verified, and all were fixed except:
+- `list_tabs` aggregation across browsers in client mode: it falls back to the primary browser.
+- The SDK does not await an `AUTH` handshake: the query-string token is enough.
+
+**Not verified:** live Chrome behaviour of the extension changes. That needs "Load unpacked" again plus a manual check of Stop/Resume and the autofill profile.

@@ -8,6 +8,8 @@ exports.ensureServerRunning = ensureServerRunning;
 const child_process_1 = require("child_process");
 const net_1 = __importDefault(require("net"));
 const path_1 = __importDefault(require("path"));
+const fs_1 = __importDefault(require("fs"));
+const module_1 = require("module");
 async function isPortListening(port = 42819, host = '127.0.0.1') {
     return new Promise((resolve) => {
         const socket = new net_1.default.Socket();
@@ -28,8 +30,22 @@ async function isPortListening(port = 42819, host = '127.0.0.1') {
     });
 }
 function getDefaultServerPath() {
+    // 1. The installed xtradevpilot package (npm i xtradevpilot next to the SDK).
+    const anchors = [process.cwd()];
+    if (typeof __dirname !== 'undefined')
+        anchors.unshift(__dirname);
+    for (const anchor of anchors) {
+        try {
+            const req = (0, module_1.createRequire)(path_1.default.join(anchor, 'noop.js'));
+            return req.resolve('xtradevpilot/mcp-server/index.js');
+        }
+        catch { }
+    }
+    // 2. Running from inside this repository (sdk/dist/utils -> repo root).
     if (typeof __dirname !== 'undefined') {
-        return path_1.default.resolve(__dirname, '../../../mcp-server/index.js');
+        const repoPath = path_1.default.resolve(__dirname, '../../../mcp-server/index.js');
+        if (fs_1.default.existsSync(repoPath))
+            return repoPath;
     }
     return path_1.default.resolve(process.cwd(), 'mcp-server/index.js');
 }
@@ -44,11 +60,16 @@ async function ensureServerRunning(logger, port = 42819, host = '127.0.0.1', ser
         return true;
     }
     const targetPath = serverPath || getDefaultServerPath();
+    if (!fs_1.default.existsSync(targetPath)) {
+        logger.warn(`Cannot auto-start the bridge: ${targetPath} does not exist. Install it with "npm i xtradevpilot" or pass serverPath.`);
+        return false;
+    }
     logger.info(`XtraDevPilot server not detected on port ${port}. Auto-starting background server at: ${targetPath}`);
     try {
-        const child = (0, child_process_1.spawn)('node', [targetPath], {
+        const child = (0, child_process_1.spawn)(process.execPath, [targetPath], {
             detached: true,
             stdio: 'ignore',
+            env: { ...process.env, XTRADEVPILOT_PORT: String(port) },
             windowsHide: true
         });
         child.unref();

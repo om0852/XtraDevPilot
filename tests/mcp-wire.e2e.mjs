@@ -19,8 +19,13 @@ const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail }); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// A throwaway pairing token, so the test never touches ~/.xtradevpilot.
+const TOKEN = 'wire-test-token-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+// A throwaway XTRADEVPILOT_HOME too (token file, protected-path checks).
+const XDP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-wire-'));
+const SERVER_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME };
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
-  cwd: ROOT, env: { ...process.env, XTRADEVPILOT_PORT: String(PORT) }, stdio: ['pipe', 'pipe', 'pipe']
+  cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe']
 });
 let stderr = '';
 srv.stderr.on('data', (d) => { stderr += d; });
@@ -48,16 +53,18 @@ const callTool = (name, args) => rpc('tools/call', { name, arguments: args });
 // --- fake extension ---
 const received = [];
 let replyError = null;            // set to make the fake extension fail the next command
+let holdNext = null;              // set to a fn(msg) to answer the next command later
 async function connectFakeExtension() {
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 0; attempt < 75; attempt++) {
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
       await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
-      ws.send(JSON.stringify({ role: 'extension', sessionId: 'wire-test', meta: { userAgent: 'harness' } }));
+      ws.send(JSON.stringify({ role: 'extension', token: TOKEN, sessionId: 'wire-test', meta: { userAgent: 'harness' } }));
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw);
         if (!msg.id || !msg.action) return;
         received.push(msg);
+        if (holdNext) { const h = holdNext; holdNext = null; h(msg, ws); return; }
         if (replyError) { const e = replyError; replyError = null; ws.send(JSON.stringify({ id: msg.id, error: e })); }
         else ws.send(JSON.stringify({ id: msg.id, result: { ok: true } }));
       });
@@ -171,11 +178,170 @@ try {
   const t = textOf(errRes);
   check('hidden-tab error maps to TAB_HIDDEN', /"code":\s*"TAB_HIDDEN"/.test(t), t.slice(0, 160));
 
+  // --- bridge security ------------------------------------------------------
+  check('bridge listens on loopback only', /listening on 127\.0\.0\.1:/.test(stderr), stderr.split('\n').find((l) => /listening/.test(l)));
+
+  // 1. A web page (any http/https Origin) is refused at the handshake.
+  const webRefused = await new Promise((res) => {
+    const w = new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Origin: 'https://evil.example' } });
+    w.once('open', () => { w.close(); res(false); });
+    w.once('unexpected-response', (_req, r) => res(r.statusCode));
+    w.once('error', () => res(true));
+  });
+  check('web-page Origin is refused at handshake', webRefused === 401 || webRefused === true, webRefused);
+
+  // A chrome-extension:// Origin is accepted without a token.
+  const extOk = await new Promise((res) => {
+    const w = new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' } });
+    w.once('open', () => { w.close(); res(true); });
+    w.once('error', () => res(false));
+  });
+  check('chrome-extension Origin is accepted', extOk, extOk);
+
+  const openClient = async (url = `ws://127.0.0.1:${PORT}`) => {
+    const w = new WebSocket(url);
+    await new Promise((res, rej) => { w.once('open', res); w.once('error', rej); });
+    return w;
+  };
+  const nextMsg = (w, ms = 3000) => new Promise((res) => {
+    const t = setTimeout(() => res(null), ms);
+    w.once('message', (raw) => { clearTimeout(t); res(JSON.parse(raw)); });
+  });
+
+  // 2. A local client without the token cannot relay commands.
+  let before2 = received.length;
+  const anon = await openClient();
+  anon.send(JSON.stringify({ id: 9001, action: 'EXECUTE_SCRIPT', script: 'document.cookie' }));
+  const anonReply = await nextMsg(anon);
+  check('tokenless command is refused', anonReply && /UNAUTHORIZED/.test(anonReply.error || ''), anonReply);
+  await sleep(100);
+  check('tokenless command never reaches the browser', received.length === before2, received.length - before2);
+
+  // 3. A tokenless client cannot register as a browser.
+  const closeCode = await new Promise((res) => {
+    anon.once('close', (code) => res(code));
+    anon.send(JSON.stringify({ role: 'extension', sessionId: 'evil' }));
+    setTimeout(() => res('still-open'), 2000);
+  });
+  check('tokenless browser registration is closed (4401)', closeCode === 4401, closeCode);
+
+  // 4. With the token (URL query) a client can relay commands.
+  before2 = received.length;
+  const authed = await openClient(`ws://127.0.0.1:${PORT}/?token=${encodeURIComponent(TOKEN)}`);
+  authed.send(JSON.stringify({ id: 9002, action: 'GET_TAB_INFO' }));
+  const authedReply = await nextMsg(authed);
+  check('token-holding client can relay commands', authedReply && authedReply.id === 9002 && authedReply.result && authedReply.result.ok === true, authedReply);
+
+  // A wrong token is rejected by the AUTH handshake.
+  const badAuth = await openClient();
+  badAuth.send(JSON.stringify({ type: 'AUTH', token: 'nope' }));
+  const badAuthReply = await nextMsg(badAuth);
+  check('wrong token fails AUTH', badAuthReply && badAuthReply.type === 'AUTH_RESULT' && badAuthReply.ok === false, badAuthReply);
+
+  // 5. Only the browser a request went to may answer it; a forged reply is ignored.
+  const forged = await new Promise((resolve) => {
+    holdNext = (msg, extWs) => {
+      authed.send(JSON.stringify({ id: msg.id, result: { forged: true } }));
+      setTimeout(() => extWs.send(JSON.stringify({ id: msg.id, result: { genuine: true } })), 300);
+    };
+    callTool('get_tab_info', {}).then((r) => resolve(textOf(r)));
+  });
+  check('forged reply from another socket is ignored', /genuine/.test(forged) && !/forged/.test(forged), forged.slice(0, 120));
+
+  // 6. The browser socket itself cannot issue commands.
+  ws.send(JSON.stringify({ id: 9003, action: 'GET_TAB_INFO' }));
+  await sleep(150);
+  check('browser socket cannot relay commands', !received.some((x) => x.id === 9003), received.filter((x) => x.id === 9003));
+
+  // 7. A chrome-extension:// Origin may register as a browser, but never relay commands
+  //    (another installed extension must not be able to drive the browser).
+  before2 = received.length;
+  const extClient = new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' } });
+  await new Promise((res, rej) => { extClient.once('open', res); extClient.once('error', rej); });
+  extClient.send(JSON.stringify({ id: 9004, action: 'EXECUTE_SCRIPT', script: 'document.cookie' }));
+  const extReply = await nextMsg(extClient);
+  check('extension Origin without token cannot relay commands', extReply && /UNAUTHORIZED/.test(extReply.error || '') && extReply.errorCode === 'UNAUTHORIZED', extReply);
+  await sleep(100);
+  check('...and the command never reaches the browser', received.length === before2, received.length - before2);
+  extClient.close();
+
+  // 8. AUTH_RESULT reports protocol + version; relays strip the token and keep subAction.
+  const auth2 = await openClient();
+  auth2.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'wire' }));
+  const auth2Reply = await nextMsg(auth2);
+  check('AUTH_RESULT has protocol 2 and serverVersion', auth2Reply && auth2Reply.ok === true && auth2Reply.protocol === 2 && typeof auth2Reply.serverVersion === 'string', auth2Reply);
+  auth2.send(JSON.stringify({ id: 9005, action: 'MOUSE_ACTION', subAction: 'dblclick', x: 1, token: TOKEN }));
+  await nextMsg(auth2);
+  const relayed = lastOf('MOUSE_ACTION');
+  check('relay keeps the client subAction', relayed && relayed.subAction === 'dblclick', relayed);
+  check('relay never forwards the pairing token', relayed && !('token' in relayed), relayed && Object.keys(relayed));
+  replyError = 'Tab with id 5 not found';
+  auth2.send(JSON.stringify({ id: 9006, action: 'GET_TAB_INFO', tabId: 5 }));
+  const codedErr = await nextMsg(auth2);
+  check('relay errors carry [CODE] and errorCode', codedErr && /^\[TAB_NOT_FOUND\]/.test(codedErr.error || '') && codedErr.errorCode === 'TAB_NOT_FOUND', codedErr);
+  auth2.close();
+
+  // 9. browserId applies to one call only, and a missing browser is an error (no silent fallback).
+  const missingBrowser = textOf(await callTool('get_tab_info', { browserId: 99 }));
+  check('unknown browserId fails instead of using another browser', /Browser #99 is not connected/.test(missingBrowser), missingBrowser.slice(0, 160));
+  const after = textOf(await callTool('get_tab_info', {}));
+  check('default browser unaffected after a per-call browserId', /"ok": true/.test(after), after.slice(0, 120));
+
+  // 10. Tab-scoped tools pass tabId through.
+  const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE' };
+  const dropped = [];
+  for (const [tool, action] of Object.entries(TAB_TOOLS)) {
+    await callTool(tool, { tabId: 7, cssString: 'a{}', urlPattern: '/x', responseBody: '{}' });
+    const m = lastOf(action);
+    if (!m || m.tabId !== 7) dropped.push(tool);
+  }
+  check('tab-scoped tools pass tabId through', dropped.length === 0, dropped);
+
+  // 11. resume_automation reaches the extension.
+  await callTool('resume_automation', {});
+  check('resume_automation -> RESUME_AUTOMATION', !!lastOf('RESUME_AUTOMATION'), received.length);
+
+  // 12. Agent file paths: the bridge's own secrets are off limits.
+  const secret = path.join(XDP_HOME, 'bridge-token');
+  fs.writeFileSync(secret, 'not-a-real-token');
+  before2 = received.length;
+  const denied = textOf(await callTool('drop_files', { filePaths: [secret], selector: '#zone' }));
+  check('drop_files cannot read the bridge token folder', /POLICY_DENIED/.test(denied) && received.length === before2, denied.slice(0, 160));
+  const deniedW = textOf(await callTool('export_har', { outputPath: path.join(XDP_HOME, 'policy.json') }));
+  check('export_har cannot write into the bridge folder', /POLICY_DENIED/.test(deniedW), deniedW.slice(0, 160));
+
+  // 13. Client mode: a second server on the same port relays through the live bridge
+  //     instead of killing it.
+  const srv2 = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf2 = ''; let err2 = '';
+  const waiters2 = new Map();
+  srv2.stderr.on('data', (d) => { err2 += d; });
+  srv2.stdout.on('data', (d) => {
+    buf2 += d; let i;
+    while ((i = buf2.indexOf('\n')) >= 0) {
+      const line = buf2.slice(0, i).trim(); buf2 = buf2.slice(i + 1);
+      try { const m = JSON.parse(line); if (m.id != null && waiters2.has(m.id)) { waiters2.get(m.id)(m); waiters2.delete(m.id); } } catch (e) {}
+    }
+  });
+  const rpc2 = (method, params, id) => new Promise((res, rej) => { waiters2.set(id, res); srv2.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); setTimeout(() => rej(new Error('rpc2 timeout ' + method)), 8000); });
+  for (let t = 0; t < 40 && !/client mode/.test(err2); t++) await sleep(100);
+  check('second server enters client mode', /client mode/.test(err2), err2.slice(-300));
+  await rpc2('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire2', version: '1' } }, 1);
+  before2 = received.length;
+  const viaClient = await rpc2('tools/call', { name: 'click_element', arguments: { selector: '#via-client' } }, 2);
+  const cm = lastOf('CLICK_ELEMENT');
+  check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok": true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
+  const stillUp = textOf(await callTool('get_tab_info', {}));
+  check('original bridge still serves after a second server started', /"ok": true/.test(stillUp), stillUp.slice(0, 120));
+  srv2.kill();
+
+  authed.close(); badAuth.close();
   ws.close();
 } catch (e) {
   check('harness ran without exceptions', false, String(e && e.stack || e));
 } finally {
   srv.kill();
+  try { fs.rmSync(XDP_HOME, { recursive: true, force: true }); } catch (e) {}
 }
 
 const pass = results.filter((r) => r.ok).length;

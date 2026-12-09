@@ -1,42 +1,23 @@
-// Candidate profile preset for 1-click autofill
-const CANDIDATE_ACTIONS = [
-  // Legal & First/Last Names
-  { selector: 'input[id="cntryFields.legalFirstName"]', value: 'Om', action: 'type' },
-  { selector: 'input[id="cntryFields.firstName"]', value: 'Om', action: 'type' },
-  { selector: 'input[name="firstName"]', value: 'Om', action: 'type' },
-  { selector: 'input[id*="firstName" i]', value: 'Om', action: 'type' },
-  { selector: 'input[id="cntryFields.legalLastName"]', value: 'Salunke', action: 'type' },
-  { selector: 'input[id="cntryFields.lastName"]', value: 'Salunke', action: 'type' },
-  { selector: 'input[name="lastName"]', value: 'Salunke', action: 'type' },
-  { selector: 'input[id*="lastName" i]', value: 'Salunke', action: 'type' },
-  // Email & Phone
-  { selector: 'input[id="personalInformation.email"]', value: 'salunkeom474@gmail.com', action: 'type' },
-  { selector: 'input[name="email"]', value: 'salunkeom474@gmail.com', action: 'type' },
-  { selector: 'input[type="email"]', value: 'salunkeom474@gmail.com', action: 'type' },
-  { selector: 'input[id="phoneWidget.nationalNumber"]', value: '8390471337', action: 'type' },
-  { selector: 'input[id="phoneWidget.phoneNumber"]', value: '8390471337', action: 'type' },
-  { selector: 'input[type="tel"]', value: '8390471337', action: 'type' },
-  { selector: 'input[name*="phone" i]', value: '8390471337', action: 'type' },
-  // Address
-  { selector: 'input[id="cntryFields.address1"]', value: 'Pune, Maharashtra', action: 'type' },
-  { selector: 'input[id="cntryFields.addressLine1"]', value: 'Pune, Maharashtra', action: 'type' },
-  { selector: 'input[id="cntryFields.city"]', value: 'Pune', action: 'type' },
-  { selector: 'input[name="city"]', value: 'Pune', action: 'type' },
-  { selector: 'input[id="cntryFields.postalCode"]', value: '411006', action: 'type' },
-  { selector: 'input[name*="postal" i]', value: '411006', action: 'type' },
-  { selector: 'select[id="cntryFields.region"]', value: 'IN-MH', action: 'select' },
-  { selector: 'select[id="cntryFields.country"]', value: 'IND', action: 'select' },
-  { selector: 'select[id="country"]', value: 'IND', action: 'select' },
-  // Experience & Education
-  { selector: 'input[id="experienceData[0].title"]', value: 'Software Developer Intern', action: 'type' },
-  { selector: 'input[id="experienceData[0].company"]', value: 'ADP Private Limited', action: 'type' },
-  { selector: 'input[id="experienceData[0].location"]', value: 'Pune, India', action: 'type' },
-  { selector: 'select[id="educationData[0].degree"]', value: 'Degree_Bachelors', action: 'select' },
-  { selector: 'select[id="educationData[0].fieldOfStudy"]', value: 'Field_Of_Study_Computer Engineering', action: 'select' },
-  // Websites
-  { selector: 'input[id="websites[0].website"]', value: 'https://linkedin.com/in/om_salunke0852', action: 'type' },
-  { selector: 'input[id="websites[1].website"]', value: 'https://github.com/om0852', action: 'type' }
-];
+// Autofill uses a profile the user saves themselves (chrome.storage.local, key
+// xdp.autofillProfile = {fields: [{selector, value, action}]}). Nothing is shipped.
+const AUTOFILL_KEY = 'xdp.autofillProfile';
+const AUTOFILL_EXAMPLE = {
+  fields: [
+    { selector: 'input[name="firstName"]', value: 'Ada', action: 'type' },
+    { selector: 'input[type="email"]', value: 'ada@example.com', action: 'type' }
+  ]
+};
+
+function loadAutofillProfile(cb) {
+  chrome.storage.local.get([AUTOFILL_KEY], (r) => {
+    const p = r && r[AUTOFILL_KEY];
+    cb(p && Array.isArray(p.fields) && p.fields.length ? p : null);
+  });
+}
+
+function openProfileEditor(current) {
+  showCodeDrawer('Autofill profile (JSON). Edit, then click Save profile:', JSON.stringify(current || AUTOFILL_EXAMPLE, null, 2), true);
+}
 
 let isRecordingPlaywright = false;
 
@@ -49,10 +30,13 @@ function showToast(message, duration = 3000) {
   }, duration);
 }
 
-function showCodeDrawer(title, content) {
+function showCodeDrawer(title, content, editable = false) {
   const drawer = document.getElementById('codeDrawer');
   const drawerTitle = document.getElementById('drawerTitle');
   const textarea = document.getElementById('drawerText');
+  const saveBtn = document.getElementById('saveProfileBtn');
+  textarea.readOnly = !editable;
+  if (saveBtn) saveBtn.style.display = editable ? 'inline-block' : 'none';
   drawerTitle.textContent = title;
   textarea.value = typeof content === 'string' ? content : JSON.stringify(content, null, 2);
   drawer.style.display = 'block';
@@ -123,32 +107,71 @@ document.addEventListener('DOMContentLoaded', () => {
   // 0. Stop Browser Automation Button
   const stopAllBtn = document.getElementById('stopAllBtn');
   if (stopAllBtn) {
+    // Stop/resume go to the background, which holds the real flag and tells every tab.
+    const label = document.getElementById('stopBtnText');
+    const render = (state) => {
+      stopAllBtn.dataset.stopped = state && state.stopped ? '1' : '';
+      if (label) label.textContent = state && state.stopped ? 'Resume Browser Automation' : 'Stop Browser Automation';
+    };
+    chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => { void chrome.runtime.lastError; render(state); });
     stopAllBtn.addEventListener('click', () => {
-      getActiveTab((tab) => {
-        chrome.tabs.sendMessage(tab.id, { action: 'STOP_AUTOMATION' }, (res) => {
-          showToast('Automation stopped on active tab.');
-        });
+      const resume = stopAllBtn.dataset.stopped === '1';
+      chrome.runtime.sendMessage({ type: resume ? 'XDP_RESUME' : 'XDP_STOP' }, (res) => {
+        if (chrome.runtime.lastError || !res) {
+          showToast('Could not reach the extension background. Reload the extension.');
+          return;
+        }
+        render({ stopped: !resume });
+        showToast(resume ? 'Automation resumed.' : 'Automation stopped in every tab. Agents get AUTOMATION_STOPPED until you resume.');
       });
     });
   }
 
   // 1. 1-Click Profile Autofill
   document.getElementById('autofillBtn').addEventListener('click', () => {
-    getActiveTab((tab) => {
-      chrome.tabs.sendMessage(tab.id, { action: 'BATCH_FILL_FORM', actions: CANDIDATE_ACTIONS }, (response) => {
+    loadAutofillProfile((profile) => {
+      if (!profile) {
+        showToast('No autofill profile saved yet. Add yours, then click Save profile.');
+        openProfileEditor(null);
+        return;
+      }
+      getActiveTab((tab) => {
+      chrome.tabs.sendMessage(tab.id, { action: 'BATCH_FILL_FORM', actions: profile.fields }, (response) => {
         if (chrome.runtime.lastError) {
           showToast('Error: Make sure page is fully loaded.');
           return;
         }
         if (response && response.result) {
           const { succeeded, total } = response.result;
-          showToast(`✔ Autofilled ${succeeded} candidate fields!`);
+          showToast(`✔ Autofilled ${succeeded} of ${total} fields`);
         } else if (response && response.error) {
           showToast(`Error: ${response.error}`);
         }
       });
+      });
     });
   });
+
+  const editProfileBtn = document.getElementById('editProfileBtn');
+  if (editProfileBtn) {
+    editProfileBtn.addEventListener('click', () => loadAutofillProfile((p) => openProfileEditor(p)));
+  }
+  const saveProfileBtn = document.getElementById('saveProfileBtn');
+  if (saveProfileBtn) {
+    saveProfileBtn.addEventListener('click', () => {
+      let parsed;
+      try { parsed = JSON.parse(document.getElementById('drawerText').value); } catch (e) {
+        showToast('Profile is not valid JSON.');
+        return;
+      }
+      const fields = parsed && Array.isArray(parsed.fields) ? parsed.fields.filter((f) => f && typeof f.selector === 'string') : null;
+      if (!fields || !fields.length) {
+        showToast('Profile needs {"fields": [{"selector", "value", "action"}]}.');
+        return;
+      }
+      chrome.storage.local.set({ [AUTOFILL_KEY]: { fields } }, () => showToast(`✔ Saved ${fields.length} autofill fields`));
+    });
+  }
 
   // 2. Playwright Test Recording Toggle
   document.getElementById('recordPlaywrightBtn').addEventListener('click', () => {

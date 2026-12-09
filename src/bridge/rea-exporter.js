@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { harEntries, redactCookies, redactHarHeaders } from '../redact/index.js';
+
+const PKG_VERSION = (() => {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    return JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'package.json'), 'utf8')).version;
+  } catch (e) { return '0.0.0'; }
+})();
 
 /**
  * Exports XtraDevPilot live browser observation into REA (Reverse Engineer Anything)
@@ -14,14 +23,18 @@ export function buildReaEvidenceBundle(options = {}) {
     storage = {},
     cookies = [],
     endpoints = [],
-    reconstruction = null
+    reconstruction = null,
+    redaction = 'mask'
   } = options;
+  // The CLI passes the full HAR ({log:{entries}}), the extension may return {entries}.
+  const entries = harEntries(harLog);
+  const harVersion = (harLog && harLog.log && harLog.log.version) || (harLog && harLog.version) || '1.2';
 
   const timestamp = new Date().toISOString();
   const pageUrl = tabInfo.url || 'about:blank';
   const pageTitle = tabInfo.title || 'Untitled Page';
 
-  const rawJson = JSON.stringify({ pageUrl, timestamp, entriesCount: harLog.entries?.length || 0 });
+  const rawJson = JSON.stringify({ pageUrl, timestamp, entriesCount: entries.length });
   const evidenceId = 'ev_' + crypto.createHash('sha256').update(rawJson).digest('hex').substring(0, 16);
 
   const evidenceRecord = {
@@ -31,7 +44,7 @@ export function buildReaEvidenceBundle(options = {}) {
     provider: {
       id: "io.github.xtradevpilot.bridge",
       name: "XtraDevPilot Authenticated Chrome Bridge",
-      version: "2.0.2"
+      version: PKG_VERSION
     },
     operation: "observe_web_session",
     subject: {
@@ -51,8 +64,8 @@ export function buildReaEvidenceBundle(options = {}) {
         domLengthBytes: Buffer.byteLength(domSnapshot || '', 'utf8')
       },
       network: {
-        totalRequests: harLog.entries?.length || 0,
-        harVersion: harLog.version || "1.2"
+        totalRequests: entries.length,
+        harVersion
       },
       storage: {
         localStorageKeys: Object.keys(storage.localStorage || {}),
@@ -67,11 +80,13 @@ export function buildReaEvidenceBundle(options = {}) {
       } : null
     },
     raw_result: {
-      har: harLog,
-      cookies,
+      // Session cookies and auth headers are masked by default: this file is often
+      // shared, and the values would let anyone take over the signed-in session.
+      har: redactHarHeaders(harLog, redaction),
+      cookies: redactCookies(cookies, redaction),
       domSample: domSnapshot ? domSnapshot.slice(0, 5000) : ''
     },
-    limitations: []
+    limitations: redaction === 'off' ? [] : [`Cookie values and auth headers are ${redaction === 'drop' ? 'removed' : 'masked'} (redaction: ${redaction}).`]
   };
 
   return evidenceRecord;

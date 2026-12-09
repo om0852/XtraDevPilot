@@ -24,6 +24,10 @@ export interface ClientOptions {
      */
     wsHost?: string;
     /**
+     * Bridge pairing token. Defaults to XTRADEVPILOT_TOKEN or ~/.xtradevpilot/bridge-token.
+     */
+    token?: string;
+    /**
      * Global default timeout in milliseconds for operations. Defaults to 10000ms.
      */
     timeoutMs?: number;

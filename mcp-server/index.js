@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
@@ -11,10 +13,19 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, WebSocket } from 'ws';
+import { AsyncLocalStorage } from 'async_hooks';
 import { reconstructCodebaseFromDirectory } from '../src/reconstruction/sourcemap-unpacker.js';
 import { scanEndpoints } from '../src/reconstruction/endpoint-scanner.js';
 import { buildReaEvidenceBundle, exportReaEvidenceToFile } from '../src/bridge/rea-exporter.js';
+import { resolveWithin } from '../src/util/safe-path.js';
+import { saveSources } from '../src/io/files.js';
+import { redactHarHeaders } from '../src/redact/index.js';
+
+// Agent-supplied paths: no roots configured yet (Phase 1 adds policy roots), so only the
+// built-in deny list applies (bridge token/policy, ~/.ssh, machine policy folder).
+const readPath = (p) => resolveWithin(undefined, p, { mode: 'read' });
+const writePath = (p) => resolveWithin(undefined, p, { mode: 'write' });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,42 +44,138 @@ let currentBrowserId = 1;
 let messageIdCounter = 1;
 const pendingRequests = new Map();
 
-function killPortOccupant(port) {
+// ---------------------------------------------------------------------------
+// Bridge security
+// ---------------------------------------------------------------------------
+// The bridge can run arbitrary JS in the user's signed-in tabs, so it must only
+// take orders from the local MCP process and authenticated local clients:
+//  * it listens on loopback only (never the LAN);
+//  * a browser page can open ws://127.0.0.1 too, but it always sends an http(s)
+//    Origin header, so any Origin other than chrome-extension:// is refused;
+//  * a Node client (SDK, tests) sends no Origin and must present the pairing token
+//    (~/.xtradevpilot/bridge-token, or XTRADEVPILOT_TOKEN) before it may relay
+//    commands or register as a browser;
+//  * replies are only accepted from the browser socket the request was sent to.
+const BRIDGE_HOST = '127.0.0.1';
+const PROTOCOL_VERSION = 2;
+const PKG_VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || '0.0.0'; } catch (e) { return '0.0.0'; }
+})();
+const TOKEN_DIR = process.env.XTRADEVPILOT_HOME ? path.resolve(process.env.XTRADEVPILOT_HOME) : path.join(os.homedir(), '.xtradevpilot');
+const TOKEN_FILE = path.join(TOKEN_DIR, 'bridge-token');
+
+function loadOrCreateBridgeToken() {
+  if (process.env.XTRADEVPILOT_TOKEN && process.env.XTRADEVPILOT_TOKEN.trim()) return process.env.XTRADEVPILOT_TOKEN.trim();
+  const readExisting = () => {
+    try {
+      const existing = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    } catch (e) {}
+    return null;
+  };
+  const found = readExisting();
+  if (found) return found;
+  const token = crypto.randomBytes(32).toString('hex');
   try {
-    const isWin = process.platform === 'win32';
-    if (isWin) {
-      const output = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
-      const lines = output.split('\n');
-      const pidsToKill = new Set();
-      for (const line of lines) {
-        if (line.includes('LISTENING')) {
-          const parts = line.trim().split(/\s+/);
-          const pid = parseInt(parts[parts.length - 1], 10);
-          if (pid && pid !== process.pid) {
-            pidsToKill.add(pid);
-          }
+    fs.mkdirSync(TOKEN_DIR, { recursive: true, mode: 0o700 });
+    // 'wx' fails if another server created the file a moment ago; then use theirs, so
+    // two servers starting together end up with the same token.
+    fs.writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    if (e.code === 'EEXIST') {
+      const winner = readExisting();
+      if (winner) return winner;
+    }
+    console.error(`[DevPilot Bridge] Could not persist pairing token (${e.message}); SDK clients must use XTRADEVPILOT_TOKEN.`);
+  }
+  return token;
+}
+const BRIDGE_TOKEN = loadOrCreateBridgeToken();
+
+function tokenMatches(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(BRIDGE_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Optional pin to one or more extension ids (comma-separated), e.g. the Web Store build.
+const ALLOWED_EXTENSION_IDS = String(process.env.XTRADEVPILOT_EXTENSION_ID || '')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+
+function extensionIdAllowed(id) {
+  return !ALLOWED_EXTENSION_IDS.length || ALLOWED_EXTENSION_IDS.includes(id);
+}
+
+function classifyOrigin(origin) {
+  if (!origin) return 'none';
+  const m = /^chrome-extension:\/\/([a-p]{32})$/.exec(origin);
+  if (!m) return 'web';
+  if (!extensionIdAllowed(m[1])) return 'web';
+  return 'extension';
+}
+
+// Fields of a relayed client command that must never be forwarded to the browser.
+const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role']);
+
+function verifyBridgeClient(info) {
+  const kind = classifyOrigin(info.origin || info.req.headers.origin);
+  if (kind === 'web') {
+    console.error(`[DevPilot Bridge] Refused connection from origin ${info.origin}.`);
+    return false;
+  }
+  return true;
+}
+
+function commandLineOf(pid) {
+  try {
+    if (process.platform === 'win32') {
+      return execSync(`powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine"`,
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    }
+    return execSync(`ps -o args= -p ${pid}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+// Only ever stop an older xtradevpilot bridge; any other program holding the port is
+// left alone (we just report the clash).
+function isOurBridge(cmdline) {
+  return /node/i.test(cmdline) && /xtradevpilot|mcp-server[\\/]index\.js/i.test(cmdline);
+}
+
+function killPortOccupant(port) {
+  const pids = new Set();
+  try {
+    if (process.platform === 'win32') {
+      const output = execSync('netstat -ano -p TCP', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of output.split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        // Proto  Local  Foreign  State  PID
+        if (parts.length >= 5 && parts[3] === 'LISTENING' && parts[1].endsWith(':' + port)) {
+          const pid = parseInt(parts[4], 10);
+          if (pid && pid !== process.pid) pids.add(pid);
         }
       }
-      for (const pid of pidsToKill) {
-        try {
-          execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
-          console.error(`[DevPilot Bridge] Terminated stale process PID ${pid} occupying port ${port}.`);
-        } catch (e) {}
-      }
     } else {
-      try {
-        execSync(`fuser -k -9 ${port}/tcp`, { stdio: 'ignore' });
-      } catch (e) {
-        try {
-          const pid = execSync(`lsof -t -i:${port}`, { encoding: 'utf8' }).trim();
-          if (pid && parseInt(pid, 10) !== process.pid) {
-            execSync(`kill -9 ${pid}`, { stdio: 'ignore' });
-          }
-        } catch (err) {}
-      }
+      const out = execSync(`lsof -t -iTCP:${port} -sTCP:LISTEN`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const s of out.split('\n')) { const pid = parseInt(s, 10); if (pid && pid !== process.pid) pids.add(pid); }
     }
   } catch (err) {
-    // Port was likely free or command returned non-zero
+    return; // port free or tool unavailable
+  }
+  for (const pid of pids) {
+    const cmd = commandLineOf(pid);
+    if (!isOurBridge(cmd)) {
+      console.error(`[DevPilot Bridge] Port ${port} is held by another program (PID ${pid}); not touching it.`);
+      continue;
+    }
+    try {
+      if (process.platform === 'win32') execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+      else process.kill(pid, 'SIGKILL');
+      console.error(`[DevPilot Bridge] Stopped stale xtradevpilot bridge PID ${pid} on port ${port}.`);
+    } catch (e) {}
   }
 }
 
@@ -82,17 +189,50 @@ function startWebSocketServer(retryCount = 0) {
       killPortOccupant(WSS_PORT);
     }
 
-    wss = new WebSocketServer({ port: WSS_PORT, host: '0.0.0.0' });
-    console.error(`[DevPilot Bridge] WebSocket Server listening on 0.0.0.0:${WSS_PORT}`);
+    wss = new WebSocketServer({ port: WSS_PORT, host: BRIDGE_HOST, verifyClient: verifyBridgeClient, maxPayload: 64 * 1024 * 1024 });
+    wss.on('listening', () => console.error(`[DevPilot Bridge] WebSocket Server listening on ${BRIDGE_HOST}:${WSS_PORT}`));
 
-    wss.on('connection', (ws) => {
+    wss.on('connection', (ws, req) => {
       let isExtensionSocket = false;
+      const originKind = classifyOrigin(req.headers.origin);
+      // The real extension is identified by its chrome-extension:// Origin, which a web
+      // page cannot forge. That only lets it *register as a browser*. Relaying commands
+      // always needs the pairing token, so another installed extension cannot drive the
+      // browser just by connecting.
+      const extensionOrigin = originKind === 'extension';
+      let tokenAuthed = false;
+      try {
+        const q = new URL(req.url || '/', 'ws://bridge').searchParams.get('token');
+        if (tokenMatches(q)) tokenAuthed = true;
+      } catch (e) {}
+
+      const refuse = (id, why) => {
+        if (id != null) {
+          // Text kept as "UNAUTHORIZED: ..." (XtraOS matches that prefix); the code is in errorCode.
+          try { ws.send(JSON.stringify({ id, error: `UNAUTHORIZED: ${why}`, errorCode: 'UNAUTHORIZED' })); } catch (e) {}
+        }
+      };
 
       ws.on('message', async (message) => {
         try {
           const data = JSON.parse(message);
-          
+
+          if (!tokenAuthed && tokenMatches(data.token)) tokenAuthed = true;
+          if (typeof data.clientName === 'string') ws.clientName = data.clientName.slice(0, 80);
+
+          if (data.type === 'AUTH') {
+            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION }));
+            if (!tokenAuthed) ws.close(4401, 'unauthorized');
+            return;
+          }
+
           if (data.role === 'extension') {
+            const claimedId = data.meta && data.meta.extensionId;
+            if (!(extensionOrigin || tokenAuthed) || (claimedId && !extensionIdAllowed(String(claimedId)))) {
+              console.error('[DevPilot Bridge] Rejected unauthenticated or unpinned browser registration.');
+              ws.close(4401, 'unauthorized');
+              return;
+            }
             isExtensionSocket = true;
             const sessionId = data.sessionId;
             let browserId = ws.browserId;
@@ -117,12 +257,22 @@ function startWebSocketServer(retryCount = 0) {
               ws,
               connectedAt: existing ? existing.connectedAt : Date.now(),
               lastSeen: Date.now(),
-              meta: data.meta || {}
+              meta: data.meta || {},
+              protocol: Number(data.protocol) || 1,
+              extVersion: data.extVersion || null
             });
             activeExtensionSocket = ws;
             if (!currentBrowserId || !browserSessions.has(currentBrowserId)) {
               currentBrowserId = ws.browserId;
             }
+            const ids = new Set([...browserSessions.values()].map((s) => s.meta && s.meta.extensionId).filter(Boolean));
+            if (ids.size > 1) {
+              console.error(`[DevPilot Bridge] Warning: browsers registered from ${ids.size} different extension ids (${[...ids].join(', ')}). Set XTRADEVPILOT_EXTENSION_ID to pin the real one.`);
+            }
+            if ((Number(data.protocol) || 1) < PROTOCOL_VERSION) {
+              console.error(`[DevPilot Bridge] Browser #${ws.browserId} runs an older extension (protocol ${data.protocol || 1}); reload the extension to update it.`);
+            }
+            try { ws.send(JSON.stringify({ type: 'HELLO_ACK', protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION })); } catch (e) {}
             console.error(`[DevPilot Bridge] Browser #${ws.browserId} connected on port ${WSS_PORT}. Total active browsers: ${browserSessions.size}`);
             return;
           }
@@ -134,41 +284,33 @@ function startWebSocketServer(retryCount = 0) {
             return; // Ignore keep-alive pings
           }
           
-          if (data.id && pendingRequests.has(data.id)) {
-            const { resolve, reject } = pendingRequests.get(data.id);
+          if (data.id && pendingRequests.has(data.id) && !data.action) {
+            const pending = pendingRequests.get(data.id);
+            // Only the browser the command went to may answer it; otherwise any
+            // client could resolve guessable ids with fake page content.
+            if (pending.socket !== ws) return;
             if (data.error) {
-              reject(new Error(data.error));
+              pending.reject(new Error(data.error));
             } else {
-              resolve(data.result);
+              pending.resolve(data.result);
             }
             pendingRequests.delete(data.id);
             return;
           }
-          
+
           if (data.id && data.action) {
+            if (!tokenAuthed) {
+              refuse(data.id, 'send the bridge pairing token first (see ~/.xtradevpilot/bridge-token).');
+              return;
+            }
+            if (isExtensionSocket) {
+              refuse(data.id, 'browser sockets cannot issue commands.');
+              return;
+            }
             try {
               let result;
               if (data.action === 'LIST_BROWSERS') {
-                const browsers = [];
-                for (const [id, session] of browserSessions.entries()) {
-                  if (session.ws.readyState === 1) {
-                    let activeTab = null;
-                    try {
-                      activeTab = await askExtension('GET_TAB_INFO', { browserId: id, timeoutMs: 2000 });
-                    } catch (e) {}
-                    browsers.push({
-                      browserId: id,
-                      active: id === currentBrowserId,
-                      title: activeTab?.title || 'Unknown Tab',
-                      url: activeTab?.url || '',
-                      dimensions: activeTab ? `${activeTab.width}x${activeTab.height}` : undefined,
-                      connectedAt: new Date(session.connectedAt).toISOString(),
-                      lastSeen: new Date(session.lastSeen).toISOString(),
-                      meta: session.meta || {}
-                    });
-                  }
-                }
-                result = browsers;
+                result = await listBrowsers();
               } else if (data.action === 'SWITCH_BROWSER') {
                 const targetId = parseInt(data.browserId, 10);
                 if (!browserSessions.has(targetId) || browserSessions.get(targetId).ws.readyState !== 1) {
@@ -177,11 +319,18 @@ function startWebSocketServer(retryCount = 0) {
                 currentBrowserId = targetId;
                 result = { success: true, currentBrowserId: targetId };
               } else {
-                result = await askExtension(data.action, data);
+                // Forward only the command's own fields: never the token, and never the
+                // client's request id/action (the old code turned the command name into a
+                // bogus subAction and leaked the pairing token to the extension).
+                const payload = {};
+                for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
+                result = await askExtension(data.action, payload);
               }
               ws.send(JSON.stringify({ id: data.id, result }));
             } catch (err) {
-              ws.send(JSON.stringify({ id: data.id, error: err.message }));
+              const { code } = classifyError(err.message);
+              const msg = /^\[[A-Z_]+\]/.test(err.message) ? err.message : `[${code}] ${err.message}`;
+              ws.send(JSON.stringify({ id: data.id, error: msg, errorCode: code }));
             }
             return;
           }
@@ -213,36 +362,177 @@ function startWebSocketServer(retryCount = 0) {
     });
 
     wss.on('error', (err) => {
-      console.error(`[DevPilot Bridge] WebSocket Server error: ${err.message}`);
       if (err.code === 'EADDRINUSE') {
-        if (retryCount < 3) {
-          console.error(`[DevPilot Bridge] Port ${WSS_PORT} is in use. Forcibly clearing stale occupant...`);
-          killPortOccupant(WSS_PORT);
-          setTimeout(() => startWebSocketServer(retryCount + 1), 500);
-        } else {
-          console.error(`[DevPilot Bridge] Port ${WSS_PORT} remains unavailable after retries.`);
-        }
+        handlePortInUse(retryCount);
+      } else {
+        console.error(`[DevPilot Bridge] WebSocket Server error: ${err.message}`);
       }
     });
   } catch (err) {
-    if (err.code === 'EADDRINUSE' && retryCount < 3) {
-      killPortOccupant(WSS_PORT);
-      setTimeout(() => startWebSocketServer(retryCount + 1), 500);
+    if (err.code === 'EADDRINUSE') {
+      handlePortInUse(retryCount);
     } else {
       console.error(`[DevPilot Bridge] Failed to start WebSocketServer: ${err.message}`);
     }
   }
 }
 
-startWebSocketServer();
+// ---------------------------------------------------------------------------
+// Client mode: a second MCP server (another IDE window) must not kill a live
+// bridge. If the port answers our token, we relay browser commands through it.
+// Only an xtradevpilot bridge that does NOT answer is treated as stale.
+// ---------------------------------------------------------------------------
+let clientModeSocket = null;
+const clientPending = new Map(); // id -> { resolve, reject, timer }
+
+function probeBridge(port, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ws) => { if (!done) { done = true; resolve(ws); } };
+    let sock;
+    try {
+      sock = new WebSocket(`ws://${BRIDGE_HOST}:${port}`);
+    } catch (e) { return finish(null); }
+    const timer = setTimeout(() => { try { sock.terminate(); } catch (e) {} finish(null); }, timeoutMs);
+    sock.on('open', () => {
+      sock.send(JSON.stringify({ type: 'AUTH', token: BRIDGE_TOKEN, clientName: 'xtradevpilot-mcp(client-mode)', protocol: PROTOCOL_VERSION }));
+    });
+    sock.on('message', (raw) => {
+      let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+      if (msg.type === 'AUTH_RESULT') {
+        clearTimeout(timer);
+        if (msg.ok) finish(sock);
+        else { try { sock.close(); } catch (e) {} finish(null); }
+      }
+    });
+    sock.on('error', () => { clearTimeout(timer); finish(null); });
+    sock.on('close', () => { clearTimeout(timer); finish(null); });
+  });
+}
+
+function enterClientMode(sock) {
+  clientModeSocket = sock;
+  console.error(`[DevPilot Bridge] Another xtradevpilot bridge already owns port ${WSS_PORT}; running in client mode and relaying through it.`);
+  sock.removeAllListeners('message');
+  sock.removeAllListeners('close');
+  sock.on('message', (raw) => {
+    let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+    if (msg.id == null || !clientPending.has(msg.id)) return;
+    const p = clientPending.get(msg.id);
+    clientPending.delete(msg.id);
+    clearTimeout(p.timer);
+    if (msg.error) p.reject(new Error(msg.error)); else p.resolve(msg.result);
+  });
+  sock.on('close', () => {
+    if (clientModeSocket !== sock) return;
+    clientModeSocket = null;
+    for (const [id, p] of clientPending) { clearTimeout(p.timer); p.reject(new Error('[BRIDGE_DISCONNECTED] The bridge this client relays through went away.')); clientPending.delete(id); }
+    console.error('[DevPilot Bridge] Lost the primary bridge; trying to take over the port in 5s...');
+    setTimeout(() => startWebSocketServer(0), 5000);
+  });
+}
+
+async function handlePortInUse(retryCount) {
+  const live = await probeBridge(WSS_PORT);
+  if (live) return enterClientMode(live);
+  if (retryCount < 3) {
+    console.error(`[DevPilot Bridge] Port ${WSS_PORT} is in use and does not answer as a bridge. Clearing a stale xtradevpilot occupant...`);
+    killPortOccupant(WSS_PORT);
+    setTimeout(() => startWebSocketServer(retryCount + 1), 500);
+  } else {
+    console.error(`[DevPilot Bridge] Port ${WSS_PORT} remains unavailable after retries.`);
+  }
+}
+
+if (!process.env.XTRADEVPILOT_NO_BRIDGE) startWebSocketServer();
+
+// Per-call browser targeting: a tool call's browserId applies to that call only
+// (it used to switch the default browser for every later call).
+const callContext = new AsyncLocalStorage();
+
+async function listBrowsers() {
+  if (clientModeSocket) return askExtension('LIST_BROWSERS', {});
+  const live = [...browserSessions.entries()].filter(([, s]) => s.ws.readyState === 1);
+  const tabs = await Promise.all(live.map(([id]) =>
+    askExtension('GET_TAB_INFO', { browserId: id, timeoutMs: 2000 }).catch(() => null)));
+  return live.map(([id, session], i) => {
+    const activeTab = tabs[i];
+    return {
+      browserId: id,
+      active: id === currentBrowserId,
+      title: activeTab?.title || 'Unknown Tab',
+      url: activeTab?.url || '',
+      dimensions: activeTab ? `${activeTab.width}x${activeTab.height}` : undefined,
+      connectedAt: new Date(session.connectedAt).toISOString(),
+      lastSeen: new Date(session.lastSeen).toISOString(),
+      extensionId: session.meta?.extensionId,
+      extVersion: session.extVersion || undefined,
+      protocol: session.protocol || 1,
+      meta: session.meta || {}
+    };
+  });
+}
+
+function computeTimeout(action, payload) {
+  let timeoutMs = 15000;
+  if (action === 'WAIT_FOR_CLICK') timeoutMs = 60000;
+  else if (action === 'DOWNLOAD_SOURCES') timeoutMs = 90000;
+  else if (action === 'EXPORT_HAR') timeoutMs = 30000;
+  else if (payload.timeoutMs) timeoutMs = payload.timeoutMs + 5000;
+  else if (action === 'BATCH_FILL_FORM') timeoutMs = 30000;
+  else if (action === 'UPLOAD_FILE') timeoutMs = 20000;
+
+  // Long-running input gestures (holds, paths, auto-scroll drags, typing).
+  const LONG_INPUT = { MOUSE_ACTION: 30000, TOUCH_ACTION: 30000, PRESS_KEYS: 30000, DROP_FILES: 30000 };
+  if (LONG_INPUT[action]) timeoutMs = Math.max(timeoutMs, LONG_INPUT[action] + (payload.timeoutMs || 0));
+  if (action === 'TYPE_TEXT' && payload.keystrokes) {
+    const per = (payload.delayMs != null ? Number(payload.delayMs) : 35) + 60;
+    timeoutMs = Math.max(timeoutMs, String(payload.text || '').length * per + 8000);
+  }
+  return timeoutMs;
+}
+
+function sendViaClientMode(action, payload, timeoutMs) {
+  const id = messageIdCounter++;
+  if (!clientModeSocket || clientModeSocket.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error('[BRIDGE_DISCONNECTED] Not connected to the primary bridge; retrying shortly.'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      clientPending.delete(id);
+      reject(new Error(`Timeout waiting for extension to respond to action: ${action}`));
+    }, timeoutMs + 2000);
+    clientPending.set(id, { resolve, reject, timer });
+    try {
+      clientModeSocket.send(JSON.stringify({ ...payload, action, id }));
+    } catch (e) {
+      clearTimeout(timer);
+      clientPending.delete(id);
+      reject(new Error(`[BRIDGE_DISCONNECTED] ${e.message}`));
+    }
+  });
+}
 
 async function askExtension(action, payload = {}) {
+  const ctxBrowser = callContext.getStore()?.browserId;
+  if (payload.browserId === undefined && ctxBrowser !== undefined) payload = { ...payload, browserId: ctxBrowser };
+
+  if (clientModeSocket) {
+    const { action: subAction, ...rest } = payload;
+    const wire = subAction !== undefined ? { ...rest, subAction } : rest;
+    return sendViaClientMode(action, wire, computeTimeout(action, payload));
+  }
+
   // 1. Resolve target browser socket (explicit browserId or currentBrowserId)
   let targetId = payload.browserId !== undefined ? parseInt(payload.browserId, 10) : currentBrowserId;
   let targetSession = browserSessions.get(targetId);
 
-  // 2. If target session is not found or dead, pick the first active session
+  // 2. An explicitly requested browser must be alive; otherwise (default target gone)
+  //    fall back to the first active session.
   if (!targetSession || targetSession.ws.readyState !== 1) {
+    if (payload.browserId !== undefined) {
+      throw new Error(`Browser #${targetId} is not connected. Call 'list_browsers' to inspect available sessions.`);
+    }
     for (const [id, session] of browserSessions.entries()) {
       if (session.ws.readyState === 1) {
         targetSession = session;
@@ -259,23 +549,9 @@ async function askExtension(action, payload = {}) {
   }
 
   const id = messageIdCounter++;
-  
-  return new Promise((resolve, reject) => {
-    let timeoutMs = 15000;
-    if (action === 'WAIT_FOR_CLICK') timeoutMs = 60000;
-    else if (action === 'DOWNLOAD_SOURCES') timeoutMs = 90000;
-    else if (action === 'EXPORT_HAR') timeoutMs = 30000;
-    else if (payload.timeoutMs) timeoutMs = payload.timeoutMs + 5000;
-    else if (action === 'BATCH_FILL_FORM') timeoutMs = 30000;
-    else if (action === 'UPLOAD_FILE') timeoutMs = 20000;
 
-    // Long-running input gestures (holds, paths, auto-scroll drags, typing).
-    const LONG_INPUT = { MOUSE_ACTION: 30000, TOUCH_ACTION: 30000, PRESS_KEYS: 30000, DROP_FILES: 30000 };
-    if (LONG_INPUT[action]) timeoutMs = Math.max(timeoutMs, LONG_INPUT[action] + (payload.timeoutMs || 0));
-    if (action === 'TYPE_TEXT' && payload.keystrokes) {
-      const per = (payload.delayMs != null ? Number(payload.delayMs) : 35) + 60;
-      timeoutMs = Math.max(timeoutMs, String(payload.text || '').length * per + 8000);
-    }
+  return new Promise((resolve, reject) => {
+    const timeoutMs = computeTimeout(action, payload);
 
     const timeout = setTimeout(() => {
       pendingRequests.delete(id);
@@ -283,6 +559,7 @@ async function askExtension(action, payload = {}) {
     }, timeoutMs);
 
     pendingRequests.set(id, {
+      socket: targetSocket,
       resolve: (result) => { clearTimeout(timeout); resolve(result); },
       reject: (err) => { clearTimeout(timeout); reject(err); }
     });
@@ -318,7 +595,7 @@ const DROP_MIME = {
 const server = new Server(
   {
     name: 'devpilot-bridge',
-    version: '1.0.0',
+    version: PKG_VERSION,
   },
   {
     capabilities: {
@@ -352,7 +629,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: 'object',
           properties: {
-            url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://google.com")' },
+            url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
             background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' }
           },
           required: ['url']
@@ -438,7 +715,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: 'object',
           properties: {
-            filePath: { type: 'string', description: 'Absolute or workspace-relative path to the local file (e.g. "Om_Salunke_Resume_AI_SDE.pdf")' },
+            filePath: { type: 'string', description: 'Absolute or workspace-relative path to the local file (e.g. "resume.pdf")' },
             selector: { type: 'string', description: 'CSS selector of the file input (defaults to "input[type=\'file\']")' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           },
@@ -683,7 +960,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'wait_for_user_click',
         description: 'Enters "Select Mode" (Pencil Button). Pauses execution until the user clicks an element in the browser. Returns a JSON string containing the clean HTML, original CSS classes, computed CSS styles, and inline JS events of the clicked element.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'capture_screenshot',
@@ -702,7 +979,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         description: 'Mocks network fetch requests matching a URL pattern with a fake JSON response. Ideal for testing UI without a backend.',
         inputSchema: { 
           type: 'object', 
-          properties: { 
+          properties: {
+            tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' }, 
             urlPattern: { type: 'string', description: 'String to match against the fetch URL (e.g. "/api/users")' },
             responseBody: { type: 'string', description: 'JSON string of the fake response body' },
             status: { type: 'number', description: 'HTTP status code (default: 200)' }
@@ -713,36 +991,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'clear_network_mocks',
         description: 'Clears all active network mocks.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'inject_css',
         description: 'Injects a raw CSS string dynamically into the active browser tab without reloading. Useful for live design tweaks and testing visual fixes.',
         inputSchema: { 
           type: 'object', 
-          properties: { cssString: { type: 'string', description: 'Raw CSS to inject (e.g. "body { background: red; }")' } },
+          properties: {
+            tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' }, cssString: { type: 'string', description: 'Raw CSS to inject (e.g. "body { background: red; }")' } },
           required: ['cssString']
         },
       },
       {
         name: 'toggle_layout_debug_mode',
         description: 'Toggles a red outline on all elements on the active browser tab to instantly reveal layout boundaries, margins, and overflow issues.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'get_web_vitals',
         description: 'Extracts Core Web Vitals metrics (LCP, CLS, FCP) from the active browser tab. Use this to audit and optimize page load performance.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'run_security_audit',
         description: 'Scans the active browser tab for basic security flaws, including insecure HTTP protocols, insecure forms, and plain-text JWTs or secrets in LocalStorage.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'run_accessibility_audit',
         description: 'Scans the active browser tab for accessibility (a11y) issues. Checks for missing alt tags, missing aria-labels on buttons/links, and incorrect heading hierarchies.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'set_viewport_size',
@@ -759,17 +1038,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'get_network_logs',
         description: 'Get recent network requests made by the active browser tab. Use this to debug failed API calls, 404s, or inspect payloads.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'get_console_logs',
         description: 'Get recent console logs (errors, warnings, info) from the active browser tab. Use this to see Javascript errors.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'get_storage',
         description: 'Get the local storage and session storage data of the active browser tab. Use this to check auth tokens or saved user state.',
-        inputSchema: { type: 'object', properties: {} },
+        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
         name: 'execute_script',
@@ -880,6 +1159,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             outputPath: { type: 'string', description: 'Target file path to save the .har file (defaults to "./network-traffic.har")' },
             clearAfterExport: { type: 'boolean', description: 'Whether to clear the captured network logs after exporting (defaults to false)' },
+            redact: { type: 'string', enum: ['mask', 'off'], description: 'Auth headers and cookies are masked in the file by default ("mask"). "off" writes them raw.' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           }
         }
@@ -945,10 +1225,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: 'object',
           properties: {
-            outputPath: { type: 'string', description: 'File path to save the REA Evidence bundle JSON (defaults to "./xtradevpilot-rea-evidence.json")' },
+            outputPath: { type: 'string', description: 'File path to save the REA Evidence bundle JSON (defaults to "./xtradevpilot-rea-evidence.json"). Cookie, storage and auth-header values are masked.' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           }
         }
+      },
+      {
+        name: 'resume_automation',
+        description: 'Resume automation after the user pressed Stop (extension badge or popup). Every other tool fails with AUTOMATION_STOPPED while stopped. Only call this when the user has asked you to continue; policy may reserve resuming for the user.',
+        inputSchema: { type: 'object', properties: { browserId: { type: 'number', description: 'Optional browser to resume (default: current)' } } }
       }
     ],
   };
@@ -956,8 +1241,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
 // Maps a raw error message to a stable, machine-readable code + a fix hint so the
 // calling agent can recover instead of parsing a stack trace.
+const CODE_HINTS = {
+  POLICY_DENIED: 'Blocked by policy; call get_policy to see the rules.',
+  POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
+  CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
+  AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
+  LICENSE_REQUIRED: 'Needs an active Team/Enterprise license; see `xtradevpilot license status`.',
+  OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
+  UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
+  UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
+  BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'
+};
+
 function classifyError(message) {
   const m = String(message || '');
+  // Errors that already carry a code ("[CODE] message") keep it.
+  const pre = /^\[([A-Z_]+)\]/.exec(m);
+  if (pre) return { code: pre[1], hint: CODE_HINTS[pre[1]] || 'See the error message.' };
+  if (/^Unknown action/i.test(m))
+    return { code: 'UNKNOWN_ACTION', hint: CODE_HINTS.UNKNOWN_ACTION };
   if (/not currently connected to the bridge|no chrome browser|not connected/i.test(m))
     return { code: 'BRIDGE_DISCONNECTED', hint: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.' };
   if (/no active tab/i.test(m))
@@ -975,38 +1277,28 @@ function classifyError(message) {
   return { code: 'TOOL_ERROR', hint: 'Unexpected error. Retry; if it persists, check list_browsers / console logs.' };
 }
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, (request) => {
+  const a = request.params.arguments || {};
+  const name = request.params.name;
+  const browserId = (a.browserId !== undefined && name !== 'switch_browser') ? parseInt(a.browserId, 10) : undefined;
+  return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined }, () => handleToolCall(request));
+});
+
+async function handleToolCall(request) {
   const __t0 = Date.now();
   try {
     const args = request.params.arguments || {};
-    if (args.browserId !== undefined && browserSessions.has(parseInt(args.browserId, 10))) {
-      currentBrowserId = parseInt(args.browserId, 10);
-    }
     let result;
     switch (request.params.name) {
       case 'list_browsers': {
-        const browsers = [];
-        for (const [id, session] of browserSessions.entries()) {
-          if (session.ws.readyState === 1) {
-            let activeTab = null;
-            try {
-              activeTab = await askExtension('GET_TAB_INFO', { browserId: id, timeoutMs: 2000 });
-            } catch (e) {}
-            browsers.push({
-              browserId: id,
-              active: id === currentBrowserId,
-              title: activeTab?.title || 'Unknown Tab',
-              url: activeTab?.url || '',
-              dimensions: activeTab ? `${activeTab.width}x${activeTab.height}` : undefined,
-              connectedAt: new Date(session.connectedAt).toISOString(),
-              meta: session.meta || {}
-            });
-          }
-        }
-        result = browsers;
+        result = await listBrowsers();
         break;
       }
       case 'switch_browser': {
+        if (clientModeSocket) {
+          result = await askExtension('SWITCH_BROWSER', { browserId: args.browserId });
+          break;
+        }
         const targetId = parseInt(args.browserId, 10);
         if (!browserSessions.has(targetId) || browserSessions.get(targetId).ws.readyState !== 1) {
           throw new Error(`Browser #${targetId} is not connected. Call 'list_browsers' to inspect available sessions.`);
@@ -1041,7 +1333,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         });
         break;
       case 'wait_for_user_click':
-        result = await askExtension('WAIT_FOR_CLICK');
+        result = await askExtension('WAIT_FOR_CLICK', { tabId: args.tabId });
         break;
       case 'click_element':
       case 'click_text': {
@@ -1153,7 +1445,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!list.length) throw new Error('drop_files needs filePaths, e.g. ["C:/Users/me/photo.png"].');
         let total = 0;
         const files = list.map((fp) => {
-          const abs = path.isAbsolute(fp) ? fp : path.resolve(process.cwd(), fp);
+          const abs = readPath(String(fp));
           if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`File not found: ${abs}`);
           const buf = fs.readFileSync(abs);
           total += buf.length;
@@ -1168,17 +1460,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const selector = args.selector || 'input[type="file"]';
         const tabId = args.tabId;
 
-        const candidatePaths = [
-          path.isAbsolute(inputPath) ? inputPath : path.resolve(process.cwd(), inputPath),
-          path.resolve(process.cwd(), '..', inputPath),
-          path.resolve(__dirname, '..', inputPath),
-          path.resolve(__dirname, inputPath),
-          path.resolve('c:/Users/salun/OneDrive - smarttech/Desktop/D folder/xtradevpilot', inputPath)
-        ];
+        if (!inputPath) throw new Error('upload_file needs filePath.');
+        const candidatePaths = (path.isAbsolute(inputPath) || /^~[\\/]/.test(inputPath))
+          ? [readPath(inputPath)]
+          : [readPath(inputPath), readPath(path.join('..', inputPath))];
 
-        let resolvedPath = candidatePaths.find(p => fs.existsSync(p));
+        const resolvedPath = candidatePaths.find(p => fs.existsSync(p));
         if (!resolvedPath) {
-          throw new Error(`File not found at path: ${inputPath} (checked: ${candidatePaths[0]}, ${path.resolve(__dirname, '..', inputPath)})`);
+          throw new Error(`File not found at path: ${inputPath} (checked: ${candidatePaths.join(', ')})`);
         }
 
         const fileBuffer = fs.readFileSync(resolvedPath);
@@ -1259,10 +1548,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
       }
       case 'capture_screenshot': {
+        const filePath = writePath(args.outputPath ? String(args.outputPath) : '.devpilot-screenshot.png');
         const base64DataUrl = await askExtension('CAPTURE_SCREENSHOT', { tabId: args.tabId, fullPage: args.fullPage });
-        if (base64DataUrl && base64DataUrl.startsWith('data:image/png;base64,')) {
-          const base64Data = base64DataUrl.replace(/^data:image\/png;base64,/, "");
-          const filePath = args.outputPath ? path.resolve(args.outputPath) : path.resolve(process.cwd(), '.devpilot-screenshot.png');
+        const shot = typeof base64DataUrl === 'string' ? /^data:image\/(png|jpeg|webp);base64,(.*)$/s.exec(base64DataUrl) : null;
+        if (shot) {
+          const base64Data = shot[2];
           const dir = path.dirname(filePath);
           if (!fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
@@ -1278,26 +1568,27 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await askExtension('MOCK_NETWORK_RESPONSE', { 
           urlPattern: args.urlPattern, 
           responseBody: args.responseBody, 
-          status: args.status || 200 
+          status: args.status || 200,
+          tabId: args.tabId
         });
         break;
       case 'clear_network_mocks':
-        result = await askExtension('CLEAR_NETWORK_MOCKS');
+        result = await askExtension('CLEAR_NETWORK_MOCKS', { tabId: args.tabId });
         break;
       case 'inject_css':
-        result = await askExtension('INJECT_CSS', { cssString: args.cssString });
+        result = await askExtension('INJECT_CSS', { cssString: args.cssString, tabId: args.tabId });
         break;
       case 'toggle_layout_debug_mode':
-        result = await askExtension('TOGGLE_LAYOUT_DEBUG');
+        result = await askExtension('TOGGLE_LAYOUT_DEBUG', { tabId: args.tabId });
         break;
       case 'get_web_vitals':
-        result = await askExtension('GET_WEB_VITALS');
+        result = await askExtension('GET_WEB_VITALS', { tabId: args.tabId });
         break;
       case 'run_security_audit':
-        result = await askExtension('RUN_SECURITY_AUDIT');
+        result = await askExtension('RUN_SECURITY_AUDIT', { tabId: args.tabId });
         break;
       case 'run_accessibility_audit':
-        result = await askExtension('RUN_ACCESSIBILITY_AUDIT');
+        result = await askExtension('RUN_ACCESSIBILITY_AUDIT', { tabId: args.tabId });
         break;
       case 'set_viewport_size':
         result = await askExtension('SET_VIEWPORT_SIZE', { 
@@ -1306,10 +1597,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         });
         break;
       case 'get_network_logs':
-        result = await askExtension('GET_NETWORK_LOGS');
+        result = await askExtension('GET_NETWORK_LOGS', { tabId: args.tabId });
         break;
       case 'get_console_logs':
-        result = await askExtension('GET_CONSOLE_LOGS');
+        result = await askExtension('GET_CONSOLE_LOGS', { tabId: args.tabId });
         break;
       case 'get_tab_info':
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
@@ -1321,7 +1612,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId });
         break;
       case 'get_storage':
-        result = await askExtension('GET_STORAGE');
+        result = await askExtension('GET_STORAGE', { tabId: args.tabId });
         break;
       case 'execute_script': {
         let scriptToRun = (args.script || '').trim();
@@ -1390,13 +1681,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await askExtension('RELOAD_EXTENSION');
         break;
       case 'download_page_html': {
+        const htmlTarget = writePath(args.outputPath ? String(args.outputPath) : (args.selector ? 'downloaded-feature.html' : 'downloaded-page.html'));
         const data = await askExtension('DOWNLOAD_PAGE_HTML', {
           selector: args.selector,
           clean: args.clean,
           tabId: args.tabId
         });
         const defaultFileName = args.selector ? 'downloaded-feature.html' : 'downloaded-page.html';
-        const targetPath = args.outputPath ? path.resolve(process.cwd(), args.outputPath) : path.resolve(process.cwd(), defaultFileName);
+        const targetPath = htmlTarget;
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) {
           fs.mkdirSync(dir, { recursive: true });
@@ -1415,16 +1707,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
       }
       case 'export_har': {
+        const targetPath = writePath(args.outputPath ? String(args.outputPath) : 'network-traffic.har');
         const har = await askExtension('EXPORT_HAR', {
           clearAfterExport: args.clearAfterExport,
           tabId: args.tabId
         });
-        const targetPath = args.outputPath ? path.resolve(process.cwd(), args.outputPath) : path.resolve(process.cwd(), 'network-traffic.har');
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) {
           fs.mkdirSync(dir, { recursive: true });
         }
-        const jsonContent = JSON.stringify(har, null, 2);
+        // Auth headers and cookies are masked on disk; pass redact:'off' to keep them raw.
+        const jsonContent = JSON.stringify(redactHarHeaders(har, args.redact === 'off' ? 'off' : 'mask'), null, 2);
         fs.writeFileSync(targetPath, jsonContent, 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
@@ -1437,60 +1730,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
       }
       case 'download_sources': {
+        const targetDir = writePath(args.outputDir ? String(args.outputDir) : 'downloaded-sources');
         const data = await askExtension('DOWNLOAD_SOURCES', {
-          outputDir: args.outputDir,
           types: args.types,
           selector: args.selector,
           includeSourceMaps: args.includeSourceMaps,
           tabId: args.tabId
         });
-        const targetDir = args.outputDir ? path.resolve(process.cwd(), args.outputDir) : path.resolve(process.cwd(), 'downloaded-sources');
-        if (!fs.existsSync(targetDir)) {
-          fs.mkdirSync(targetDir, { recursive: true });
-        }
-
-        const breakdown = { scripts: 0, styles: 0, sourcemaps: 0, images: 0, fonts: 0, other: 0 };
-        let totalBytes = 0;
-
-        if (Array.isArray(data.files)) {
-          for (const f of data.files) {
-            const fullPath = path.resolve(targetDir, f.relativePath);
-            const subDir = path.dirname(fullPath);
-            if (!fs.existsSync(subDir)) {
-              fs.mkdirSync(subDir, { recursive: true });
-            }
-
-            if (f.isBinary && f.base64) {
-              fs.writeFileSync(fullPath, Buffer.from(f.base64, 'base64'));
-              totalBytes += f.size || 0;
-            } else if (f.content !== undefined) {
-              fs.writeFileSync(fullPath, f.content, 'utf8');
-              totalBytes += Buffer.byteLength(f.content, 'utf8');
-            }
-
-            const prefix = f.relativePath.split('/')[0];
-            if (breakdown[prefix] !== undefined) breakdown[prefix]++;
-            else breakdown.other++;
-          }
-        }
-
-        // Write manifest.json
-        const manifestPath = path.resolve(targetDir, 'manifest.json');
-        fs.writeFileSync(manifestPath, JSON.stringify(data.manifest || [], null, 2), 'utf8');
-
-        result = {
-          status: 'success',
-          outputDir: targetDir,
-          totalFiles: data.totalFiles || 0,
-          totalSizeKB: Math.round((totalBytes / 1024) * 100) / 100,
-          manifestPath,
-          breakdown
-        };
+        result = saveSources(targetDir, data);
         break;
       }
       case 'reconstruct_source_tree': {
-        const inputDir = args.inputDir || './downloaded-sources';
-        const outputDir = args.outputDir || './reconstructed-codebase';
+        const inputDir = readPath(String(args.inputDir || './downloaded-sources'));
+        const outputDir = writePath(String(args.outputDir || './reconstructed-codebase'));
         result = reconstructCodebaseFromDirectory(inputDir, outputDir);
         break;
       }
@@ -1505,32 +1757,38 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
       }
       case 'extract_api_endpoints': {
-        const inputPath = args.inputPath || './downloaded-sources';
+        const inputPath = readPath(String(args.inputPath || './downloaded-sources'));
+        const outPathEarly = writePath(String(args.outputPath || 'xtradevpilot-openapi.json'));
         const scanRes = scanEndpoints(inputPath);
         // Always persist the full spec + endpoint catalog to disk so the (potentially huge)
         // result never floods the model's context. Default next to the input if no path given.
-        const outPath = args.outputPath
-          ? path.resolve(process.cwd(), args.outputPath)
-          : path.resolve(process.cwd(), 'xtradevpilot-openapi.json');
+        const outPath = outPathEarly;
         const catalogPath = outPath.replace(/\.json$/i, '') + '.endpoints.json';
+        let saveError = null;
         try {
           const dir = path.dirname(outPath);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(outPath, JSON.stringify(scanRes.openApiSpec, null, 2), 'utf8');
           fs.writeFileSync(catalogPath, JSON.stringify(scanRes.endpoints, null, 2), 'utf8');
-        } catch (e) {}
+        } catch (e) {
+          saveError = e.message;
+        }
         // Return a concise summary only — full data is on disk.
         result = {
           status: 'success',
           totalEndpoints: scanRes.totalEndpoints,
           summary: scanRes.summary,
-          savedSpecTo: outPath,
-          savedEndpointsTo: catalogPath
+          savedSpecTo: saveError ? null : outPath,
+          savedEndpointsTo: saveError ? null : catalogPath,
+          ...(saveError ? { saveError } : {})
         };
         break;
       }
+      case 'resume_automation':
+        result = await askExtension('RESUME_AUTOMATION', {});
+        break;
       case 'export_rea_evidence': {
-        const outputPath = args.outputPath || 'xtradevpilot-rea-evidence.json';
+        const outputPath = writePath(String(args.outputPath || 'xtradevpilot-rea-evidence.json'));
         const tabInfo = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         const harLog = await askExtension('EXPORT_HAR', { tabId: args.tabId });
         const domSnapshot = await askExtension('GET_CLEAN_DOM', { tabId: args.tabId });
@@ -1575,7 +1833,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
-});
+}
 
 async function run() {
   const transport = new StdioServerTransport();
@@ -1587,6 +1845,9 @@ async function run() {
     console.error(`[DevPilot Bridge] Received ${signal || 'exit'}, shutting down WebSocket server...`);
     if (wss) {
       try { wss.close(); } catch (e) {}
+    }
+    if (clientModeSocket) {
+      try { clientModeSocket.close(); } catch (e) {}
     }
     process.exit(0);
   };

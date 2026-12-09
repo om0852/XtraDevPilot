@@ -17,7 +17,7 @@ class Browser {
         this.logger = new logger_js_1.Logger(options.logger);
         const transportType = options.transport || 'websocket'; // Default to WebSocket for zero-overhead persistent server mode
         if (transportType === 'websocket') {
-            this.transport = new websocket_js_1.WebSocketTransport(this.logger, options.wsHost || '127.0.0.1', options.wsPort || 42819, options.timeoutMs || 10000);
+            this.transport = new websocket_js_1.WebSocketTransport(this.logger, options.wsHost || '127.0.0.1', options.wsPort || 42819, options.timeoutMs || 10000, options.token);
         }
         else {
             this.transport = new stdio_js_1.StdioTransport(this.logger, options.serverPath);
@@ -54,7 +54,7 @@ class Browser {
             await this.activePageInstance.openTab(url);
         }
         else {
-            await this.activePageInstance.openTab('https://google.com');
+            await this.activePageInstance.openTab('about:blank');
         }
         return this.activePageInstance;
     }

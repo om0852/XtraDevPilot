@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const cliPath = path.resolve(__dirname, '..', 'bin', 'devpilot.js');
+const PKG_VERSION = JSON.parse(fssync.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8')).version;
 
 const testArtifactsDir = path.resolve(__dirname, '..', 'test_artifacts');
 if (!fssync.existsSync(testArtifactsDir)) {
@@ -75,16 +76,16 @@ test('02. -h shorthand displays usage and returns code 0', async () => {
   assert.match(res.stdout, /USAGE:/i);
 });
 
-test('03. --version displays 2.1.0 and returns code 0', async () => {
+test('03. --version displays the package version and returns code 0', async () => {
   const res = await runCli(['--version']);
   assert.equal(res.code, 0);
-  assert.equal(res.stdout, '2.1.0');
+  assert.equal(res.stdout, PKG_VERSION);
 });
 
 test('04. -v shorthand displays version and returns code 0', async () => {
   const res = await runCli(['-v']);
   assert.equal(res.code, 0);
-  assert.equal(res.stdout, '2.1.0');
+  assert.equal(res.stdout, PKG_VERSION);
 });
 
 test('05. No arguments provided prints help with code 0', async () => {

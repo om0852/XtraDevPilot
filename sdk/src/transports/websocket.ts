@@ -1,4 +1,7 @@
 import WebSocket from 'ws';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { BaseTransport } from './base.js';
 import { Logger } from '../utils/logger.js';
 import { ConnectionError, DevPilotError, TimeoutError } from '../errors/index.js';
@@ -36,25 +39,61 @@ export class WebSocketTransport extends BaseTransport {
     'get_storage': 'GET_STORAGE',
     'download_page_html': 'DOWNLOAD_PAGE_HTML',
     'export_har': 'EXPORT_HAR',
-    'download_sources': 'DOWNLOAD_SOURCES'
+    'download_sources': 'DOWNLOAD_SOURCES',
+    // Tools whose wire action is not simply the upper-cased tool name.
+    'record_user_flow': 'RECORD_FLOW',
+    'trace_action_network': 'TRACE_ACTION',
+    'get_ax_tree': 'GET_AX_TREE',
+    'list_tabs': 'LIST_TABS',
+    'list_browsers': 'LIST_BROWSERS',
+    'switch_browser': 'SWITCH_BROWSER',
+    'batch_execute': 'BATCH_EXECUTE',
+    'batch_fill_form': 'BATCH_FILL_FORM',
+    'wait_for_element': 'WAIT_FOR_ELEMENT',
+    'execute_script': 'EXECUTE_SCRIPT',
+    'scroll_page': 'SCROLL_PAGE',
+    'extract_structured_data': 'EXTRACT_STRUCTURED_DATA',
+    'assert_element_state': 'ASSERT_ELEMENT_STATE'
   };
 
-  constructor(logger: Logger, host: string = '127.0.0.1', port: number = 42819, timeoutMs: number = 10000) {
+  private explicitToken?: string;
+  private token: string = '';
+
+  constructor(logger: Logger, host: string = '127.0.0.1', port: number = 42819, timeoutMs: number = 10000, token?: string) {
     super(logger);
     this.host = host;
     this.port = port;
     this.timeoutMs = timeoutMs;
+    this.explicitToken = token;
+  }
+
+  // The bridge only relays commands from clients holding its pairing token,
+  // which it writes to ~/.xtradevpilot/bridge-token (or XTRADEVPILOT_HOME) and takes
+  // from XTRADEVPILOT_TOKEN. Read it at connect time: an auto-started bridge creates the
+  // file only just before we connect.
+  private static readBridgeToken(): string {
+    if (process.env.XTRADEVPILOT_TOKEN) return process.env.XTRADEVPILOT_TOKEN.trim();
+    const home = process.env.XTRADEVPILOT_HOME ? path.resolve(process.env.XTRADEVPILOT_HOME) : path.join(os.homedir(), '.xtradevpilot');
+    try {
+      return fs.readFileSync(path.join(home, 'bridge-token'), 'utf8').trim();
+    } catch {
+      return '';
+    }
   }
 
   public async connect(): Promise<void> {
     if (this.isConnected) return;
+    this.token = this.explicitToken || WebSocketTransport.readBridgeToken();
 
     const url = `ws://${this.host}:${this.port}`;
     this.logger.debug(`Connecting directly via WebSocket to: ${url}`);
+    if (!this.token) {
+      this.logger.warn('No bridge pairing token found; start the xtradevpilot MCP server once or set XTRADEVPILOT_TOKEN.');
+    }
 
     return new Promise((resolve, reject) => {
       try {
-        this.ws = new WebSocket(url);
+        this.ws = new WebSocket(this.token ? `${url}/?token=${encodeURIComponent(this.token)}` : url);
 
         const connectionTimeout = setTimeout(() => {
           if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
@@ -85,6 +124,10 @@ export class WebSocketTransport extends BaseTransport {
         this.ws.on('close', () => {
           this.logger.info('WebSocket connection closed.');
           this.isConnected = false;
+          for (const [id, p] of this.pendingRequests) {
+            p.reject(new ConnectionError('[BRIDGE_DISCONNECTED] The bridge connection closed before the reply arrived.'));
+            this.pendingRequests.delete(id);
+          }
         });
 
       } catch (err: any) {
@@ -103,7 +146,7 @@ export class WebSocketTransport extends BaseTransport {
         this.pendingRequests.delete(data.id);
 
         if (data.error) {
-          reject(new DevPilotError(data.error));
+          reject(new DevPilotError(data.error, data.errorCode || 'DEVPILOT_ERROR'));
         } else {
           resolve(data.result);
         }
@@ -118,7 +161,9 @@ export class WebSocketTransport extends BaseTransport {
       throw new ConnectionError('WebSocket transport is not connected.');
     }
 
-    const rawAction = WebSocketTransport.ACTION_MAP[action] || action.toUpperCase();
+    const translated = WebSocketTransport.translate(action, payload);
+    const rawAction = translated.action;
+    payload = translated.payload;
     const id = this.messageIdCounter++;
 
     return new Promise((resolve, reject) => {
@@ -138,10 +183,59 @@ export class WebSocketTransport extends BaseTransport {
         }
       });
 
-      const message = JSON.stringify({ id, action: rawAction, ...payload });
+      // A payload `action` (record start/stop, mouse click/drag) travels as `subAction`,
+      // so it can never replace the command name.
+      const { action: subAction, ...rest } = payload;
+      const wire: Record<string, any> = subAction !== undefined ? { ...rest, subAction } : rest;
+      const message = JSON.stringify({ ...wire, action: rawAction, id });
       this.ws!.send(message);
     });
   }
+
+  /**
+   * Turn an SDK/MCP tool call into the extension's wire command. Most tools map 1:1;
+   * a few are shaped differently on the wire (the MCP server does the same mapping).
+   */
+  private static translate(action: string, payload: Record<string, any>): { action: string; payload: Record<string, any> } {
+    if (action === 'click_text') {
+      let selector = (payload.contains ? 'text*=' : 'text=') + String(payload.text ?? '');
+      if (payload.within) selector = String(payload.within) + ' >>> ' + selector;
+      if (Number.isInteger(payload.nth)) selector += ` >> nth=${payload.nth}`;
+      const { text, contains, within, nth, ...rest } = payload;
+      return { action: 'CLICK_ELEMENT', payload: { ...rest, selector } };
+    }
+    if (action === 'manage_storage_and_cookies') {
+      const { type, name, ...rest } = payload;
+      if (type === 'cookie') return { action: 'MANAGE_COOKIES', payload: { ...rest, name } };
+      return {
+        action: 'MANAGE_STORAGE',
+        payload: { ...rest, key: name, storageType: type === 'session_storage' ? 'session' : 'local' }
+      };
+    }
+    if (action === 'upload_file' && typeof payload.filePath === 'string') {
+      // The extension cannot read local files; send the bytes like the MCP server does.
+      const abs = path.resolve(payload.filePath);
+      const buf = fs.readFileSync(abs);
+      const { filePath, ...rest } = payload;
+      return {
+        action: 'UPLOAD_FILE',
+        payload: {
+          ...rest,
+          selector: rest.selector || 'input[type="file"]',
+          base64: buf.toString('base64'),
+          fileName: path.basename(abs),
+          mimeType: WebSocketTransport.MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream'
+        }
+      };
+    }
+    return { action: WebSocketTransport.ACTION_MAP[action] || action.toUpperCase(), payload };
+  }
+
+  private static readonly MIME: Record<string, string> = {
+    '.pdf': 'application/pdf', '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.txt': 'text/plain', '.rtf': 'application/rtf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg'
+  };
 
   public async disconnect(): Promise<void> {
     if (this.ws) {

@@ -121,7 +121,7 @@ This document is the definitive technical reference for all tools exposed by the
 ### `upload_file`
 - **Description**: Attaches a local file (PDF, DOCX, image, text) directly to a file input or drag-and-drop zone.
 - **Parameters**:
-  - `filePath` *(string, required)*: Absolute or workspace-relative path to the local file (e.g. `"./resumes/Om_Salunke_Resume.pdf"`).
+  - `filePath` *(string, required)*: Absolute or workspace-relative path to the local file (e.g. `"./resumes/resume.pdf"`).
   - `selector` *(string, optional)*: CSS selector of the file input (defaults to `'input[type="file"]'`).
   - `tabId` *(number, optional)*: Target Chrome tab ID.
 - **Returns**: File upload status with filename, size, and MIME type.

@@ -1,0 +1,57 @@
+# Changelog
+
+## 2.8.0 (2026-12-09): security release
+
+Upgrade from any earlier version. In 2.7.1 and before, the bridge accepted commands from any process, any LAN host and any local web page.
+
+### Before you upgrade
+
+- **Reload the Chrome extension**: open `chrome://extensions` and click "Load unpacked" again, or install the new `xtradevpilot-extension.zip`. An npm update alone does not update the extension.
+- **Raw WebSocket clients must send the pairing token.**
+  - The token is in `~/.xtradevpilot/bridge-token`, or set it with `XTRADEVPILOT_TOKEN`.
+  - Send it as `{"type":"AUTH","token":"…"}` and wait for `AUTH_RESULT`, or pass `?token=…` in the URL.
+  - The bundled CLI and SDK do this for you.
+- **Stop now means stop.** After the user presses Stop (in-page badge or popup), every command fails with `AUTOMATION_STOPPED` until the user resumes from the popup, or an agent calls `resume_automation` (wire action `RESUME_AUTOMATION`). Before, the next command silently restarted automation.
+
+### Security
+
+- The bridge listens on 127.0.0.1 only and checks the Origin header.
+- Clients need the pairing token to send commands. A `chrome-extension://` connection may only register as a browser; it can no longer send commands.
+- Pin the real extension with `XTRADEVPILOT_EXTENSION_ID` (comma-separated list allowed).
+- `execute_script` runs via `chrome.scripting`, so web pages can no longer read or forge its results.
+- File paths are checked:
+  - files from websites cannot be written outside their output folder (sourcemaps, `download_sources`);
+  - agent paths cannot read or write `~/.xtradevpilot`, `~/.ssh` or the machine policy folder.
+- HAR and REA evidence exports mask cookies and auth headers. Pass `redact: "off"` (MCP) or `--raw` (CLI) for raw HAR files.
+- The test recorder never stores passwords; the generated test reads them from `XDP_PASSWORD_<n>`.
+- Removed a built-in autofill profile with personal data. Autofill now uses a profile you save in the popup.
+
+### Fixes
+
+- A second MCP server, for example a second IDE window, now sends its commands through the bridge that is already running instead of killing it.
+- `browserId` on a tool call applies to that call only, and an unknown browser is an error.
+- `tabId` is honoured by `get_network_logs`, `get_console_logs`, `get_storage`, `get_web_vitals`, both audits, `inject_css`, the network mocks, `toggle_layout_debug_mode` and `wait_for_user_click`.
+- Errors carry a stable code: `[CODE] message` plus an `errorCode` field on the WebSocket.
+- CLI:
+  - no longer drops every reply on Node older than 22;
+  - `--json status` and similar flag orders work;
+  - `trace-action` can no longer run an action twice;
+  - new `--port`/`--token` flags.
+- SDK:
+  - reads the token at connect time;
+  - all tool names map to real extension actions;
+  - uploads work over WebSocket;
+  - the bridge can be auto-started from an npm install.
+- REA evidence counts requests correctly.
+- `extract_api_endpoints` reports write errors.
+- Console capture no longer drops lines with errors or circular objects.
+
+### Housekeeping
+
+- One version everywhere (`npm run version:sync`).
+- New `npm run pack:extension` script.
+- CI on Windows and Ubuntu with Node 18, 20 and 22.
+- `npm test` needs no browser (`npm run test:live` for the browser suite).
+- Removed dead files.
+- The extension shrank from 2.4 MB to under 300 KB.
+- Dropped the unused `pageCapture` and `activeTab` permissions.
