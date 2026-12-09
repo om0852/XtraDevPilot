@@ -330,6 +330,7 @@ try {
   before2 = received.length;
   const viaClient = await rpc2('tools/call', { name: 'click_element', arguments: { selector: '#via-client' } }, 2);
   const cm = lastOf('CLICK_ELEMENT');
+  check('client-mode calls keep their own mcp-<pid> agent key', /^mcp-\d+$/.test((lastOf('CLICK_ELEMENT') || {})._agent || '') && (lastOf('CLICK_ELEMENT') || {})._agent !== `mcp-${srv.pid}`, (lastOf('CLICK_ELEMENT') || {})._agent);
   check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok": true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
   const stillUp = textOf(await callTool('get_tab_info', {}));
   check('original bridge still serves after a second server started', /"ok": true/.test(stillUp), stillUp.slice(0, 120));
@@ -351,6 +352,46 @@ try {
   check('...and leaves a non-xtradevpilot program running', !!blocker.address(), err3.slice(-200));
   srv3.kill();
   await new Promise((r) => blocker.close(r));
+
+  // 15. Multi-agent mode: every command carries an agent key.
+  const toolsNow = (await rpc('tools/list', {})).result.tools;
+  check('every tool accepts agentId', toolsNow.every((t) => t.inputSchema && t.inputSchema.properties && t.inputSchema.properties.agentId), toolsNow.filter((t) => !t.inputSchema?.properties?.agentId).map((t) => t.name));
+  check('claim_tab / release_tab / list_tab_leases exist', ['claim_tab', 'release_tab', 'list_tab_leases'].every((n) => toolsNow.some((t) => t.name === n)), '');
+  check('open_tab has newWindow', !!toolsNow.find((t) => t.name === 'open_tab').inputSchema.properties.newWindow, '');
+  await callTool('click_element', { selector: '#plain' });
+  const plain = lastOf('CLICK_ELEMENT');
+  check('MCP call without agentId gets the server agent key', /^mcp-\d+$/.test(plain._agent || ''), plain._agent);
+  await callTool('click_element', { selector: '#sub', agentId: 'research 1' });
+  const sub = lastOf('CLICK_ELEMENT');
+  check('agentId refines the key (sanitized)', sub._agent === `${plain._agent}:research_1`, sub._agent);
+  check('agentId itself is not forwarded as a tool argument', !('agentId' in sub), Object.keys(sub));
+  await callTool('open_tab', { url: 'https://example.com', newWindow: true, agentId: 'w' });
+  check('open_tab passes newWindow', lastOf('OPEN_TAB').newWindow === true, lastOf('OPEN_TAB'));
+  await callTool('claim_tab', { tabId: 5, force: true, agentId: 'w' });
+  check('claim_tab -> CLAIM_TAB with tabId/force/agent', lastOf('CLAIM_TAB').tabId === 5 && lastOf('CLAIM_TAB').force === true && /:w$/.test(lastOf('CLAIM_TAB')._agent), lastOf('CLAIM_TAB'));
+  await callTool('release_tab', {});
+  check('release_tab -> RELEASE_TAB', !!lastOf('RELEASE_TAB'), '');
+  await callTool('list_tab_leases', {});
+  check('list_tab_leases -> LIST_TAB_LEASES', !!lastOf('LIST_TAB_LEASES'), '');
+  replyError = '[TAB_LEASED] Tab 5 is being driven by another agent (x).';
+  const leased = textOf(await callTool('click_element', { selector: '#x' }));
+  check('TAB_LEASED keeps its code and gets a hint', /"code": "TAB_LEASED"/.test(leased) && /open_tab/.test(leased), leased.slice(0, 200));
+
+  // Raw WebSocket clients are keyed by clientName and cannot pose as another agent.
+  const wsA = await openClient();
+  wsA.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'xtraos' }));
+  await nextMsg(wsA);
+  wsA.send(JSON.stringify({ id: 9101, action: 'CLICK_ELEMENT', selector: '#ws', _agent: 'helper 2' }));
+  await nextMsg(wsA);
+  const wsMsg = lastOf('CLICK_ELEMENT');
+  check('raw WS client agent key is namespaced by clientName', wsMsg._agent === 'ws:xtraos/helper_2', wsMsg._agent);
+  wsA.send(JSON.stringify({ id: 9103, action: 'CLICK_ELEMENT', selector: '#ws3', clientName: 'someone-else' }));
+  await nextMsg(wsA);
+  check('a client cannot rename itself after AUTH', lastOf('CLICK_ELEMENT')._agent === 'ws:xtraos', lastOf('CLICK_ELEMENT')._agent);
+  wsA.send(JSON.stringify({ id: 9102, action: 'CLICK_ELEMENT', selector: '#ws2' }));
+  await nextMsg(wsA);
+  check('raw WS client without its own agent gets ws:<clientName>', lastOf('CLICK_ELEMENT')._agent === 'ws:xtraos', lastOf('CLICK_ELEMENT')._agent);
+  wsA.close();
 
   authed.close(); badAuth.close();
   ws.close();

@@ -9,7 +9,107 @@ let harPendingRequests = {};
 // without an explicit tabId target this tab instead of whatever tab the user
 // happens to have in front, so switching tabs or windows by hand never hijacks
 // or interrupts automation (and navigate() never loads a URL into the user's tab).
-let stickyTabId = null;
+//
+// Multi-agent mode: every command carries an agent key (`_agent`, set by the bridge:
+// one per MCP server process, optionally per agentId, one per raw WebSocket client
+// name). Each agent has its OWN sticky tab, and a tab an agent opened is LEASED to it:
+// another agent that tries to click/type/navigate/script in it gets TAB_LEASED instead
+// of silently taking it over. Reads (DOM, screenshots, logs) are never blocked.
+// Commands without `_agent` (older bridges) share the legacy global sticky tab.
+const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
+const tabLeases = new Map();       // tabId -> { agent, at }
+const LEASE_IDLE_MS = 10 * 60 * 1000; // an untouched lease lapses after 10 minutes
+const AGENT_STATE_KEY = 'xdp.agents';
+const agentKey = (payload) => (payload && typeof payload._agent === 'string' ? payload._agent : '');
+
+function getSticky(agent) { return stickyByAgent.has(agent) ? stickyByAgent.get(agent) : null; }
+
+let agentStateTimer = null;
+function writeAgentState() {
+  try {
+    chrome.storage.session.set({ [AGENT_STATE_KEY]: {
+      sticky: Object.fromEntries(stickyByAgent),
+      leases: Object.fromEntries([...tabLeases].map(([k, v]) => [String(k), v]))
+    } });
+  } catch (e) {}
+}
+// Lease changes are written at once (the worker can be suspended any moment);
+// working-tab changes are debounced.
+function saveAgentState(now = false) {
+  clearTimeout(agentStateTimer);
+  if (now) { agentStateTimer = null; writeAgentState(); return; }
+  agentStateTimer = setTimeout(writeAgentState, 200);
+}
+
+const agentStateReady = new Promise((resolve) => {
+  try {
+    chrome.storage.session.get([AGENT_STATE_KEY], (r) => {
+      const st = r && r[AGENT_STATE_KEY];
+      if (st) {
+        for (const [k, v] of Object.entries(st.sticky || {})) if (!stickyByAgent.has(k)) stickyByAgent.set(k, v);
+        for (const [k, v] of Object.entries(st.leases || {})) if (!tabLeases.has(Number(k))) tabLeases.set(Number(k), v);
+      }
+      resolve();
+    });
+  } catch (e) { resolve(); }
+});
+
+function activeLease(tabId) {
+  const l = tabLeases.get(tabId);
+  if (!l) return null;
+  if (Date.now() - l.at > LEASE_IDLE_MS) { tabLeases.delete(tabId); saveAgentState(); return null; }
+  return l;
+}
+
+function leaseTab(tabId, agent) {
+  if (!agent || tabId == null) return;
+  tabLeases.set(tabId, { agent, at: Date.now() });
+  saveAgentState(true);
+}
+
+// Never blocked by a lease: they only look.
+const LEASE_READ_ONLY = new Set([
+  'GET_TAB_INFO', 'LIST_TABS', 'GET_DOM', 'GET_CLEAN_DOM', 'GET_AX_TREE', 'CAPTURE_SCREENSHOT',
+  'GET_CANVAS_SNAPSHOT', 'GET_NETWORK_LOGS', 'GET_CONSOLE_LOGS', 'GET_WEB_VITALS', 'EXPORT_HAR',
+  'EXTRACT_STRUCTURED_DATA', 'EXTRACT_JOB_DETAILS', 'ASSERT_ELEMENT_STATE', 'WAIT_FOR_ELEMENT',
+  'RUN_SECURITY_AUDIT', 'RUN_ACCESSIBILITY_AUDIT', 'DOWNLOAD_PAGE_HTML', 'PAGE_STATE', 'GET_AX_TREE',
+  'LIST_TAB_LEASES', 'GET_AUTOMATION_STATE', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'OPEN_TAB',
+  'CLAIM_TAB', 'RELEASE_TAB',
+  // Not tab-scoped: cookies belong to the browser profile, the extension to Chrome.
+  'MANAGE_COOKIES', 'RELOAD_EXTENSION'
+]);
+
+// Actions that must not have a default tab pinned (they treat tabId differently).
+const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE']);
+
+function isReadOnly(action, payload) {
+  if (action === 'EXPORT_HAR') return !payload.clearAfterExport; // clearing wipes the owner's capture
+  if (action === 'NAVIGATE' && payload.newTab) return true;       // opens a new tab, changes none
+  return LEASE_READ_ONLY.has(action);
+}
+
+// Throws TAB_LEASED when `action` would change a tab another agent is driving.
+// Returns the tab id it checked, so the caller can pin the command to that tab:
+// resolving the default tab a second time later could pick a different tab.
+async function checkLease(action, payload) {
+  if (isReadOnly(action, payload)) return null;
+  const agent = agentKey(payload);
+  if (!agent) return null;
+  let tabId = payload.tabId;
+  if (tabId == null) {
+    try { tabId = (await resolveTargetTab(payload, { updateSticky: false })).id; } catch (e) { return null; }
+  }
+  const lease = activeLease(tabId);
+  if (lease) {
+    if (lease.agent !== agent) {
+      throw new Error(`[TAB_LEASED] Tab ${tabId} is being driven by another agent (${lease.agent}). Open your own tab with open_tab, or call claim_tab with force:true only if the user asked you to take it over.`);
+    }
+    const stale = Date.now() - lease.at > 60000;
+    lease.at = Date.now();
+    if (stale) saveAgentState(true); // keep the refresh across worker restarts
+  }
+  return tabId;
+}
 
 function getTabById(id) {
   return new Promise((resolve) => {
@@ -31,27 +131,50 @@ function queryActiveTab() {
 // read-only callers pass { updateSticky:false } so meta queries (tab info, logs)
 // never change which tab automation is working on.
 async function resolveTargetTab(payload = {}, { updateSticky = true } = {}) {
+  const agent = agentKey(payload);
   if (payload && payload.tabId != null) {
     const t = await getTabById(payload.tabId);
     if (!t) throw new Error(`Tab with ID ${payload.tabId} not found.`);
-    if (updateSticky) stickyTabId = t.id;
+    // Reading another agent's leased tab must not make it your working tab.
+    const lease = activeLease(t.id);
+    if (updateSticky && !(agent && lease && lease.agent !== agent)) setStickyTab(t.id, agent);
     return t;
   }
-  if (stickyTabId != null) {
-    const t = await getTabById(stickyTabId);
+  const sticky = getSticky(agent);
+  if (sticky != null) {
+    const t = await getTabById(sticky);
     if (t) return t;
-    stickyTabId = null; // sticky tab was closed; fall through to active
+    stickyByAgent.delete(agent); // sticky tab was closed; fall through to active
+    saveAgentState();
   }
   const active = await queryActiveTab();
   if (!active) throw new Error('No active tab found.');
-  if (updateSticky) stickyTabId = active.id;
+  if (updateSticky) setStickyTab(active.id, agent);
   return active;
 }
 
-function setStickyTab(id) { if (id != null) stickyTabId = id; }
+const MAX_AGENTS = 200; // bound the map: agents come and go (ephemeral agentIds)
+function setStickyTab(id, agent = '') {
+  if (id == null) return;
+  if (stickyByAgent.get(agent) === id) return;
+  stickyByAgent.delete(agent);           // re-insert so Map order is least-recently-set first
+  stickyByAgent.set(agent, id);
+  while (stickyByAgent.size > MAX_AGENTS) stickyByAgent.delete(stickyByAgent.keys().next().value);
+  saveAgentState();
+}
 
-// Forget the sticky tab if the user closes it, so we cleanly fall back next time.
-chrome.tabs.onRemoved.addListener((tabId) => { if (tabId === stickyTabId) stickyTabId = null; });
+// Forget sticky tabs and leases of a closed tab, so agents cleanly fall back next time.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  dbgForget(tabId);
+  inputChains.delete(tabId);
+  // Wait for the saved state to load first, or a cold-starting worker would restore
+  // the closed tab's lease right after we deleted it.
+  agentStateReady.then(() => {
+    let changed = tabLeases.delete(tabId);
+    for (const [agent, id] of stickyByAgent) if (id === tabId) { stickyByAgent.delete(agent); changed = true; }
+    if (changed) saveAgentState(true);
+  });
+});
 
 // Stable per-install session id. The MV3 service worker restarts often; a fresh random
 // id each time made the bridge treat every restart as a new browser.
@@ -184,6 +307,9 @@ function connectWebSocket() {
         if (stopState.stopped && !STOP_EXEMPT.has(action)) {
           throw new Error(`[AUTOMATION_STOPPED] Automation was stopped by the user${stopState.reason && stopState.reason !== 'user' ? ' (' + stopState.reason + ')' : ''}. Ask them to resume it from the extension popup${AGENT_CAN_RESUME ? ', or call resume_automation' : ''}.`);
         }
+        await agentStateReady;
+        const leasedTab = await checkLease(action, payload);
+        if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
         let result = await handleAction(action, payload);
         socket.send(JSON.stringify({ id, result }));
       } catch (err) {
@@ -251,16 +377,29 @@ async function handleAction(action, payload = {}) {
         const url = payload.url || 'about:blank';
         // open_tab may open in the background (active:false) so it never steals
         // focus from what the user is doing; it still becomes the sticky target.
-        if (action === 'OPEN_TAB' || payload.newTab) {
+        const agent = agentKey(payload);
+        if ((action === 'OPEN_TAB' || payload.newTab) && payload.newWindow) {
+          // Own window: its tab stays visible next to other agents' windows, so every
+          // agent can use real (trusted) input at the same time.
+          chrome.windows.create({ url, focused: payload.background ? false : true, type: 'normal' }, (win) => {
+            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            const tab = win && win.tabs && win.tabs[0];
+            if (!tab) return reject(new Error('Could not open a new window.'));
+            setStickyTab(tab.id, agent);
+            leaseTab(tab.id, agent);
+            resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
+          });
+        } else if (action === 'OPEN_TAB' || payload.newTab) {
           chrome.tabs.create({ url, active: payload.background ? false : true }, (tab) => {
             if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-            setStickyTab(tab.id);
-            resolve({ tabId: tab.id, url: tab.url, status: tab.status });
+            setStickyTab(tab.id, agent);
+            leaseTab(tab.id, agent);
+            resolve({ tabId: tab.id, url: tab.url, status: tab.status, leasedTo: agent || undefined });
           });
         } else if (payload.tabId) {
           chrome.tabs.update(payload.tabId, { url }, (tab) => {
             if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-            setStickyTab(tab.id);
+            setStickyTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status });
           });
         } else {
@@ -269,7 +408,7 @@ async function handleAction(action, payload = {}) {
           resolveTargetTab(payload).then((target) => {
             chrome.tabs.update(target.id, { url }, (tab) => {
               if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-              setStickyTab(tab.id);
+              setStickyTab(tab.id, agent);
               resolve({ tabId: tab.id, url: tab.url, status: tab.status });
             });
           }).catch(reject);
@@ -300,16 +439,59 @@ async function handleAction(action, payload = {}) {
       return new Promise((resolve, reject) => {
         chrome.tabs.query({}, (tabs) => {
           if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-          resolve(tabs.map(t => ({
-            id: t.id,
-            title: t.title,
-            url: t.url,
-            active: t.active,
-            working: t.id === stickyTabId,
-            status: t.status
-          })));
+          const agent = agentKey(payload);
+          const mySticky = getSticky(agent);
+          resolve(tabs.map(t => {
+            const lease = activeLease(t.id);
+            return {
+              id: t.id,
+              title: t.title,
+              url: t.url,
+              active: t.active,
+              working: t.id === mySticky,
+              status: t.status,
+              windowId: t.windowId,
+              ...(lease ? { leasedBy: lease.agent, mine: lease.agent === agent } : {})
+            };
+          }));
         });
       });
+    case 'LIST_TAB_LEASES': {
+      const leases = [];
+      for (const tabId of [...tabLeases.keys()]) {
+        const l = activeLease(tabId);
+        if (l) leases.push({ tabId, agent: l.agent, idleSec: Math.round((Date.now() - l.at) / 1000), mine: l.agent === agentKey(payload) });
+      }
+      const sticky = [...stickyByAgent].map(([agent, tabId]) => ({ agent: agent || '(legacy)', tabId }));
+      return { you: agentKey(payload) || '(legacy)', leases, workingTabs: sticky, leaseIdleMinutes: LEASE_IDLE_MS / 60000 };
+    }
+    case 'CLAIM_TAB': {
+      const agent = agentKey(payload);
+      if (!agent) throw new Error('[UNKNOWN_ACTION] claim_tab needs a bridge that sends agent keys (2.9+).');
+      if (payload.tabId == null) throw new Error('claim_tab needs tabId.');
+      const t = await getTabById(payload.tabId);
+      if (!t) throw new Error(`Tab with ID ${payload.tabId} not found.`);
+      const lease = activeLease(t.id);
+      if (lease && lease.agent !== agent && !payload.force) {
+        throw new Error(`[TAB_LEASED] Tab ${t.id} is leased to ${lease.agent}. Pass force:true only if the user asked you to take it over.`);
+      }
+      leaseTab(t.id, agent);
+      setStickyTab(t.id, agent);
+      return { claimed: true, tabId: t.id, previousOwner: lease && lease.agent !== agent ? lease.agent : undefined };
+    }
+    case 'RELEASE_TAB': {
+      const agent = agentKey(payload);
+      const tabId = payload.tabId != null ? payload.tabId : getSticky(agent);
+      if (tabId == null) return { released: false, reason: 'no tab' };
+      const lease = activeLease(tabId);
+      if (lease && lease.agent !== agent && !payload.force) {
+        throw new Error(`[TAB_LEASED] Tab ${tabId} is leased to ${lease.agent}, not to you.`);
+      }
+      tabLeases.delete(tabId);
+      if (getSticky(agent) === tabId) stickyByAgent.delete(agent);
+      saveAgentState(true);
+      return { released: !!lease, tabId };
+    }
     case 'GET_NETWORK_LOGS':
       return await getActiveTabLogs(networkLogsByTab, payload);
     case 'GET_CONSOLE_LOGS':
@@ -679,13 +861,19 @@ async function handleAction(action, payload = {}) {
       }
     }
     case 'RELOAD_EXTENSION':
+      saveAgentState(true);
       setTimeout(() => {
         chrome.runtime.reload();
       }, 150);
       return "Extension reloading initiated.";
-    case 'SET_VIEWPORT_SIZE':
+    case 'SET_VIEWPORT_SIZE': {
+      // Resize the window of the caller's tab (not whichever window is current), so
+      // one agent never resizes another agent's window.
+      let targetWindowId = null;
+      try { targetWindowId = (await resolveTargetTab(payload, { updateSticky: false })).windowId; } catch (e) {}
       return new Promise((resolve, reject) => {
-        chrome.windows.getCurrent((win) => {
+        const withWindow = (cb) => targetWindowId != null ? cb({ id: targetWindowId }) : chrome.windows.getCurrent(cb);
+        withWindow((win) => {
           if (!win) return reject(new Error("No active window"));
           chrome.windows.update(win.id, {
             width: payload.width,
@@ -696,6 +884,7 @@ async function handleAction(action, payload = {}) {
           });
         });
       });
+    }
     default:
       throw new Error(`Unknown action: ${action}`);
   }
@@ -778,9 +967,12 @@ async function executeScriptWithFallback(payload) {
 // =====================================================================
 const DBG_IDLE_MS = 20000;        // keep the session warm between actions
 const CURSOR_LEAD_MS = 110;       // let the overlay cursor glide before a click lands
-const dbgSession = { tabId: null, attaching: null, idleTimer: null, dragData: null };
+// One debugger session PER TAB (Chrome allows several at once), so agents working in
+// different tabs never detach each other. Capped; the least recently used is dropped.
+const DBG_MAX_SESSIONS = 6;
+const dbgSessions = new Map();    // tabId -> { attaching, idleTimer, dragData, lastUsed }
 var automationStopped = false;    // mirrors stopState.stopped; checked inside long gestures
-let inputChain = Promise.resolve();
+const inputChains = new Map();    // tabId -> Promise: input is serialized per tab, not globally
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -791,31 +983,47 @@ function dbgRaw(tabId, method, params) {
   });
 }
 
-function dbgTouch() {
-  clearTimeout(dbgSession.idleTimer);
-  dbgSession.idleTimer = setTimeout(() => { dbgDetach(); }, DBG_IDLE_MS);
+function dbgTouch(tabId) {
+  const s = dbgSessions.get(tabId);
+  if (!s) return;
+  s.lastUsed = Date.now();
+  clearTimeout(s.idleTimer);
+  s.idleTimer = setTimeout(() => { dbgDetach(tabId); }, DBG_IDLE_MS);
 }
 
-async function dbgDetach() {
-  const tabId = dbgSession.tabId;
-  clearTimeout(dbgSession.idleTimer);
-  dbgSession.tabId = null;
-  dbgSession.dragData = null;
-  if (tabId == null) return;
-  await new Promise((res) => chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; res(); }));
+// Drop our bookkeeping for a tab without talking to Chrome (tab closed / detached).
+function dbgForget(tabId) {
+  const s = dbgSessions.get(tabId);
+  if (s) clearTimeout(s.idleTimer);
+  dbgSessions.delete(tabId);
 }
 
-// Attach once per working tab and reuse the session for every input, screenshot
-// and CSP-fallback eval: one steady "debugging" banner instead of a flicker per
-// action, and no attach round-trip on the hot path.
+const dbgDetaching = new Map(); // tabId -> Promise of an in-flight detach
+async function dbgDetach(tabId) {
+  if (tabId == null || !dbgSessions.has(tabId)) return;
+  dbgForget(tabId);
+  const p = new Promise((res) => chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; res(); }));
+  dbgDetaching.set(tabId, p);
+  try { await p; } finally { if (dbgDetaching.get(tabId) === p) dbgDetaching.delete(tabId); }
+}
+
+function dragDataOf(tabId) { const s = dbgSessions.get(tabId); return s ? s.dragData : null; }
+function setDragData(tabId, v) { const s = dbgSessions.get(tabId); if (s) s.dragData = v; }
+
+// Attach once per tab and reuse the session for every input, screenshot and
+// CSP-fallback eval: one steady "debugging" banner instead of a flicker per action,
+// and no attach round-trip on the hot path.
 async function dbgEnsure(tabId) {
-  if (dbgSession.tabId === tabId) {
-    if (dbgSession.attaching) await dbgSession.attaching;
-    dbgTouch();
+  const existing = dbgSessions.get(tabId);
+  if (existing) {
+    if (existing.attaching) await existing.attaching;
+    dbgTouch(tabId);
     return;
   }
-  if (dbgSession.tabId != null) await dbgDetach();
-  dbgSession.tabId = tabId;
+  // Reserve the slot and publish the in-flight attach synchronously, so concurrent
+  // callers for this tab wait for it and the cap can't be exceeded.
+  const sess = { attaching: null, idleTimer: null, dragData: null, lastUsed: Date.now() };
+  dbgSessions.set(tabId, sess);
   const attachOnce = () => new Promise((res, rej) => chrome.debugger.attach({ tabId }, '1.3', () => {
     const err = chrome.runtime.lastError;
     if (!err) return res();
@@ -825,20 +1033,48 @@ async function dbgEnsure(tabId) {
     }
     rej(new Error(err.message));
   }));
-  dbgSession.attaching = attachOnce().catch(async (e) => {
-    await sleep(150);                // the first attach right after a load can race; retry once
-    return attachOnce().catch(() => { throw e; });
-  });
+  sess.attaching = (async () => {
+    if (dbgSessions.size > DBG_MAX_SESSIONS) {
+      // Evict the least recently used session that is not mid-attach and has no input
+      // in progress (detaching a tab mid-drag would leave its mouse button pressed).
+      const victim = [...dbgSessions]
+        .filter(([id, v]) => id !== tabId && !v.attaching && !inputChains.has(id))
+        .sort((x, y) => x[1].lastUsed - y[1].lastUsed)[0];
+      if (victim) await dbgDetach(victim[0]);
+    }
+    // A detach of this same tab may still be in flight; attaching now would race it.
+    if (dbgDetaching.has(tabId)) await dbgDetaching.get(tabId);
+    try {
+      await attachOnce();
+    } catch (e) {
+      await sleep(150);              // the first attach right after a load can race; retry once
+      await attachOnce().catch(() => { throw e; });
+    }
+  })();
   try {
-    await dbgSession.attaching;
+    await sess.attaching;
   } catch (e) {
-    dbgSession.tabId = null;
+    if (dbgSessions.get(tabId) === sess) dbgSessions.delete(tabId);
     e.attachFailed = true;           // nothing was sent yet: safe to fall back to synthetic input
     throw e;
   } finally {
-    dbgSession.attaching = null;
+    sess.attaching = null;
   }
-  dbgTouch();
+  if (dbgSessions.get(tabId) !== sess) {
+    // The tab closed or was detached while we were attaching: re-register, so the
+    // session is tracked and its idle timer eventually detaches it (no leak).
+    dbgSessions.set(tabId, sess);
+  }
+  dbgTouch(tabId);
+  // Several attaches can start together, when nothing is evictable yet. Enforce the
+  // cap again once ours is done.
+  while (dbgSessions.size > DBG_MAX_SESSIONS) {
+    const victim = [...dbgSessions]
+      .filter(([id, v]) => id !== tabId && !v.attaching && !inputChains.has(id))
+      .sort((x, y) => x[1].lastUsed - y[1].lastUsed)[0];
+    if (!victim) break;
+    await dbgDetach(victim[0]);
+  }
 }
 
 async function dbgSend(tabId, method, params) {
@@ -848,7 +1084,7 @@ async function dbgSend(tabId, method, params) {
   } catch (e) {
     // Session went stale (navigation, DevTools took over): reattach once.
     if (/not attached|detached|no target/i.test(e.message)) {
-      dbgSession.tabId = null;
+      dbgForget(tabId);
       await dbgEnsure(tabId);
       return await dbgRaw(tabId, method, params);
     }
@@ -857,24 +1093,24 @@ async function dbgSend(tabId, method, params) {
 }
 
 chrome.debugger.onDetach.addListener((src) => {
-  if (src.tabId === dbgSession.tabId) {
-    clearTimeout(dbgSession.idleTimer);
-    dbgSession.tabId = null;
-    dbgSession.dragData = null;
-  }
+  if (src.tabId != null) dbgForget(src.tabId);
 });
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
   // Fired when a trusted mouse drag starts a native HTML5 drag (draggable=true).
-  if (method === 'Input.dragIntercepted' && src.tabId === dbgSession.tabId) {
-    dbgSession.dragData = params && params.data;
+  if (method === 'Input.dragIntercepted' && src.tabId != null) {
+    setDragData(src.tabId, params && params.data);
   }
 });
 
-// Serialize input sequences so two commands can't interleave a press/release.
-function serializeInput(fn) {
-  const run = inputChain.then(fn, fn);
-  inputChain = run.catch(() => {});
+// Serialize input sequences per tab so two commands can't interleave a press/release
+// in the same tab, while agents in different tabs run in parallel.
+function serializeInput(tabId, fn) {
+  const prev = inputChains.get(tabId) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  inputChains.set(tabId, tail);
+  tail.then(() => { if (inputChains.get(tabId) === tail) inputChains.delete(tabId); });
   return run;
 }
 
@@ -1101,7 +1337,7 @@ async function cdpDrag(tabId, o) {
   // Probe first: a hidden tab never acks input. Bail out before any button press.
   try { await mouse({ type: 'mouseMoved', x, y, modifiers }); } catch (e) { throw hiddenError(e); }
 
-  dbgSession.dragData = null;
+  setDragData(tabId, null);
   let intercepting = false;
   try { await dbgSend(tabId, 'Input.setInterceptDrags', { enabled: true }); intercepting = true; } catch (e) {}
 
@@ -1116,8 +1352,8 @@ async function cdpDrag(tabId, o) {
     } else {
       await mouse({ type: 'mouseMoved', x: cx, y: cy, button: btn.name, buttons: btn.mask, modifiers });
       // The element was draggable=true: Chrome handed us its native drag payload.
-      if (dbgSession.dragData) {
-        html5 = dbgSession.dragData;
+      if (dragDataOf(tabId)) {
+        html5 = dragDataOf(tabId);
         await dragEvt({ type: 'dragEnter', x: cx, y: cy, data: html5, modifiers });
       }
     }
@@ -1189,7 +1425,7 @@ async function cdpDrag(tabId, o) {
     try { await mouse({ type: 'mouseReleased', x: curX, y: curY, button: btn.name, buttons: 0, clickCount: 1, modifiers }); } catch (e) {}
     moveCursor(tabId, curX, curY, 'release');
     if (intercepting) { try { await timedSend(tabId, 'Input.setInterceptDrags', { enabled: false }, trace, 'interceptOff'); } catch (e) {} }
-    dbgSession.dragData = null;
+    setDragData(tabId, null);
   }
   const out = { status: aborted ? 'drag_aborted_by_user' : 'dragged', dragMode: html5 ? 'html5-dnd' : 'pointer', steps, end: { x: Math.round(endX), y: Math.round(endY) } };
   if (scrolls) out.autoScrolls = scrolls;
@@ -1590,7 +1826,7 @@ async function runInput(action, payload = {}) {
 
   try {
     const viewport = state && state.vw ? { w: state.vw, h: state.vh } : null;
-    return await serializeInput(() => TRUSTED_HANDLERS[action](tab, { ...payload, _viewport: viewport }));
+    return await serializeInput(tab.id, () => TRUSTED_HANDLERS[action](tab, { ...payload, _viewport: viewport }));
   } catch (err) {
     const msg = String((err && err.message) || err);
     // A stall mid-gesture almost always means another window covered Chrome, which

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: multi-agent mode
+
+- **Parallel agents can share one Chrome.**
+  - Every tool accepts an optional `agentId`.
+  - Each agent (each Claude session, or each subagent passing its own `agentId`) gets its own working tab.
+  - Tabs an agent opens are **leased** to it: other agents can read them, but their clicks, typing, navigation and scripts fail with `TAB_LEASED`.
+- **New tools:**
+  - `claim_tab` (`force:true` to take over);
+  - `release_tab`;
+  - `list_tab_leases`;
+  - `open_tab {newWindow:true}`, which gives an agent its own window so several agents can use real input at once.
+- **Per-tab sessions:** real input and the DevTools session now run per tab, up to 6 tabs with an open session at once. Agents in different tabs no longer wait for each other.
+- `list_tabs` shows `leasedBy`, `mine` and `windowId`.
+- `set_viewport_size` resizes the caller's own window.
+
+
 ## 2.8.1 (2026-12-10)
 
 Upgrade if you run 2.8.0 on Windows.

@@ -95,6 +95,15 @@ Drive multiple open tabs simultaneously without closing the user's active sessio
 - **CLI Commands**: `npx xtradevpilot tabs`, `open <url>`, `goto <url>`, `tab-info`, `status`
 - **Best Practice**: Always check `list_tabs` first to locate the tab ID of the application you want to inspect or test.
 
+#### Multi-agent mode (parallel subagents)
+Several agents can work in different tabs at the same time:
+- **Use your own id.** Every agent passes its own `agentId` (for example `"research-1"`) on every tool call.
+- **Open your own tab.** Start with `open_tab` and keep the returned `tabId`. That tab becomes your working tab and is **leased** to you. Other agents can still read it, but their clicks, typing, navigation and scripts fail with `TAB_LEASED`.
+- **Never take another agent's tab.** On `TAB_LEASED`, open your own tab instead. Use `claim_tab` with `force:true` only if the user asked you to take over.
+- **Coordinate.** `list_tab_leases` shows who holds which tab. Call `release_tab` when you are done; leases also lapse after 10 idle minutes.
+- **Canvas apps and drags:** these need real input, which Chrome only delivers to a visible tab. Pass `newWindow:true` to `open_tab` so each agent has its own window, and keep the windows side by side.
+- **Stop is global:** when the user presses Stop, every agent gets `AUTOMATION_STOPPED`.
+
 ---
 
 ### Domain 2: Token-Optimized DOM Inspection (-94% Tokens)

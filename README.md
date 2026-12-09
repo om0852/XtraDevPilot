@@ -143,6 +143,17 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 
 ---
 
+## 🤝 Multi-Agent Mode (parallel subagents)
+
+Several AI agents can drive different tabs of the same Chrome at the same time:
+
+- **Agent keys:** every command carries one. There is one key per MCP server (one per Claude session), refined by the optional `agentId` argument that every tool accepts (one per subagent).
+- **Own working tab:** each agent has its own working tab, so calls without a `tabId` never land in another agent's tab.
+- **Tab leases:** a tab an agent opens with `open_tab` is leased to it. Other agents can read it (DOM, screenshots, logs), but clicks, typing, navigation and scripts fail with `TAB_LEASED`. Leases are managed with `claim_tab` (`force:true` to take over), `release_tab` and `list_tab_leases`, and lapse after 10 idle minutes.
+- **Per-tab sessions:** real input and the DevTools session run per tab, so agents in different tabs no longer wait for each other. Up to 6 tabs keep a session open at once.
+- **Own window:** `open_tab` with `newWindow:true` gives an agent its own window. Chrome only delivers real input to visible tabs, so this is how canvas or drag-heavy agents run in parallel.
+- **Stop is global:** the Stop button halts every agent.
+
 ## 💻 DevPilot Universal CLI (`xtradevpilot`)
 
 Xtra DevPilot includes a universal terminal CLI published publicly to npm as **[`xtradevpilot`](https://www.npmjs.com/package/xtradevpilot)** (dual bin aliases: `xtradevpilot` and `devpilot`):

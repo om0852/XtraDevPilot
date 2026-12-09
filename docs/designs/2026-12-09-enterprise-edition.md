@@ -780,3 +780,71 @@ The 4 current live failures are tests 03, 04, 110 and 115. 03 and 04 are fixed b
 - The SDK does not await an `AUTH` handshake: the query-string token is enough.
 
 **Not verified:** live Chrome behaviour of the extension changes. That needs "Load unpacked" again plus a manual check of Stop/Resume and the autofill profile.
+
+## 12. Multi-agent mode (added 2026-12-10, owner request)
+
+**Problem.** Parallel subagents fought over one global working tab. A tab opened by one agent became everyone's default. Real input and the DevTools session were global (one debugger tab, one input queue), so agents in different tabs waited on each other or detached each other.
+
+**Design.**
+
+*Agent key*
+- The bridge adds `_agent` to every command it sends to the extension:
+  - `mcp-<pid>` for its own MCP calls, or `mcp-<pid>:<agentId>` when the tool call passes `agentId`;
+  - `ws:<clientName>[/<client's _agent>]` for raw WebSocket relays.
+- A relay can therefore never pose as another client's agent.
+- `agentId` is an optional property on every tool.
+- Commands without `_agent` (older bridges) keep the legacy shared working tab.
+
+*Working tabs.* `stickyByAgent: Map<agentKey, tabId>` replaces the global `stickyTabId`.
+
+*Leases*
+- `tabLeases: Map<tabId, {agent, at}>`.
+- `open_tab` leases the new tab to the caller, and `claim_tab` leases an existing tab (`force` takes it from another agent).
+- `checkLease()` runs before every non-read action: when the target tab, explicit or default, is leased to another agent, the action fails with `TAB_LEASED`.
+- Read-only actions are never blocked.
+- A lease lapses after 10 idle minutes or when the tab closes.
+- Working tabs and leases persist in `chrome.storage.session` (`xdp.agents`), so they survive service-worker restarts.
+
+*Per-tab DevTools*
+- `dbgSessions: Map<tabId, session>`, with at most 6 at once; the least recently used is detached.
+- `serializeInput(tabId, fn)` gives one input queue per tab.
+
+*Windows.* `open_tab {newWindow:true}` opens the tab in its own window, so several agents can each have a visible tab for real input.
+
+*Tools.* `claim_tab {tabId, force}`, `release_tab {tabId?, force}`, `list_tab_leases`, and `list_tabs` now reports `leasedBy`, `mine` and `windowId`. The new error code is `TAB_LEASED`.
+
+**Compatibility**
+- An old extension ignores `_agent` and the new tools return `UNKNOWN_ACTION`.
+- Raw WebSocket clients without a `clientName` share the key `ws:client`, which behaves like the old single working tab for them.
+- XtraOS is blocked only from tabs that an MCP agent opened or claimed.
+
+**Tests.**
+- `tests/unit/extension-multi-agent.test.js` loads the real `background.js` against a fake `chrome` API. It checks per-agent working tabs, lease enforcement, claim and release, leases surviving a worker restart, per-tab debugger sessions with the cap, and per-tab input queues.
+- The wire tests check the agent keys on all three paths (MCP, raw WebSocket, client mode) and the new tools.
+
+**Review (Antigravity, 2026-12-10).** 15 findings. Fixed:
+- *Check-then-act gap:* the tab that `checkLease` resolves is pinned onto the command, so a call without a `tabId` can't land on a different tab in between.
+- *`export_har`:* with `clearAfterExport` it now counts as a change and needs the lease.
+- *Debugger sessions:*
+  - concurrent attaches stay under the cap;
+  - an attach of a tab waits for any in-flight detach of the same tab;
+  - a tab with input in progress is never evicted;
+  - a session the tab lost mid-attach is still tracked.
+- *Saved state:*
+  - lease changes are saved at once, and lease refreshes at least every 60 s;
+  - closing a tab during a cold start no longer brings its lease back.
+- *Working tabs:*
+  - reading another agent's tab doesn't make it your working tab;
+  - the working-tab map is capped at 200 agents;
+  - `set_viewport_size` resizes the caller's own window;
+  - `navigate {newTab}` and `reload_extension` are not lease-checked.
+- *Agent keys:*
+  - a client's name is fixed by its first AUTH;
+  - each part of a key is sanitized separately, so long ids don't collide.
+- *Client mode:* relayed `mcp-<pid>[:agentId]` keys are kept, so an agent keeps its leases when its server becomes the primary bridge.
+
+Accepted as is, and stated here:
+- Leases coordinate cooperating agents of one OS user; they are **not** a security boundary. Any token holder can `claim_tab` with `force` or send an `mcp-…` key.
+- Synthetic (non-debugger) input is not queued per tab. Leases already stop two agents from sharing a tab, and one agent's calls run in order.
+- `focusTab:true` may still cover another agent's window.
+

@@ -117,7 +117,16 @@ function classifyOrigin(origin) {
 }
 
 // Fields of a relayed client command that must never be forwarded to the browser.
-const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role']);
+const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent']);
+
+// Multi-agent mode: every command reaching the extension carries an agent key, so each
+// agent gets its own working tab and tab leases. One key per MCP server process (one
+// per Claude session), refined by the optional agentId tool argument (one per
+// subagent). Raw WebSocket clients are keyed by their clientName.
+const AGENT_BASE = `mcp-${process.pid}`;
+function cleanAgentId(v, max = 64) {
+  return String(v).replace(/[^A-Za-z0-9_.:@/-]/g, '_').slice(0, max);
+}
 
 function verifyBridgeClient(info) {
   const kind = classifyOrigin(info.origin || info.req.headers.origin);
@@ -236,7 +245,8 @@ async function startWebSocketServer(retryCount = 0) {
           const data = JSON.parse(message);
 
           if (!tokenAuthed && tokenMatches(data.token)) tokenAuthed = true;
-          if (typeof data.clientName === 'string') ws.clientName = data.clientName.slice(0, 80);
+          // The client's name is fixed by its first AUTH; later messages cannot rename it.
+          if (data.type === 'AUTH' && ws.clientName === undefined && typeof data.clientName === 'string') ws.clientName = data.clientName.slice(0, 80);
 
           if (data.type === 'AUTH') {
             ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION }));
@@ -327,6 +337,17 @@ async function startWebSocketServer(retryCount = 0) {
             }
             try {
               let result;
+              // The relaying client's own agent key is namespaced under this socket's
+              // client name, so it can never pose as another client's agent.
+              // Another xtradevpilot server in client mode relays its own MCP agents
+              // (mcp-<pid>[:agentId]); keep those keys as they are, so the same agent
+              // keeps its leases if that server later takes over as the primary bridge.
+              // Leases coordinate cooperating agents of one OS user; they are not a
+              // security boundary (any token holder may claim_tab with force).
+              const relayed = typeof data._agent === 'string' ? data._agent : '';
+              const wsAgent = /^mcp-\d+(:[A-Za-z0-9_.:@/-]{1,64})?$/.test(relayed)
+                ? relayed
+                : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
               if (data.action === 'LIST_BROWSERS') {
                 result = await listBrowsers();
               } else if (data.action === 'SWITCH_BROWSER') {
@@ -342,6 +363,7 @@ async function startWebSocketServer(retryCount = 0) {
                 // bogus subAction and leaked the pairing token to the extension).
                 const payload = {};
                 for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
+                payload._agent = wsAgent;
                 result = await askExtension(data.action, payload);
               }
               ws.send(JSON.stringify({ id: data.id, result }));
@@ -532,8 +554,10 @@ function sendViaClientMode(action, payload, timeoutMs) {
 }
 
 async function askExtension(action, payload = {}) {
-  const ctxBrowser = callContext.getStore()?.browserId;
+  const ctx = callContext.getStore();
+  const ctxBrowser = ctx?.browserId;
   if (payload.browserId === undefined && ctxBrowser !== undefined) payload = { ...payload, browserId: ctxBrowser };
+  if (payload._agent === undefined && ctx?.agent) payload = { ...payload, _agent: ctx.agent };
 
   if (clientModeSocket) {
     const { action: subAction, ...rest } = payload;
@@ -622,9 +646,20 @@ const server = new Server(
   }
 );
 
+// Every tool accepts an optional agentId. Parallel subagents that share one MCP
+// connection pass different agentIds to get separate working tabs and tab leases.
+const AGENT_PROP = { type: 'string', description: 'Optional id of the calling (sub)agent, e.g. "research-1". Parallel agents should each pass their own: each agent then has its own working tab, and tabs it opens are leased to it (other agents get TAB_LEASED instead of taking them over).' };
+
+function withAgentId(tools) {
+  return tools.map((t) => {
+    const schema = t.inputSchema || { type: 'object', properties: {} };
+    return { ...t, inputSchema: { ...schema, properties: { ...(schema.properties || {}), agentId: AGENT_PROP } } };
+  });
+}
+
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
-    tools: [
+    tools: withAgentId([
       {
         name: 'list_browsers',
         description: 'Lists all connected browser windows/profiles connected to the single bridge port 42819 with their active tab and session IDs.',
@@ -643,12 +678,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'open_tab',
-        description: 'Opens a new browser tab and navigates to the URL. The new tab becomes the sticky "working tab" that later commands target by default, so the user switching tabs never redirects automation. Set background:true to open it without stealing focus from the user.',
+        description: 'Opens a new browser tab and navigates to the URL. The new tab becomes the calling agent\'s sticky "working tab" that its later commands target by default, and is leased to that agent so other agents cannot drive it. The user switching tabs never redirects automation. Set background:true to open it without stealing focus, newWindow:true to give the agent its own window.',
         inputSchema: {
           type: 'object',
           properties: {
             url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
-            background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' }
+            background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
+            newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
           },
           required: ['url']
         },
@@ -1252,8 +1288,36 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         name: 'resume_automation',
         description: 'Resume automation after the user pressed Stop (extension badge or popup). Every other tool fails with AUTOMATION_STOPPED while stopped. Only call this when the user has asked you to continue; policy may reserve resuming for the user.',
         inputSchema: { type: 'object', properties: { browserId: { type: 'number', description: 'Optional browser to resume (default: current)' } } }
+      },
+      {
+        name: 'claim_tab',
+        description: 'Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            tabId: { type: 'number', description: 'Tab to claim (from list_tabs)' },
+            force: { type: 'boolean', description: 'Take the tab even if another agent holds it (default false)' }
+          },
+          required: ['tabId']
+        }
+      },
+      {
+        name: 'release_tab',
+        description: 'Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            tabId: { type: 'number', description: 'Tab to release (default: your working tab)' },
+            force: { type: 'boolean', description: 'Release a lease held by another agent (default false)' }
+          }
+        }
+      },
+      {
+        name: 'list_tab_leases',
+        description: 'Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
+        inputSchema: { type: 'object', properties: {} }
       }
-    ],
+    ]),
   };
 });
 
@@ -1267,6 +1331,7 @@ const CODE_HINTS = {
   LICENSE_REQUIRED: 'Needs an active Team/Enterprise license; see `xtradevpilot license status`.',
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
+  TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
   BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'
 };
@@ -1299,7 +1364,10 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   const a = request.params.arguments || {};
   const name = request.params.name;
   const browserId = (a.browserId !== undefined && name !== 'switch_browser') ? parseInt(a.browserId, 10) : undefined;
-  return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined }, () => handleToolCall(request));
+  const agent = a.agentId !== undefined && a.agentId !== null && String(a.agentId).trim()
+    ? `${AGENT_BASE}:${cleanAgentId(String(a.agentId).trim())}`
+    : AGENT_BASE;
+  return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined, agent }, () => handleToolCall(request));
 });
 
 async function handleToolCall(request) {
@@ -1624,7 +1692,16 @@ async function handleToolCall(request) {
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
       case 'open_tab':
-        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background });
+        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow });
+        break;
+      case 'claim_tab':
+        result = await askExtension('CLAIM_TAB', { tabId: args.tabId, force: args.force });
+        break;
+      case 'release_tab':
+        result = await askExtension('RELEASE_TAB', { tabId: args.tabId, force: args.force });
+        break;
+      case 'list_tab_leases':
+        result = await askExtension('LIST_TAB_LEASES', {});
         break;
       case 'navigate':
         result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId });
