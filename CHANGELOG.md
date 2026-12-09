@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.8.1 (2026-12-10)
+
+Upgrade if you run 2.8.0 on Windows.
+
+- **Fixed: two bridges on one port.** On Windows, a 2.8.0 bridge bound to `127.0.0.1` could start next to an older bridge still bound to `0.0.0.0` on port 42819. Browsers and clients were then split between the two, and the old bridge stayed reachable without a token. The bridge now checks whether the port already answers before it binds:
+  - a current bridge that accepts the token is joined in client mode;
+  - an unresponsive xtradevpilot bridge is replaced;
+  - any other program is left alone.
+- Only real xtradevpilot bridge processes are treated as stale. The old check also matched other Node processes that merely had "xtradevpilot" in their path.
+- "Tab ID N not found" errors now report `TAB_NOT_FOUND`.
+- The `POLICY_DENIED` hint names the protected folders instead of a tool that does not exist yet.
+
 ## 2.8.0 (2026-12-09): security release
 
 Upgrade from any earlier version. In 2.7.1 and before, the bridge accepted commands from any process, any LAN host and any local web page.
