@@ -1282,7 +1282,7 @@ function classifyError(message) {
     return { code: 'BRIDGE_DISCONNECTED', hint: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.' };
   if (/no active tab/i.test(m))
     return { code: 'NO_ACTIVE_TAB', hint: 'Pass an explicit tabId (from list_tabs) or focus a tab.' };
-  if (/tab with id .* not found|no tab with id/i.test(m))
+  if (/tab (with )?id .* not found|no tab with id/i.test(m))
     return { code: 'TAB_NOT_FOUND', hint: 'The tabId is stale. Call list_tabs for current ids.' };
   if (/tab is hidden|not visible/i.test(m))
     return { code: 'TAB_HIDDEN', hint: 'Real input only reaches a visible tab. Pass focusTab:true to bring it to front, or ask the user to switch to it.' };
