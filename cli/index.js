@@ -131,9 +131,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (flags.version || flags.v) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-      console.log(pkg.version || '2.7.1');
+      console.log(pkg.version || '2.8.0');
     } catch {
-      console.log('2.7.1');
+      console.log('2.8.0');
     }
     return 0;
   }
