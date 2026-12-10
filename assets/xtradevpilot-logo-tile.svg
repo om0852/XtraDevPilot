@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="XtraDevPilot">
+  <title>XtraDevPilot</title>
+  <rect width="128" height="128" rx="28" fill="#141218"/>
+  <g transform="translate(12.8 12.8) scale(0.8)">
+    <polygon points="8,16 40,16 68,64 36,64" fill="#8b6cff"/>
+    <polygon points="36,64 68,64 40,112 8,112" fill="#6247d9"/>
+    <path d="M84 16 H96 A26 26 0 0 1 96 68 H84 Z M84 33 H96 A9 9 0 0 1 96 51 H84 Z" fill="#22d3ee" fill-rule="evenodd"/>
+    <polygon points="74,16 94,16 94,112 74,112" fill="#0ea5c6"/>
+  </g>
+</svg>
