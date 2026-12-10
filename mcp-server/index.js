@@ -60,6 +60,7 @@ const pendingRequests = new Map();
 //  * replies are only accepted from the browser socket the request was sent to.
 const BRIDGE_HOST = '127.0.0.1';
 const PROTOCOL_VERSION = 2;
+const PRETTY_JSON = process.env.XTRADEVPILOT_PRETTY === '1';
 const PKG_VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || '0.0.0'; } catch (e) { return '0.0.0'; }
 })();
@@ -405,6 +406,15 @@ async function startWebSocketServer(retryCount = 0) {
       });
 
       ws.on('close', () => {
+        // Requests waiting on this browser will never be answered: fail them now
+        // instead of letting each wait out its full timeout (one extension restart used
+        // to turn into a string of 15 s TIMEOUTs).
+        for (const [id, p] of pendingRequests) {
+          if (p.socket === ws) {
+            pendingRequests.delete(id);
+            p.reject(new Error('[BRIDGE_DISCONNECTED] The browser disconnected before replying (the extension restarted or reloaded). Retry in a moment.'));
+          }
+        }
         if (ws.browserId) {
           const current = browserSessions.get(ws.browserId);
           if (current && current.ws === ws) {
@@ -641,15 +651,16 @@ async function askExtension(action, payload = {}) {
 }
 
 // Shared help text for selector / modifier parameters of the input tools.
-const SEL_DOC = 'Selector: CSS, or text=Save / text*=Sav (visible text, aria-label, title, placeholder), iframe#id >>> inner (same-origin iframes, chainable), and append " >> nth=N" to pick the Nth match.';
+const SEL_DOC = 'Selector: CSS or text=… (see click_element).';
+const SEL_DOC_FULL = 'Selector: CSS, or text=Save / text*=Sav (visible text, aria-label, title, placeholder), iframe#id >>> inner (same-origin iframes, chainable), open shadow roots are searched automatically, and append " >> nth=N" for the Nth match.';
 const MOD_PROPS = {
   shiftKey: { type: 'boolean', description: 'Hold Shift during the action (e.g. range select)' },
   ctrlKey: { type: 'boolean', description: 'Hold Ctrl during the action (e.g. multi-select, open in new tab)' },
   altKey: { type: 'boolean', description: 'Hold Alt/Option during the action (e.g. duplicate-drag in design tools)' },
   metaKey: { type: 'boolean', description: 'Hold Meta/Cmd during the action' }
 };
-const TRUSTED_PROP = { type: 'boolean', description: 'Use real browser-level input via the DevTools protocol (isTrusted events, real pointer capture and hit-testing). Default true; set false to force the legacy synthetic DOM events.' };
-const FOCUS_PROP = { type: 'boolean', description: 'Real input can only reach a visible tab. If the target tab is hidden, true brings it to front first; default false keeps your focus (clicks/keys then use synthetic events, gestures fail with TAB_HIDDEN).' };
+const TRUSTED_PROP = { type: 'boolean', description: 'Real (isTrusted) input via DevTools; default true, false = synthetic events.' };
+const FOCUS_PROP = { type: 'boolean', description: 'Bring a hidden tab to front for real input (ignored while Do not disturb is on).' };
 const DROP_MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.md': 'text/markdown', '.html': 'text/html',
@@ -673,7 +684,7 @@ const server = new Server(
 
 // Every tool accepts an optional agentId. Parallel subagents that share one MCP
 // connection pass different agentIds to get separate working tabs and tab leases.
-const AGENT_PROP = { type: 'string', description: '[Enterprise multi-agent mode] Optional id of the calling (sub)agent, e.g. "research-1". Ignored without an Enterprise license. Parallel agents should each pass their own: each agent then has its own working tab, and tabs it opens are leased to it (other agents get TAB_LEASED instead of taking them over).' };
+const AGENT_PROP = { type: 'string', description: 'Your agent id (Enterprise multi-agent mode): parallel agents use different ids.' };
 
 function withAgentId(tools) {
   return tools.map((t) => {
@@ -709,9 +720,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
             background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
+            waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
+            emulateVisible: { type: 'boolean', description: 'Tell the background tab it is visible (and keep animation frames running) for sites that only render when visible, e.g. Google Translate. Default false: it changes page behaviour and can break interactive apps.' },
             newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
           },
           required: ['url']
+        },
+      },
+      {
+        name: 'close_tab',
+        description: 'Close tabs when you are done with them: close every tab you opened before you finish. Never closes a tab leased to another agent or (with Do not disturb) the tab the user is looking at, unless force:true.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            tabId: { type: 'number', description: 'Tab to close' },
+            tabIds: { type: 'array', items: { type: 'number' }, description: 'Several tabs to close at once' },
+            force: { type: 'boolean', description: 'Close it even if another agent holds it or the user is looking at it. Only when the user asked.' }
+          }
         },
       },
       {
@@ -721,6 +746,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           type: 'object',
           properties: {
             url: { type: 'string', description: 'Target URL to navigate to' },
+            waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID. When set, it becomes the working tab.' }
           },
           required: ['url']
@@ -867,7 +893,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'click_element',
-        description: 'Clicks an element with real (trusted) browser input, so it also works on canvas apps and strict UI frameworks. Waits up to timeoutMs, scrolls it into view (also inside same-origin iframes) and falls back to a direct synthetic click if the element is covered or the debugger is unavailable. Modifier flags give Shift-click range select, Ctrl-click multi-select / open in new tab. ' + SEL_DOC,
+        description: 'Clicks an element with real (trusted) browser input, so it also works on canvas apps and strict UI frameworks. Waits up to timeoutMs, scrolls it into view (also inside same-origin iframes) and falls back to a direct synthetic click if the element is covered or the debugger is unavailable. Modifier flags give Shift-click range select, Ctrl-click multi-select / open in new tab. ' + SEL_DOC_FULL,
         inputSchema: {
           type: 'object',
           properties: {
@@ -1364,6 +1390,7 @@ const CODE_HINTS = {
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
   CSP_BLOCKED: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.',
   LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
+  EXTENSION_CONFLICT: 'Another extension has a frame in this page, so Chrome blocks debugger features (screenshots). Set its site access to On click.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
   BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'
@@ -1731,8 +1758,12 @@ async function handleToolCall(request) {
       case 'get_tab_info':
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
+      case 'close_tab':
+        if (args.tabId == null && !(Array.isArray(args.tabIds) && args.tabIds.length)) throw new Error('close_tab needs tabId or tabIds.');
+        result = await askExtension('CLOSE_TAB', { tabId: args.tabId, tabIds: args.tabIds, force: args.force });
+        break;
       case 'open_tab':
-        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow });
+        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
         break;
       case 'claim_tab':
       case 'release_tab':
@@ -1760,7 +1791,7 @@ async function handleToolCall(request) {
         break;
       }
       case 'navigate':
-        result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId });
+        result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId, waitUntil: args.waitUntil });
         break;
       case 'get_storage':
         result = await askExtension('GET_STORAGE', { tabId: args.tabId });
@@ -1974,13 +2005,14 @@ async function handleToolCall(request) {
       result = { ...result, durationMs };
     }
     return {
-      content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }],
+      // Compact JSON: indentation only costs the model tokens (XTRADEVPILOT_PRETTY=1 restores it).
+      content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, PRETTY_JSON ? 2 : 0) }],
     };
   } catch (error) {
     const durationMs = Date.now() - __t0;
     const { code, hint } = classifyError(error.message);
     return {
-      content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, PRETTY_JSON ? 2 : 0) }],
       isError: true,
     };
   }
@@ -2005,6 +2037,12 @@ async function run() {
 
   process.on('SIGINT', () => cleanupAndExit('SIGINT'));
   process.on('SIGTERM', () => cleanupAndExit('SIGTERM'));
+  // The MCP client went away (crashed, closed): do not linger holding the bridge port.
+  // XTRADEVPILOT_KEEP_ALIVE=1 keeps a bridge started without a client (stdin closed) running.
+  if (process.env.XTRADEVPILOT_KEEP_ALIVE !== '1') {
+    process.stdin.on('end', () => cleanupAndExit('stdin closed'));
+    process.stdin.on('close', () => cleanupAndExit('stdin closed'));
+  }
 }
 
 run().catch((error) => {

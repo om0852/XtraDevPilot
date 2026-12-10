@@ -167,8 +167,15 @@ function findElement(selector, root = document) {
     const r = resolveFrameChain(s, root);
     return r ? findElement(r.last, r.ctx) : null;
   }
-  if (/^text\*?=/.test(s)) return findAllByText(s, root)[0] || null;
+  if (/^text\*?=/.test(s)) return labelTarget(findAllByText(s, root)[0] || null);
   return findElementCss(s, root);
+}
+
+// A <label> found by its text stands for the control it labels (clicking a label
+// focuses its field), so typing "into" a label reaches the input.
+function labelTarget(el) {
+  if (el && el.tagName === 'LABEL' && el.control) return el.control;
+  return el;
 }
 
 // Box of an element in TOP-level viewport coordinates, adding same-origin iframe offsets.
@@ -266,6 +273,30 @@ function findElementCss(selector, root = document) {
     } catch (e) {}
   }
 
+  // 7. Open shadow roots (web components): the plain selector inside each shadow tree.
+  //    Only reached when nothing matched above, so normal pages pay nothing.
+  const inShadow = queryOpenShadowRoots(root, selector);
+  if (inShadow) return inShadow;
+
+  return null;
+}
+
+// Depth-first search of open shadow roots below `root` for a CSS selector.
+function queryOpenShadowRoots(root, selector, depth = 0) {
+  if (depth > 8) return null;
+  const base = root.nodeType === 9 ? root.documentElement : root;
+  if (!base) return null;
+  const walker = (base.ownerDocument || document).createTreeWalker(base, NodeFilter.SHOW_ELEMENT);
+  let n = base;
+  while (n) {
+    const sr = n.shadowRoot;
+    if (sr) {
+      try { const hit = sr.querySelector(selector); if (hit) return hit; } catch (e) { return null; }
+      const deeper = queryOpenShadowRoots(sr, selector, depth + 1);
+      if (deeper) return deeper;
+    }
+    n = walker.nextNode();
+  }
   return null;
 }
 
@@ -472,15 +503,40 @@ function flashInteractionHighlight(element) {
   }, 800);
 }
 
+// Depth used to stop at 5 levels, which on real pages (Hacker News, Wikipedia) cut off
+// nearly all content. Now: up to 40 levels, wrappers collapsed, and a node budget so a
+// huge page stays bounded (the root then carries truncated:true).
+const AX_MAX_DEPTH = 40;
+const AX_NODE_BUDGET = 2500;
+let axBudget = AX_NODE_BUDGET;
+let axTruncated = false;
+function buildAccessibilityTreeRoot(element = document.body) {
+  axBudget = AX_NODE_BUDGET;
+  axTruncated = false;
+  const tree = buildAccessibilityTree(element, 0);
+  if (tree && axTruncated) tree.truncated = true;
+  return tree;
+}
+
 function buildAccessibilityTree(element = document.body, depth = 0) {
-  if (!element || depth > 5) return null;
+  if (!element || depth > AX_MAX_DEPTH) return null;
+  if (axBudget <= 0) { axTruncated = true; return null; }
   const tag = element.tagName ? element.tagName.toLowerCase() : '';
   if (['script', 'style', 'svg', 'noscript', 'iframe'].includes(tag)) return null;
 
   const role = element.getAttribute('role') || tag;
-  const label = element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.title || (element.innerText ? element.innerText.slice(0, 30).trim() : '');
   const id = element.id ? `#${element.id}` : '';
-  const isInteractive = ['button', 'input', 'select', 'textarea', 'a'].includes(tag) || element.hasAttribute('onclick') || element.hasAttribute('role');
+  const isInteractive = ['button', 'input', 'select', 'textarea', 'a', 'label', 'summary', 'option'].includes(tag) || element.hasAttribute('onclick') || element.hasAttribute('role');
+  // Interactive elements are named by their whole text; containers only by their OWN
+  // text, so the same words are not repeated at every ancestor (that made the tree
+  // larger than the raw HTML on table-heavy pages).
+  let ownText = '';
+  if (!isInteractive) {
+    for (const n of element.childNodes) if (n.nodeType === 3) ownText += n.nodeValue;
+    ownText = ownText.replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+  const label = element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.title ||
+    (isInteractive ? (element.innerText ? element.innerText.replace(/\s+/g, ' ').slice(0, 40).trim() : '') : ownText);
 
   let children = [];
   if (element.children) {
@@ -491,7 +547,12 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
   }
 
   if (!isInteractive && children.length === 0 && !label) return null;
+  // Hidden elements are not part of what a user (or agent) can act on.
+  if (!isInteractive && element.getAttribute && element.getAttribute('aria-hidden') === 'true') return null;
+  // A plain wrapper (no role, id, label or text of its own) around one node adds nothing.
+  if (!isInteractive && !label && !id && !element.hasAttribute('role') && children.length === 1 && depth > 0) return children[0];
 
+  axBudget--;
   return {
     node: `${tag}${id}`,
     role,
@@ -745,6 +806,22 @@ async function simulateMouseAction(options = {}) {
 
   if (action === 'move') {
     updateVirtualCursor(baseInit.clientX, baseInit.clientY, 'move');
+    // Hover: real pointers fire over/enter on the new element and out/leave on the
+    // old one; hover menus listen for those, not for mousemove.
+    const prev = window.__xdpHoverEl;
+    if (prev && prev !== targetEl && prev.isConnected) {
+      prev.dispatchEvent(new PointerEvent('pointerout', { ...pointerInit, relatedTarget: targetEl }));
+      prev.dispatchEvent(new MouseEvent('mouseout', { ...baseInit, relatedTarget: targetEl }));
+      prev.dispatchEvent(new PointerEvent('pointerleave', { ...pointerInit, bubbles: false, relatedTarget: targetEl }));
+      prev.dispatchEvent(new MouseEvent('mouseleave', { ...baseInit, bubbles: false, relatedTarget: targetEl }));
+    }
+    if (prev !== targetEl) {
+      targetEl.dispatchEvent(new PointerEvent('pointerover', { ...pointerInit, relatedTarget: prev || null }));
+      targetEl.dispatchEvent(new MouseEvent('mouseover', { ...baseInit, relatedTarget: prev || null }));
+      targetEl.dispatchEvent(new PointerEvent('pointerenter', { ...pointerInit, bubbles: false }));
+      targetEl.dispatchEvent(new MouseEvent('mouseenter', { ...baseInit, bubbles: false }));
+      window.__xdpHoverEl = targetEl;
+    }
     targetEl.dispatchEvent(new PointerEvent('pointermove', pointerInit));
     targetEl.dispatchEvent(new MouseEvent('mousemove', baseInit));
     return { status: 'moved', x: baseInit.clientX, y: baseInit.clientY, target: targetEl.tagName };
@@ -1366,7 +1443,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'GET_AX_TREE') {
     try {
       ensureMcpBadge();
-      const axTree = buildAccessibilityTree(document.body);
+      const axTree = buildAccessibilityTreeRoot(document.body);
       sendResponse({ result: axTree });
     } catch (e) {
       sendResponse({ error: e.message });
@@ -1586,25 +1663,47 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const clientY = Math.round(rect.top + rect.height / 2);
           updateVirtualCursor(clientX, clientY, 'click');
 
+          // Synthetic path (background tabs): honour button, click count and modifiers,
+          // and fire the events real input would (contextmenu, dblclick). SVG elements
+          // have no .click(), so dispatch a click event instead.
+          const btnName = String(request.button || 'left');
+          const button = btnName === 'right' ? 2 : btnName === 'middle' ? 1 : 0;
+          const buttonsMask = button === 2 ? 2 : button === 1 ? 4 : 1;
+          const clicks = Math.max(1, Math.min(3, Number(request.clicks) || 1));
           const baseInit = {
             clientX,
             clientY,
             screenX: clientX,
             screenY: clientY,
-            button: 0,
-            buttons: 1,
+            button,
+            buttons: buttonsMask,
             bubbles: true,
             cancelable: true,
             composed: true,
-            view: window
+            view: window,
+            ctrlKey: !!request.ctrlKey,
+            shiftKey: !!request.shiftKey,
+            altKey: !!request.altKey,
+            metaKey: !!request.metaKey
           };
-
-          el.dispatchEvent(new PointerEvent('pointerdown', { ...baseInit, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
-          el.dispatchEvent(new MouseEvent('mousedown', baseInit));
-          if (typeof el.focus === 'function') el.focus();
-          el.dispatchEvent(new PointerEvent('pointerup', { ...baseInit, pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: 0 }));
-          el.dispatchEvent(new MouseEvent('mouseup', { ...baseInit, buttons: 0 }));
-          el.click();
+          el.dispatchEvent(new PointerEvent('pointerover', { ...baseInit, buttons: 0, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+          el.dispatchEvent(new MouseEvent('mouseover', { ...baseInit, buttons: 0 }));
+          for (let i = 1; i <= clicks; i++) {
+            el.dispatchEvent(new PointerEvent('pointerdown', { ...baseInit, detail: i, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            el.dispatchEvent(new MouseEvent('mousedown', { ...baseInit, detail: i }));
+            if (i === 1 && typeof el.focus === 'function') el.focus();
+            el.dispatchEvent(new PointerEvent('pointerup', { ...baseInit, detail: i, pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: 0 }));
+            el.dispatchEvent(new MouseEvent('mouseup', { ...baseInit, detail: i, buttons: 0 }));
+            if (button === 2) {
+              el.dispatchEvent(new MouseEvent('contextmenu', { ...baseInit, detail: i, buttons: 0 }));
+            } else if (button === 0) {
+              if (typeof el.click === 'function' && !request.ctrlKey && !request.shiftKey && !request.altKey && !request.metaKey && i === 1) el.click();
+              else el.dispatchEvent(new MouseEvent('click', { ...baseInit, detail: i, buttons: 0 }));
+            } else {
+              el.dispatchEvent(new MouseEvent('auxclick', { ...baseInit, detail: i, buttons: 0 }));
+            }
+          }
+          if (clicks >= 2 && button === 0) el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2, buttons: 0 }));
           sendResponse({ result: `Element ${request.selector} clicked successfully.` });
         } else {
           sendResponse({ error: `Element not found: ${request.selector}` });
@@ -1638,13 +1737,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (el) {
           flashInteractionHighlight(el);
           if (typeof el.scrollIntoView === 'function') {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.scrollIntoView({ behavior: document.visibilityState === 'visible' ? 'smooth' : 'auto', block: 'center' });
           }
           try {
             const r = el.getBoundingClientRect();
             updateVirtualCursor(Math.round(r.left + Math.min(r.width / 2, 40)), Math.round(r.top + r.height / 2), 'click');
           } catch (e) {}
-          setNativeValue(el, request.text);
+          // append:true keeps what is already there (the synthetic path used to replace it).
+          let text = request.text == null ? '' : String(request.text);
+          if (request.append) {
+            const current = el.isContentEditable ? (el.textContent || '') : (el.value != null ? String(el.value) : '');
+            text = current + text;
+          }
+          setNativeValue(el, text);
           sendResponse({ result: `Typed text into ${selector || (el.tagName ? el.tagName.toLowerCase() : 'activeElement')}` });
         } else {
           sendResponse({ error: `Element not found: ${selector}` });
@@ -1682,15 +1787,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           altKey: !!request.altKey
         };
 
-        el.dispatchEvent(new KeyboardEvent('keydown', eventInit));
+        const notCancelled = el.dispatchEvent(new KeyboardEvent('keydown', { ...eventInit, cancelable: true }));
         el.dispatchEvent(new KeyboardEvent('keypress', eventInit));
         el.dispatchEvent(new KeyboardEvent('keyup', eventInit));
 
-        if (key === 'Enter' && el.tagName === 'INPUT') {
-          el.blur();
-          if (el.form) {
-            el.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-          }
+        // Real Enter in a text field submits its form ("implicit submission") unless the
+        // page cancelled the keydown. A dispatched 'submit' event only ran handlers and
+        // never submitted, so search boxes (e.g. Wikipedia) did nothing.
+        const textLike = el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|color|range)$/i.test(el.type || '');
+        if (key === 'Enter' && textLike && el.form && notCancelled) {
+          if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+          else el.form.submit();
         }
 
         sendResponse({ result: `Key '${key}' pressed successfully.` });
@@ -2364,6 +2471,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         else if (direction === 'bottom') target.scrollTop = target.scrollHeight;
         else if (direction === 'top') target.scrollTop = 0;
       }
+      // Chrome dispatches scroll events on the next animation frame, which never comes in
+      // a background tab, so infinite-scroll / lazy-load listeners never ran. Fire it.
+      if (document.visibilityState !== 'visible') {
+        (isWindow ? window : target).dispatchEvent(new Event('scroll', { bubbles: !isWindow }));
+        if (isWindow) document.dispatchEvent(new Event('scroll'));
+      }
 
       sendResponse({
         result: {
@@ -2629,6 +2742,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (canvas) {
         const dataUrl = canvas.toDataURL('image/png');
         sendResponse({ result: dataUrl });
+      } else if (request.realCanvasOnly) {
+        sendResponse({ result: null });
       } else {
         const c = document.createElement('canvas');
         c.width = Math.max(window.innerWidth || 1200, 800);

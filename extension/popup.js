@@ -126,6 +126,26 @@ document.addEventListener('DOMContentLoaded', () => {
         lbl.textContent = 'unknown (reload the extension)';
       }
     });
+    const usBtn = document.getElementById('userScriptsBtn');
+    const usState = document.getElementById('userScriptsState');
+    const renderUs = () => chrome.permissions.contains({ permissions: ['userScripts'] }, (has) => {
+      void chrome.runtime.lastError;
+      chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (st) => {
+        void chrome.runtime.lastError;
+        if (!usState) return;
+        if (st && st.userScripts) usState.textContent = 'ON';
+        else usState.textContent = has ? 'Turn on "Allow user scripts"' : 'Enable';
+      });
+    });
+    renderUs();
+    if (usBtn) {
+      usBtn.addEventListener('click', () => {
+        // The permission is in the manifest; Chrome still needs the per-extension
+        // "Allow user scripts" switch, which only the user can turn on.
+        showToast('Switch on "Allow user scripts" on the page that opens.');
+        chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
+      });
+    }
     const dndToggle = document.getElementById('dndToggle');
     if (dndToggle) {
       dndToggle.addEventListener('change', () => {

@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { startFixtureServer } from './fixtures.mjs';
+import { closeTestTabs, trackOpened, cleanupOnExit } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const require = createRequire(path.join(ROOT, 'package.json'));
@@ -30,7 +31,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ------------------------------------------------------------------ MCP client
 // --server <path>: test another copy of the server, e.g. the globally installed package.
 const SERVER = process.argv.includes('--server') ? path.resolve(process.argv[process.argv.indexOf('--server') + 1]) : path.join(ROOT, 'mcp-server', 'index.js');
-const srv = spawn(process.execPath, [SERVER], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+// detached: Ctrl+C must not kill the server before cleanup has closed the test tabs.
+const srv = spawn(process.execPath, [SERVER], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'], detached: true, windowsHide: true });
 let stderr = '';
 srv.stderr.on('data', (d) => { stderr += d; });
 let buf = '';
@@ -56,7 +58,9 @@ async function tool(name, args = {}, timeoutMs) {
   let data = text;
   try { data = JSON.parse(text); } catch (e) {}
   const isErr = !!(r.result && r.result.isError);
-  return { ok: !isErr, data, text, code: isErr && data && data.error ? data.error.code : null };
+  const out = { ok: !isErr, data, text, code: isErr && data && data.error ? data.error.code : null };
+  trackOpened(opened, name, out);
+  return out;
 }
 
 // ------------------------------------------------------------------ scenarios
@@ -161,6 +165,7 @@ scenario('get_ax_tree returns nodes', async () => {
 scenario('capture_screenshot of a background tab writes a PNG of THAT tab', async () => {
   const out = path.join(OUT, 'bg.png');
   const r = await tool('capture_screenshot', { tabId: ctx.form, outputPath: out });
+  if (!r.ok && r.code === 'EXTENSION_CONFLICT') return 'blocked by a frame of another extension: clear EXTENSION_CONFLICT error (machine-specific)';
   expect(r.ok && fs.existsSync(out) && fs.statSync(out).size > 1000, r.text);
   await expectNoAgentTabActivated('capture_screenshot');
 });
@@ -481,8 +486,9 @@ scenario('Stop blocks commands until resume', async () => {
   expect(blocked.code === 'AUTOMATION_STOPPED' && resumed.ok && after.ok, `${blocked.code} / ${resumed.text} / ${after.ok}`);
 });
 scenario('closing a tab drops its lease', async () => {
-  await js(ctx.tB, 'window.close()', 'beta');
-  await sleep(500);
+  const cl = await tool('close_tab', { tabId: ctx.tB, agentId: 'beta' });
+  expect(cl.ok && cl.data.closed.includes(ctx.tB), cl.text);
+  await sleep(300);
   opened.delete(ctx.tB);
   const r = await tool('list_tab_leases', { agentId: 'alpha' });
   expect(!(r.data.leases || []).some((l) => l.tabId === ctx.tB), r.text.slice(0, 300));
@@ -492,6 +498,7 @@ scenario('closing a tab drops its lease', async () => {
 async function main() {
   const fx = await startFixtureServer();
   BASE = fx.base;
+  const disarm = cleanupOnExit(async () => { await closeTestTabs(tool, opened, BASE); fx.server.close(); srv.kill(); });
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xdp-live-scenarios', version: '1' } });
   for (let t = 0; t < 50 && !/listening on|client mode/.test(stderr); t++) await sleep(100);
   for (let t = 0; t < 40; t++) { const r = await tool('list_browsers'); if (Array.isArray(r.data) && r.data.length) break; await sleep(250); }
@@ -508,8 +515,9 @@ async function main() {
       if (s.n === 1) break; // no browser: nothing else can run
     }
   }
-  // cleanup: close every tab we opened
-  for (const id of opened) { try { await tool('execute_script', { tabId: id, script: 'window.close()' }, 5000); } catch (e) {} }
+  // cleanup: close every tab this run opened (and the popups they opened)
+  disarm();
+  const closedN = await closeTestTabs(tool, opened, BASE);
   fx.server.close();
   srv.kill();
   const pad = (s, n) => String(s).padEnd(n);

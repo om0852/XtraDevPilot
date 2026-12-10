@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased: tested on real sites, faster and leaner
+
+Found and fixed with 65 + 63 live scenarios, 19 real-site cases (Google, Wikipedia, Hacker News, GitHub, npm, Stack Overflow, Amazon, Flipkart, Translate, Maps, BBC, httpbin, Gemini) and live benchmarks (`docs/benchmarks/`).
+
+- **Strict-CSP sites** (Gemini, ChatGPT, Hacker News): `execute_script` falls back to Chrome's user-script API in the page world, with no eval and no debugger.
+  - This needs "Allow user scripts" switched on for the extension; the popup button "Script fallback for strict sites" opens that page.
+  - The `userScripts` permission was added.
+- **Other extensions' frames** (e.g. Jam) no longer break the debugger.
+  - Attach falls back to the page target, with a 5 s limit.
+  - Screenshots Chrome still refuses return a clear `EXTENSION_CONFLICT` error that names the extension.
+- **Background-tab input now behaves like real input:**
+  - right click fires `contextmenu`, `clicks:2` fires `dblclick`, and SVG elements can be clicked;
+  - hover fires `mouseenter`/`mouseover`;
+  - `type_text append` keeps existing text;
+  - Enter does real implicit form submission;
+  - infinite-scroll pages get their `scroll` event.
+- **New `close_tab` tool** (`tabId` or `tabIds`), so agents can clean up the tabs they open.
+  - It never closes a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless `force:true`.
+  - `list_tabs` now reports `openerTabId`, so an agent can find popups its pages opened.
+  - With Do not disturb it never closes the tab shown in any user window, unless this agent opened it.
+  - The live test runners close every tab they opened (popups included), also on failure and Ctrl+C. Before, they used `window.close()`, which Chrome ignores once a tab has navigated, so runs left tabs behind.
+- The MCP server exits when its client goes away (stdin closes) instead of lingering on the bridge port. Set `XTRADEVPILOT_KEEP_ALIVE=1` to keep a client-less bridge running.
+- `open_tab` works when every Chrome window is closed (Chrome still running): it opens an unfocused window for the agent instead of failing with "No current window".
+- `navigate` / `open_tab` answer once the page has loaded (`waitUntil:'none'` to opt out).
+- Read and wait actions survive a navigation mid-request.
+- The bridge fails pending requests at once (`BRIDGE_DISCONNECTED`) when the browser drops.
+- Selectors search open shadow roots, and `text=` on a `<label>` targets its field.
+- `open_tab {emulateVisible:true}` makes a background tab render as if visible, for sites that only render then (e.g. Google Translate). It is opt-in because it changes page behaviour.
+- **Leaner output:**
+  - the tool list is 59.5 KB → 44.9 KB (~3.6k fewer tokens per session);
+  - results are compact JSON (`XTRADEVPILOT_PRETTY=1` restores indentation).
+- **`get_ax_tree`:**
+  - containers carry only their own text and wrappers are collapsed;
+  - depth goes from 5 to 40, so real pages are no longer cut off;
+  - a 2500-node budget applies, with `truncated:true` when it is hit.
+- **Background screenshots:** `optimizeForSpeed`, a 7 s cap and one retry. They used to time out at 15 s.
+- **New live suites:** `tests/live/scenarios2.mjs`, `tests/live/realworld.mjs` and `tests/live/bench.mjs`.
+
+
 ## 2.9.0 (2026-12-10): multi-agent mode (Enterprise), Do not disturb
 
 - **Do not disturb**, on by default with a switch in the extension popup: automation never takes your focus or works in the tab you are using.

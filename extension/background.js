@@ -19,6 +19,11 @@ let harPendingRequests = {};
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
 const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
+// Agent tabs opened with emulateVisible:true. Some sites only render when visible
+// (e.g. Google Translate's output), so these tabs are told they are visible and get
+// animation frames while hidden. Opt-in: it changes how a page behaves (it broke
+// sending in Gemini), so it is off by default. The user's own tabs are never touched.
+const visibleEmulationTabs = new Set();
 const LEASE_IDLE_MS = 10 * 60 * 1000; // an untouched lease lapses after 10 minutes
 const AGENT_STATE_KEY = 'xdp.agents';
 const agentKey = (payload) => (payload && typeof payload._agent === 'string' ? payload._agent : '');
@@ -78,12 +83,13 @@ const LEASE_READ_ONLY = new Set([
   'RUN_SECURITY_AUDIT', 'RUN_ACCESSIBILITY_AUDIT', 'DOWNLOAD_PAGE_HTML', 'PAGE_STATE', 'GET_AX_TREE',
   'LIST_TAB_LEASES', 'GET_AUTOMATION_STATE', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'OPEN_TAB',
   'CLAIM_TAB', 'RELEASE_TAB',
+  'CLOSE_TAB', // checks each tab's lease itself
   // Not tab-scoped: cookies belong to the browser profile, the extension to Chrome.
   'MANAGE_COOKIES', 'RELOAD_EXTENSION'
 ]);
 
 // Actions that must not have a default tab pinned (they treat tabId differently).
-const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE']);
+const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE', 'CLOSE_TAB']);
 
 // ---------------------------------------------------------------------------
 // Do not disturb (default ON, popup toggle): automation never takes the user's focus
@@ -115,7 +121,7 @@ try {
 
 // Not checked for USER_ACTIVE: they don't touch the page the user is working in.
 const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
-  'CLAIM_TAB', 'RELEASE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
+  'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
 
 function getWindow(id) {
   return new Promise((r) => { try { chrome.windows.get(id, (w) => r(chrome.runtime.lastError ? null : w)); } catch (e) { r(null); } });
@@ -181,7 +187,22 @@ function withTabEditRetry(fn, attempts = 15) {
     tryOnce(attempts);
   });
 }
-const createTab = (opts) => withTabEditRetry((cb) => chrome.tabs.create(opts, cb));
+// With every Chrome window closed (Chrome still running in the background) tabs.create
+// fails with "No current window": open a window for the agent instead (unfocused with
+// Do not disturb). It counts as an agent window, not the user's.
+const createTab = (opts) => withTabEditRetry((cb) => chrome.tabs.create(opts, cb)).catch((e) => {
+  if (!/no current window/i.test(e.message)) throw e;
+  return new Promise((resolve, reject) => {
+    chrome.windows.create({ url: opts.url, focused: doNotDisturb ? false : opts.active !== false, type: 'normal' }, (win) => {
+      if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+      const tab = win && win.tabs && win.tabs[0];
+      if (!tab) return reject(new Error('Could not open a new window.'));
+      agentWindows.add(win.id);
+      saveAgentState(true);
+      resolve({ ...tab, windowId: win.id });
+    });
+  });
+});
 const updateTab = (id, opts) => withTabEditRetry((cb) => chrome.tabs.update(id, opts, cb));
 
 function getTabById(id) {
@@ -237,8 +258,49 @@ function setStickyTab(id, agent = '') {
   saveAgentState();
 }
 
+// Runs in the page world of an agent tab, as early as possible on every load.
+function emulateVisiblePage() {
+  if (window.__xdpVisibleEmulation) return;
+  window.__xdpVisibleEmulation = true;
+  const nativeHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  const realHidden = () => { try { return nativeHidden.get.call(document); } catch (e) { return false; } };
+  try {
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => 'visible' });
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => false });
+    Object.defineProperty(Document.prototype, 'webkitVisibilityState', { configurable: true, get: () => 'visible' });
+    // Hidden tabs never run requestAnimationFrame; fall back to a timer while hidden.
+    const raf = window.requestAnimationFrame.bind(window);
+    const caf = window.cancelAnimationFrame.bind(window);
+    const timers = new Map();
+    let seq = 0;
+    window.requestAnimationFrame = (cb) => {
+      if (!realHidden()) return raf(cb);
+      const id = -(++seq);
+      // ~10 fps is plenty for a page nobody is watching and keeps many background
+      // agent tabs from loading the CPU (60 fps in 20 tabs starved Chrome in tests).
+      timers.set(id, setTimeout(() => { timers.delete(id); cb(performance.now()); }, 100));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      if (id < 0 && timers.has(id)) { clearTimeout(timers.get(id)); timers.delete(id); } else caf(id);
+    };
+  } catch (e) {}
+}
+
+function applyVisibleEmulation(tabId) {
+  if (!visibleEmulationTabs.has(tabId)) return;
+  try {
+    chrome.scripting.executeScript({ target: { tabId, allFrames: false }, world: 'MAIN', injectImmediately: true, func: emulateVisiblePage }, () => void chrome.runtime.lastError);
+  } catch (e) {}
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' && visibleEmulationTabs.has(tabId)) applyVisibleEmulation(tabId);
+});
+
 // Forget sticky tabs and leases of a closed tab, so agents cleanly fall back next time.
 chrome.tabs.onRemoved.addListener((tabId) => {
+  visibleEmulationTabs.delete(tabId);
   dbgForget(tabId);
   inputChains.delete(tabId);
   cursorAgentByTab.delete(tabId);
@@ -446,11 +508,23 @@ async function handleAction(action, payload = {}) {
       }
       clearStopped();
       return { resumed: true };
-    case 'GET_AUTOMATION_STATE':
-      return { ...stopState, doNotDisturb };
+    case 'GET_AUTOMATION_STATE': {
+      let userScriptsPermission = false;
+      try { userScriptsPermission = await chrome.permissions.contains({ permissions: ['userScripts'] }); } catch (e) {}
+      return { ...stopState, doNotDisturb, userScriptsPermission, userScriptsReady: userScriptsReady() };
+    }
     case 'OPEN_TAB':
-    case 'NAVIGATE':
-      return new Promise((resolve, reject) => {
+    case 'NAVIGATE': {
+      // Wait for the page to finish loading before answering (waitUntil:'none' answers
+      // at once): agents read right after navigating, and used to see the old or a
+      // half-loaded page.
+      const settle = async (res) => {
+        if (payload.waitUntil === 'none' || !res || res.tabId == null) return res;
+        const done = await waitForTabComplete(res.tabId, Math.min(Number(payload.timeoutMs) || 12000, 25000));
+        const t = await getTabById(res.tabId);
+        return { ...res, url: (t && t.url) || res.url, status: done ? 'complete' : ((t && t.status) || res.status), ...(done ? {} : { note: 'still loading after the wait; call wait_for_element before reading' }) };
+      };
+      return settle(await new Promise((resolve, reject) => {
         const url = payload.url || 'about:blank';
         // open_tab may open in the background (active:false) so it never steals
         // focus from what the user is doing; it still becomes the sticky target.
@@ -464,6 +538,7 @@ async function handleAction(action, payload = {}) {
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
             saveAgentState(true);
+            if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
@@ -471,6 +546,7 @@ async function handleAction(action, payload = {}) {
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
           createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
+            if (!tab.active && payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, leasedTo: agent || undefined });
@@ -486,6 +562,7 @@ async function handleAction(action, payload = {}) {
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
           const openInstead = () => createTab({ url, active: false }).then((tab) => {
+            if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, openedNewTab: true, note: 'Do-not-disturb: there was no working tab, so this opened a new background tab instead of navigating the tab you are using.' });
@@ -498,7 +575,8 @@ async function handleAction(action, payload = {}) {
             }).catch(reject);
           }).catch(reject);
         }
-      });
+      }));
+    }
     case 'GET_TAB_INFO':
       return new Promise((resolve, reject) => {
         const parseTab = (tab) => ({
@@ -540,6 +618,7 @@ async function handleAction(action, payload = {}) {
               windowId: t.windowId,
               windowFocused: focusedWindowId != null && t.windowId === focusedWindowId,
               agentWindow: agentWindows.has(t.windowId),
+              ...(t.openerTabId != null ? { openerTabId: t.openerTabId } : {}),
               ...(lease ? { leasedBy: lease.agent, mine: lease.agent === agent } : {})
             };
           }));
@@ -568,6 +647,41 @@ async function handleAction(action, payload = {}) {
       leaseTab(t.id, agent);
       setStickyTab(t.id, agent);
       return { claimed: true, tabId: t.id, previousOwner: lease && lease.agent !== agent ? lease.agent : undefined };
+    }
+    case 'CLOSE_TAB': {
+      // Agents close the tabs they opened. Never another agent's leased tab, and with
+      // Do not disturb never the tab the user is looking at, unless force:true.
+      const agent = agentKey(payload);
+      const ids = [...new Set([].concat(payload.tabIds || [], payload.tabId != null ? [payload.tabId] : []).map(Number))];
+      if (!ids.length) throw new Error('close_tab needs tabId or tabIds.');
+      const closed = [], notFound = [], refused = [];
+      for (const id of ids) {
+        const t = await getTabById(id); // fresh per tab: focus can change while we work
+        if (!t) { notFound.push(id); continue; }
+        const lease = activeLease(id);
+        if (lease && lease.agent !== agent && !payload.force) {
+          refused.push({ tabId: id, code: 'TAB_LEASED', reason: `leased to ${lease.agent}` }); continue;
+        }
+        // Do not disturb: the shown tab of any user window is off limits, whichever
+        // window has focus, unless this agent opened (leases) it. Fails closed.
+        if (doNotDisturb && !payload.force && t.active && !agentWindows.has(t.windowId) && !(lease && lease.agent === agent)) {
+          refused.push({ tabId: id, code: 'USER_TAB', reason: 'the tab the user is looking at' }); continue;
+        }
+        try {
+          await chrome.tabs.remove(id);
+          closed.push(id);
+          // Forget it now, not only when onRemoved fires, so the next call sees it gone.
+          tabLeases.delete(id);
+          for (const [a, sid] of stickyByAgent) if (sid === id) stickyByAgent.delete(a);
+        } catch (e) {
+          if (/No tab with id/i.test(e.message)) notFound.push(id); else refused.push({ tabId: id, code: 'ERROR', reason: e.message });
+        }
+      }
+      if (!closed.length && refused.length && ids.length === 1) {
+        throw new Error(`[${refused[0].code === 'USER_TAB' ? 'USER_ACTIVE' : refused[0].code}] Not closing tab ${ids[0]}: ${refused[0].reason}. Pass force:true only if the user asked you to close it.`);
+      }
+      if (closed.length) saveAgentState(true);
+      return { closed, ...(notFound.length ? { notFound } : {}), ...(refused.length ? { refused } : {}) };
     }
     case 'RELEASE_TAB': {
       const agent = agentKey(payload);
@@ -962,7 +1076,15 @@ async function handleAction(action, payload = {}) {
           });
           return dataUrl;
         } catch (visErr) {
-          return await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId });
+          // A page that is itself a canvas can still be read; otherwise say why it
+          // failed instead of returning a drawn placeholder that looks like a screenshot.
+          const snap = await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId, realCanvasOnly: true }).catch(() => null);
+          if (snap) return snap;
+          if (/different extension/i.test(cdpErr.message)) {
+            const ids = await foreignExtensionFrames(tabId);
+            throw new Error(`[EXTENSION_CONFLICT] Chrome blocks screenshots of this tab because another extension${ids.length ? ' (' + ids.join(', ') + ')' : ''} has its own frame in the page. In chrome://extensions set that extension's "Site access" to "On click" (or turn it off for this site), then retry.`);
+          }
+          throw new Error(`Could not capture tab ${tabId}: ${cdpErr.message}. It is in the background, so Chrome's visible-tab capture cannot be used either.`);
         }
       }
     }
@@ -1051,20 +1173,64 @@ async function executeInMainWorld(payload) {
   return out.value;
 }
 
+// chrome.userScripts (Chrome 135+, optional permission + the "Allow user scripts" switch
+// on the extension's details page) injects a code string into the page world. The
+// injected code is not eval, so the page's CSP does not block it, and it needs no
+// debugger, so other extensions' frames in the tab do not matter either.
+function userScriptsReady() {
+  try { return !!(chrome.userScripts && typeof chrome.userScripts.execute === 'function'); } catch (e) { return false; }
+}
+
+async function executeViaUserScript(payload) {
+  const tab = await resolveTargetTab(payload);
+  const src = String(payload.script || '').trim();
+  const hasReturn = /^\s*return\b/m.test(src);
+  // Same expression-vs-statements handling as the in-page path; JSON round trip keeps
+  // the result cloneable.
+  const body = hasReturn ? src : `try { return (${src}\n); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }`;
+  const code = `(async () => {
+    const __v = await (async () => { ${body}
+    })();
+    if (__v === undefined) return null;
+    try { return JSON.parse(JSON.stringify(__v)); } catch (e) { return Object.prototype.toString.call(__v); }
+  })()`;
+  let results;
+  try {
+    results = await chrome.userScripts.execute({ target: { tabId: tab.id, frameIds: [0] }, js: [{ code }], world: 'MAIN', injectImmediately: true });
+  } catch (e) {
+    // A statement list (not an expression) is a syntax error in the try/return form.
+    if (!hasReturn && /syntax/i.test(String(e && e.message))) {
+      results = await chrome.userScripts.execute({ target: { tabId: tab.id, frameIds: [0] }, js: [{ code: `(async () => { ${src}\n })()` }], world: 'MAIN', injectImmediately: true });
+    } else {
+      throw e;
+    }
+  }
+  const r = Array.isArray(results) ? results[0] : null;
+  if (r && r.error) throw new Error(String(r.error));
+  return r ? (r.result === undefined ? null : r.result) : null;
+}
+
 async function executeScriptWithFallback(payload) {
   try {
     return await executeInMainWorld(payload);
   } catch (err) {
     const msg = String((err && err.message) || err);
-    // CSP eval blocks and Trusted Types (e.g. Gemini) both stop the in-page path;
-    // the DevTools protocol evaluates outside those policies.
+    // CSP eval blocks and Trusted Types (e.g. Gemini, ChatGPT, Hacker News) stop the
+    // in-page path. Next: a user script (no eval, no debugger), then the DevTools protocol.
     if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type|trusted.?script/i.test(msg)) {
+      let usFailure = '';
+      if (userScriptsReady()) {
+        try { return await executeViaUserScript(payload); } catch (usErr) { usFailure = String((usErr && usErr.message) || usErr); }
+      }
       try {
         return await evaluateViaDebugger(payload);
       } catch (dbgErr) {
         const d = String((dbgErr && dbgErr.message) || dbgErr);
-        if (/chrome-extension:\/\/ URL of different extension|cannot attach|another debugger/i.test(d)) {
-          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback could not attach: ${d}. Another extension (or open DevTools) is holding this tab. Close DevTools or disable that extension for this site, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
+        if (/chrome-extension:\/\/ URL of different extension|cannot attach|another debugger|attach timed out/i.test(d)) {
+          const how = userScriptsReady()
+            ? 'Close DevTools or disable that extension for this site'
+            : 'Turn on "Script fallback for strict sites" in the XtraDevPilot popup (one click, then switch on "Allow user scripts" on the extension details page)';
+          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback is not available here (${d}; another extension or DevTools holds this tab).${usFailure ? ` The user-script fallback failed too: ${usFailure}.` : ''} ${how}, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
         }
         throw dbgErr;
       }
@@ -1094,9 +1260,28 @@ const inputChains = new Map();    // tabId -> Promise: input is serialized per t
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The debuggee for a tab: { tabId } normally. Some extensions (e.g. Jam, password
+// managers) put their own chrome-extension:// frame into pages, and Chrome then refuses a
+// tab-level attach from any other extension. Attaching to the page target itself
+// ({ targetId }) still works, so such tabs use that.
+const debuggeeByTab = new Map();   // tabId -> { targetId }
+const tabByTarget = new Map();     // targetId -> tabId
+function debuggeeFor(tabId) { return debuggeeByTab.get(tabId) || { tabId }; }
+function tabOfSource(src) {
+  if (!src) return null;
+  if (src.tabId != null) return src.tabId;
+  return src.targetId != null && tabByTarget.has(src.targetId) ? tabByTarget.get(src.targetId) : null;
+}
+function pageTargetOf(tabId) {
+  return new Promise((resolve) => chrome.debugger.getTargets((targets) => {
+    const t = (targets || []).find((x) => x.tabId === tabId && x.type === 'page');
+    resolve(t ? t.id : null);
+  }));
+}
+
 function dbgRaw(tabId, method, params) {
   return new Promise((resolve, reject) => {
-    chrome.debugger.sendCommand({ tabId }, method, params || {}, (r) =>
+    chrome.debugger.sendCommand(debuggeeFor(tabId), method, params || {}, (r) =>
       chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve(r));
   });
 }
@@ -1114,13 +1299,16 @@ function dbgForget(tabId) {
   const s = dbgSessions.get(tabId);
   if (s) clearTimeout(s.idleTimer);
   dbgSessions.delete(tabId);
+  const d = debuggeeByTab.get(tabId);
+  if (d) { tabByTarget.delete(d.targetId); debuggeeByTab.delete(tabId); }
 }
 
 const dbgDetaching = new Map(); // tabId -> Promise of an in-flight detach
 async function dbgDetach(tabId) {
   if (tabId == null || !dbgSessions.has(tabId)) return;
   dbgForget(tabId);
-  const p = new Promise((res) => chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; res(); }));
+  const debuggee = debuggeeFor(tabId);
+  const p = new Promise((res) => chrome.debugger.detach(debuggee, () => { void chrome.runtime.lastError; res(); }));
   dbgDetaching.set(tabId, p);
   try { await p; } finally { if (dbgDetaching.get(tabId) === p) dbgDetaching.delete(tabId); }
 }
@@ -1142,15 +1330,36 @@ async function dbgEnsure(tabId) {
   // callers for this tab wait for it and the cap can't be exceeded.
   const sess = { attaching: null, idleTimer: null, dragData: null, lastUsed: Date.now() };
   dbgSessions.set(tabId, sess);
-  const attachOnce = () => new Promise((res, rej) => chrome.debugger.attach({ tabId }, '1.3', () => {
-    const err = chrome.runtime.lastError;
-    if (!err) return res();
-    // A previous service-worker instance may still own the session: adopt it.
-    if (/already attached/i.test(err.message)) {
-      return dbgRaw(tabId, 'Runtime.evaluate', { expression: '1' }).then(res, () => rej(new Error(err.message)));
+  const attachTo = (debuggee) => new Promise((res, rej) => {
+    // Never wait forever on an attach (a hung attach used to block screenshots for 15 s).
+    const timer = setTimeout(() => rej(new Error('debugger attach timed out')), 5000);
+    chrome.debugger.attach(debuggee, '1.3', () => {
+      clearTimeout(timer);
+      const err = chrome.runtime.lastError;
+      if (!err) return res();
+      // A previous service-worker instance may still own the session: adopt it.
+      if (/already attached/i.test(err.message)) {
+        return new Promise((r2, j2) => chrome.debugger.sendCommand(debuggee, 'Runtime.evaluate', { expression: '1' }, () => chrome.runtime.lastError ? j2(new Error(err.message)) : r2()))
+          .then(res, rej);
+      }
+      rej(new Error(err.message));
+    });
+  });
+  const attachOnce = async () => {
+    try {
+      debuggeeByTab.delete(tabId);
+      if (preferTargetAttach.has(tabId)) throw new Error('different extension (known for this tab)');
+      await attachTo({ tabId });
+    } catch (e) {
+      if (!/different extension|chrome-extension:\/\//i.test(e.message)) throw e;
+      // Another extension's frame is in this tab: attach to the page target instead.
+      const targetId = await pageTargetOf(tabId);
+      if (!targetId) throw e;
+      await attachTo({ targetId });
+      debuggeeByTab.set(tabId, { targetId });
+      tabByTarget.set(targetId, tabId);
     }
-    rej(new Error(err.message));
-  }));
+  };
   sess.attaching = (async () => {
     if (dbgSessions.size > DBG_MAX_SESSIONS) {
       // Evict the least recently used session that is not mid-attach and has no input
@@ -1195,6 +1404,7 @@ async function dbgEnsure(tabId) {
   }
 }
 
+const preferTargetAttach = new Set(); // tabs where a tab-level session got refused mid-use
 async function dbgSend(tabId, method, params) {
   await dbgEnsure(tabId);
   try {
@@ -1206,18 +1416,44 @@ async function dbgSend(tabId, method, params) {
       await dbgEnsure(tabId);
       return await dbgRaw(tabId, method, params);
     }
+    // Another extension's frame appeared after we attached at tab level: switch this
+    // tab to a page-target session and retry once.
+    if (/different extension/i.test(e.message) && !debuggeeByTab.has(tabId)) {
+      preferTargetAttach.add(tabId);
+      await dbgDetach(tabId);
+      await dbgEnsure(tabId);
+      return await dbgRaw(tabId, method, params);
+    }
     throw e;
   }
 }
 
 chrome.debugger.onDetach.addListener((src) => {
-  if (src.tabId != null) dbgForget(src.tabId);
+  const tabId = tabOfSource(src);
+  if (tabId != null) dbgForget(tabId);
+});
+
+// Execution contexts seen per tab (only collected after Runtime.enable), used to aim
+// Runtime.evaluate at the main frame's page world explicitly.
+const execContextsByTab = new Map(); // tabId -> Map(contextId -> { frameId, isDefault })
+chrome.debugger.onEvent.addListener((src, method, params) => {
+  const tabId0 = tabOfSource(src);
+  if (tabId0 != null && method === 'Runtime.executionContextCreated' && params && params.context) {
+    const c = params.context;
+    if (!execContextsByTab.has(tabId0)) execContextsByTab.set(tabId0, new Map());
+    execContextsByTab.get(tabId0).set(c.id, { frameId: c.auxData && c.auxData.frameId, isDefault: !!(c.auxData && c.auxData.isDefault) });
+  } else if (tabId0 != null && method === 'Runtime.executionContextDestroyed' && execContextsByTab.has(tabId0)) {
+    execContextsByTab.get(tabId0).delete(params.executionContextId);
+  } else if (tabId0 != null && method === 'Runtime.executionContextsCleared') {
+    execContextsByTab.delete(tabId0);
+  }
 });
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
   // Fired when a trusted mouse drag starts a native HTML5 drag (draggable=true).
-  if (method === 'Input.dragIntercepted' && src.tabId != null) {
-    setDragData(src.tabId, params && params.data);
+  const tabId = tabOfSource(src);
+  if (method === 'Input.dragIntercepted' && tabId != null) {
+    setDragData(tabId, params && params.data);
   }
 });
 
@@ -2046,9 +2282,39 @@ async function bringTabToFront(tab) {
 
 // Capture a tab's viewport via the DevTools Protocol. Unlike captureVisibleTab,
 // this does not require the tab to be active/visible and does not steal focus.
+// IDs of other extensions that have a chrome-extension:// frame in the page (these make
+// Chrome refuse debugger access to the tab).
+async function foreignExtensionFrames(tabId) {
+  try {
+    const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: (self) => [...new Set([...document.querySelectorAll('iframe, embed, object')]
+      .map((f) => (f.src || f.data || '').match(/^chrome-extension:\/\/([a-p]{32})/)).filter(Boolean).map((m) => m[1]).filter((id) => id !== self))], args: [chrome.runtime.id] });
+    return (r && r.result) || [];
+  } catch (e) { return []; }
+}
+
 async function captureViaDebugger(tabId, payload = {}) {
-  const params = { format: 'png', captureBeyondViewport: !!payload.fullPage };
-  const res = await dbgSend(tabId, 'Page.captureScreenshot', params);
+  const params = { format: 'png', captureBeyondViewport: !!payload.fullPage, optimizeForSpeed: true };
+  // A background tab only produces a new frame now and then, and the capture waits for
+  // one. Cap each attempt (it used to run into the 15 s bridge timeout) and retry once.
+  const attempt = (ms) => Promise.race([
+    dbgSend(tabId, 'Page.captureScreenshot', params),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('screenshot timed out waiting for the background tab to paint')), ms))
+  ]);
+  let res;
+  try {
+    res = await attempt(7000);
+  } catch (e) {
+    if (params.captureBeyondViewport && /different extension/i.test(e.message)) {
+      // A full-page capture resizes the page, which Chrome refuses while another
+      // extension's frame is in it. Fall back to the visible viewport.
+      params.captureBeyondViewport = false;
+      res = await attempt(7000);
+    } else if (/timed out/.test(e.message)) {
+      res = await attempt(5000);
+    } else {
+      throw e;
+    }
+  }
   if (!res || !res.data) throw new Error('No screenshot data returned by CDP.');
   return 'data:image/png;base64,' + res.data;
 }
@@ -2062,9 +2328,36 @@ async function evaluateViaDebugger(payload) {
   const hasReturn = /^\s*return\b/m.test(code);
   const exprWrap = `(async () => { ${hasReturn ? code : 'return (' + code + '\n);'} })()`;
   const stmtWrap = `(async () => { ${code} })()`;
+  let contextId;
+  let isolated = false;
   const runEval = async (expression) => send('Runtime.evaluate', {
-    expression, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true
+    expression, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true,
+    ...(contextId != null ? { contextId } : {})
   });
+
+  // When another extension has a frame in this tab, Chrome refuses a plain
+  // Runtime.evaluate ("Cannot access a chrome-extension:// URL of different extension").
+  // Aim it at the main frame's page world by context id; if Chrome refuses that too,
+  // use an isolated world, which can read the whole DOM but not page JS variables.
+  try {
+    await runEval('1');
+  } catch (probeErr) {
+    if (!/different extension|chrome-extension:\/\//i.test(probeErr.message)) throw probeErr;
+    const tree = await send('Page.getFrameTree', {});
+    const mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+    execContextsByTab.delete(tabId);
+    await send('Runtime.enable', {});
+    await sleep(150);
+    const ctxs = execContextsByTab.get(tabId) || new Map();
+    for (const [id, c] of ctxs) if (c.isDefault && c.frameId === mainFrameId) { contextId = id; break; }
+    let ok = false;
+    if (contextId != null) { try { await runEval('1'); ok = true; } catch (e) {} }
+    if (!ok) {
+      const w = await send('Page.createIsolatedWorld', { frameId: mainFrameId, worldName: 'xtradevpilot-eval', grantUniveralAccess: false });
+      contextId = w.executionContextId;
+      isolated = true;
+    }
+  }
 
   {
     let evalRes;
@@ -2084,7 +2377,41 @@ async function evaluateViaDebugger(payload) {
   }
 }
 
+// Actions safe to repeat when a navigation tears the page down mid-request
+// ("message channel closed"): they only read or wait.
+const RETRY_ON_NAVIGATION = new Set(['WAIT_FOR_ELEMENT', 'GET_DOM', 'GET_CLEAN_DOM', 'GET_AX_TREE', 'PAGE_STATE',
+  'EXTRACT_STRUCTURED_DATA', 'EXTRACT_JOB_DETAILS', 'ASSERT_ELEMENT_STATE', 'GET_STORAGE', 'GET_WEB_VITALS',
+  'RUN_ACCESSIBILITY_AUDIT', 'RUN_SECURITY_AUDIT', 'DOWNLOAD_PAGE_HTML']);
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => chrome.tabs.get(tabId, (t) => {
+      if (chrome.runtime.lastError || !t) return resolve(false);
+      if (t.status === 'complete') return resolve(true);
+      if (Date.now() > deadline) return resolve(false);
+      setTimeout(check, 150);
+    });
+    check();
+  });
+}
+
 async function askContentScript(action, payload = {}) {
+  try {
+    return await askContentScriptOnce(action, payload);
+  } catch (err) {
+    const msg = String((err && err.message) || err);
+    if (!RETRY_ON_NAVIGATION.has(action) || !/message channel closed|message port closed|back\/forward cache/i.test(msg)) throw err;
+    // The page navigated while we were asking it: wait for the new page, then ask again.
+    const tab = await resolveTargetTab({ ...payload, _noSticky: true });
+    const budget = Math.max(1000, Number(payload.timeoutMs) || 10000);
+    await waitForTabComplete(tab.id, budget);
+    await sleep(150);
+    return await askContentScriptOnce(action, { ...payload, tabId: tab.id });
+  }
+}
+
+async function askContentScriptOnce(action, payload = {}) {
   // Resolve the working tab up front (explicit tabId > sticky tab > active tab),
   // so no command silently follows whatever tab the user switched to.
   const resolvedTab = await resolveTargetTab(payload);
@@ -2401,7 +2728,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message && message.type === 'XDP_GET_STATE') {
-    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb }));
+    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb, userScripts: userScriptsReady() }));
     return true;
   }
 
