@@ -446,8 +446,11 @@ async function handleAction(action, payload = {}) {
       }
       clearStopped();
       return { resumed: true };
-    case 'GET_AUTOMATION_STATE':
-      return { ...stopState, doNotDisturb };
+    case 'GET_AUTOMATION_STATE': {
+      let userScriptsPermission = false;
+      try { userScriptsPermission = await chrome.permissions.contains({ permissions: ['userScripts'] }); } catch (e) {}
+      return { ...stopState, doNotDisturb, userScriptsPermission, userScriptsReady: userScriptsReady() };
+    }
     case 'OPEN_TAB':
     case 'NAVIGATE':
       return new Promise((resolve, reject) => {
@@ -1100,8 +1103,9 @@ async function executeScriptWithFallback(payload) {
     // CSP eval blocks and Trusted Types (e.g. Gemini, ChatGPT, Hacker News) stop the
     // in-page path. Next: a user script (no eval, no debugger), then the DevTools protocol.
     if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type|trusted.?script/i.test(msg)) {
+      let usFailure = '';
       if (userScriptsReady()) {
-        try { return await executeViaUserScript(payload); } catch (usErr) { /* fall through to the debugger */ }
+        try { return await executeViaUserScript(payload); } catch (usErr) { usFailure = String((usErr && usErr.message) || usErr); }
       }
       try {
         return await evaluateViaDebugger(payload);
@@ -1111,7 +1115,7 @@ async function executeScriptWithFallback(payload) {
           const how = userScriptsReady()
             ? 'Close DevTools or disable that extension for this site'
             : 'Turn on "Script fallback for strict sites" in the XtraDevPilot popup (one click, then switch on "Allow user scripts" on the extension details page)';
-          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback is not available here (${d}; another extension or DevTools holds this tab). ${how}, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
+          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback is not available here (${d}; another extension or DevTools holds this tab).${usFailure ? ` The user-script fallback failed too: ${usFailure}.` : ''} ${how}, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
         }
         throw dbgErr;
       }
