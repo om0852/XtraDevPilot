@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Run: npm run test:wire   (needs `npm install`; uses a spare port, no browser needed)
 const ROOT = process.argv[2] || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -35,7 +35,7 @@ const TEST_LICENSE = JSON.stringify({ ...licBody, sig: crypto.sign(null, Buffer.
 const XDP_MACHINE = path.join(XDP_HOME, 'machine');
 const BASE_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME, XTRADEVPILOT_MACHINE_DIR: XDP_MACHINE };
 delete BASE_ENV.XTRADEVPILOT_LICENSE;
-const SERVER_ENV = { ...BASE_ENV, NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
+const SERVER_ENV = { ...BASE_ENV, XDP_WIRE_SECRET: 'wire-s3cret-Value9', NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
   cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe']
 });
@@ -438,7 +438,7 @@ try {
   await rpc4('tools/call', { name: 'click_element', arguments: { selector: '#ce', agentId: 'sub-1', tabId: 3 } }, 3);
   const ceMsg = received4.find((m) => m.action === 'CLICK_ELEMENT');
   check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);
-  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs an Enterprise license/.test(err4), err4.slice(-300));
+  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs a Team or Enterprise license/.test(err4), err4.slice(-300));
   const ceClaim = textOf(await rpc4('tools/call', { name: 'claim_tab', arguments: { tabId: 3 } }, 4));
   check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code":s*"LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
   const ceLeases = textOf(await rpc4('tools/call', { name: 'list_tab_leases', arguments: {} }, 5));
@@ -447,6 +447,150 @@ try {
   check('community: multi-tab control still works (open_tab newWindow)', received4.some((m) => m.action === 'OPEN_TAB' && m.newWindow === true && !('_agent' in m)), received4.map((m) => m.action));
   ext4.close();
   srv4.kill();
+
+  // ---- Phase 1 policy (design 14): a user policy file in XTRADEVPILOT_HOME is read live.
+  const polFile = path.join(XDP_HOME, 'policy.json');
+  const polRead = JSON.parse(textOf(await callTool('get_policy', {})));
+  check('get_policy with no policy: only the built-in defaults', Array.isArray(polRead.layers) && polRead.layers.length === 0 && polRead.effective && polRead.effective.node.redaction.passwords === 'drop', polRead);
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, tools: { allowCategories: ['read', 'navigate'] }, files: { writeRoots: [path.join(os.tmpdir(), 'xdp-wire-out-only')] } }));
+  let beforeP = received.length;
+  const roClick = textOf(await callTool('click_element', { selector: '#x' }));
+  check('read-only policy: click_element -> POLICY_DENIED, never reaches the browser', /"code":"POLICY_DENIED"/.test(roClick) && /tools\.allowCategories:input/.test(roClick) && !received.slice(beforeP).some((m) => m.action === 'CLICK_ELEMENT'), roClick.slice(0, 220));
+  await callTool('get_dom_snapshot', {});
+  check('read-only policy: get_dom_snapshot still reaches the browser', received.slice(beforeP).some((m) => m.action === 'GET_DOM'), received.slice(beforeP).map((m) => m.action));
+  const shot = textOf(await callTool('capture_screenshot', { outputPath: path.join(os.tmpdir(), 'xdp-wire-not-allowed.png') }));
+  check('write roots: a screenshot outside files.writeRoots -> POLICY_DENIED', /POLICY_DENIED/.test(shot) && /outside the allowed folders/.test(shot), shot.slice(0, 220));
+  authed.send(JSON.stringify({ id: 9101, action: 'TYPE_TEXT', selector: '#q', text: 'x' }));
+  const relayDenied = await nextMsg(authed);
+  check('read-only policy: a relayed TYPE_TEXT -> POLICY_DENIED', relayDenied && relayDenied.errorCode === 'POLICY_DENIED', relayDenied);
+  authed.send(JSON.stringify({ id: 9102, action: 'PAGE_STATE' }));
+  const internal = await nextMsg(authed);
+  check('with a policy, internal actions from clients -> UNKNOWN_ACTION', internal && internal.errorCode === 'UNKNOWN_ACTION', internal);
+  authed.send(JSON.stringify({ id: 9103, action: 'GET_POLICY' }));
+  const relayPol = await nextMsg(authed);
+  check('GET_POLICY over WS is answered by the bridge with the user layer', relayPol && relayPol.result && relayPol.result.layers.some((l) => l.source === 'user'), relayPol);
+  const status = JSON.parse(textOf(await callTool('get_bridge_status', {})));
+  check('get_bridge_status reports version, browsers and the policy hash', status.serverVersion && Array.isArray(status.browsers) && /^[0-9a-f]{16}$/.test(status.policyHash), status);
+  fs.writeFileSync(polFile, '{not json');
+  const invalid = textOf(await callTool('get_tab_info', {}));
+  const polWhileInvalid = JSON.parse(textOf(await callTool('get_policy', {})));
+  check('an invalid policy file fails closed (POLICY_INVALID), meta tools still work', /"code":"POLICY_INVALID"/.test(invalid) && !/\[POLICY_INVALID\] \[POLICY_INVALID\]/.test(invalid) && !polWhileInvalid.error && polWhileInvalid.errors.length === 1, invalid.slice(0, 200));
+  fs.rmSync(polFile);
+  beforeP = received.length;
+  await callTool('click_element', { selector: '#back' });
+  check('removing the policy file restores normal behaviour at once', received.slice(beforeP).some((m) => m.action === 'CLICK_ELEMENT'), received.slice(beforeP).map((m) => m.action));
+  authed.send(JSON.stringify({ id: 9104, action: 'PAGE_STATE' }));
+  const internalNoPol = await nextMsg(authed);
+  check('without a policy, internal actions relay as in 2.9 (XtraOS compatibility)', internalNoPol && internalNoPol.errorCode !== 'UNKNOWN_ACTION', internalNoPol);
+
+  // ---- Phase 1 audit (design 6.3, 14.4): on by default, local, hash-chained.
+  const { createAuditLog } = await import(pathToFileURL(path.join(ROOT, 'src', 'audit', 'index.js')).href);
+  const auditDirPath = path.join(XDP_HOME, 'audit');
+  await callTool('type_text', { selector: '#secret', text: 'hunter2-password' });
+  await sleep(100);
+  const reader = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` });
+  const recent = reader.tail(400);
+  const typed = recent.filter((r) => r.tool === 'type_text').pop();
+  check('audit: an MCP tool call is recorded with the MCP client name', typed && typed.client && typed.client.via === 'mcp' && /wire/.test(typed.client.name), typed);
+  check('audit: typed text is never stored, only its length and hash', typed && typed.args && typed.args.text && typed.args.text.len === 16 && !JSON.stringify(recent).includes('hunter2'), typed && typed.args);
+  const deniedRec = recent.find((r) => r.tool === 'click_element' && r.decision === 'deny');
+  check('audit: a policy refusal is recorded as decision deny with its rule', deniedRec && /allowCategories/.test(deniedRec.rule || ''), deniedRec);
+  const relayedRec = recent.find((r) => r.client && r.client.via === 'ws' && r.action === 'TYPE_TEXT');
+  check('audit: relayed WS commands are recorded too', !!relayedRec, recent.slice(-5));
+  // The extension's own chain arrives through AUDIT_SYNC and is stored byte for byte.
+  const extLine = JSON.stringify({ v: 1, src: 'extension', installSessionId: 'wire-test', ts: new Date().toISOString(), seq: 1, prev: '0'.repeat(64), tool: 'get_dom_snapshot', outcome: 'ok' });
+  const ackP = new Promise((res) => { const h = (raw) => { const m = JSON.parse(raw); if (m.type === 'AUDIT_ACK') { ws.off('message', h); res(m); } }; ws.on('message', h); setTimeout(() => res(null), 3000); });
+  ws.send(JSON.stringify({ type: 'AUDIT_SYNC', lines: [extLine] }));
+  const ack = await ackP;
+  check('audit: AUDIT_SYNC is acknowledged with lastAckedSeq', ack && ack.lastAckedSeq === 1, ack);
+  const extFiles = fs.readdirSync(auditDirPath).filter((n) => n.startsWith('extension-wire-test-'));
+  check('audit: the extension line is written unchanged to its own file', extFiles.length === 1 && fs.readFileSync(path.join(auditDirPath, extFiles[0]), 'utf8').trim() === extLine, extFiles);
+  // A client-mode server reports its Node-only work as AUDIT; server fields are overwritten.
+  const cmSock = await openClient(`ws://127.0.0.1:${PORT}`);
+  cmSock.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'xtradevpilot-mcp(client-mode)' }));
+  await nextMsg(cmSock);
+  cmSock.send(JSON.stringify({ type: 'AUDIT', event: { tool: 'reconstruct_source_tree', outcome: 'ok', seq: 1, host: 'spoofed' } }));
+  await sleep(200);
+  const fromCm = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` }).tail(5).find((r) => r.tool === 'reconstruct_source_tree');
+  check('audit: AUDIT from a client-mode server is appended with relayedBy, server fields not spoofable', fromCm && fromCm.relayedBy === 'xtradevpilot-mcp(client-mode)' && fromCm.host !== 'spoofed' && fromCm.seq > 1, fromCm);
+  cmSock.close();
+  const cmSock2 = await openClient(`ws://127.0.0.1:${PORT}`);
+  cmSock2.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'xtradevpilot-mcp(client-mode)' }));
+  await nextMsg(cmSock2);
+  cmSock2.send(JSON.stringify({ type: 'AUDIT', event: { event: 'audit_anchor', file: 'x', lastHash: 'f'.repeat(64) } }));
+  const plainCli = await openClient(`ws://127.0.0.1:${PORT}`);
+  plainCli.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'some-tool' }));
+  await nextMsg(plainCli);
+  plainCli.send(JSON.stringify({ type: 'AUDIT', event: { tool: 'forged_by_plain_client', outcome: 'ok' } }));
+  await sleep(200);
+  const afterForge = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` }).tail(20);
+  check('audit: clients cannot write chain records or AUDIT events unless they are a client-mode server', !afterForge.some((r) => r.file === 'x' || r.tool === 'forged_by_plain_client'), afterForge.slice(-3));
+  cmSock2.close(); plainCli.close();
+  const verifiedTokenFree = !fs.readdirSync(auditDirPath).some((n) => fs.readFileSync(path.join(auditDirPath, n), 'utf8').includes(TOKEN));
+  check('audit: the pairing token never appears in any audit file', verifiedTokenFree, '');
+  const verified = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` }).verify();
+  check('audit: every chain verifies', verified.ok, verified);
+  const st = JSON.parse(textOf(await callTool('get_bridge_status', {})));
+  check('get_bridge_status reports the audit file and last seq', st.audit && st.audit.enabled === true && st.audit.lastSeq > 0 && /bridge-(p\d+-)?\d{4}-\d{2}-\d{2}\.jsonl$/.test(st.audit.file || ''), st.audit);
+
+  // ---- Phase 1 confirmations (6.2, 14.8 B4, 14.10 R2)
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, confirm: { categories: ['file_write'] } }));
+  let beforeC = received.length;
+  const noAnswer = textOf(await callTool('reconstruct_source_tree', { inputDir: os.tmpdir(), outputDir: path.join(os.tmpdir(), 'xdp-wire-recon') }));
+  const askMsg = received.slice(beforeC).find((m) => m.action === 'CONFIRM_REQUEST');
+  check('confirm: a Node-side writer asks the browser first (CONFIRM_REQUEST with the items)', askMsg && askMsg.items && askMsg.items[0].tool === 'reconstruct_source_tree' && askMsg.items[0].category === 'file_write', askMsg);
+  check('confirm: no allow from the browser -> CONFIRMATION_DENIED', /"code":"CONFIRMATION_DENIED"/.test(noAnswer), noAnswer.slice(0, 200));
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: { choice: 'once' } }));
+  const allowed = textOf(await callTool('reconstruct_source_tree', { inputDir: path.join(os.tmpdir(), 'xdp-wire-no-such-dir'), outputDir: path.join(os.tmpdir(), 'xdp-wire-recon') }));
+  check('confirm: after Allow the tool runs (here it then fails on the missing folder, not on policy)', !/CONFIRMATION_DENIED|POLICY_DENIED/.test(allowed), allowed.slice(0, 200));
+  authed.send(JSON.stringify({ id: 9201, action: 'CONFIRM_REQUEST', items: [{ tool: 'x', category: 'script' }] }));
+  const forgedAsk = await nextMsg(authed);
+  check('confirm: a client cannot send CONFIRM_REQUEST', forgedAsk && forgedAsk.errorCode === 'UNKNOWN_ACTION', forgedAsk);
+  beforeC = received.length;
+  authed.send(JSON.stringify({ id: 9202, action: 'GET_TAB_INFO', _confirmedCategories: ['script', 'file_write'] }));
+  await nextMsg(authed);
+  const relayedTabInfo = received.slice(beforeC).find((m) => m.action === 'GET_TAB_INFO');
+  check('confirm: a client cannot forge _confirmedCategories (stripped on relay)', relayedTabInfo && !('_confirmedCategories' in relayedTabInfo), relayedTabInfo);
+  fs.rmSync(polFile);
+
+  // ---- trust pack (design 2026-12-10-enterprise-trust-pack): PII filter and vault fill through the real bridge.
+  const PAGE = 'mail a.person@example.org card 4111 1111 1111 1111 ok';
+  const replyWith = (result) => { holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result })); };
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, pii: { mode: 'mask' } }));
+  replyWith(PAGE);
+  const masked = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii mask: emails and cards are masked in a result', /\[PII:email\]/.test(masked) && /\[PII:card\]/.test(masked) && !/a\.person@example\.org|4111 1111/.test(masked) && /ok/.test(masked), masked.slice(0, 200));
+  replyError = 'lookup failed for a.person@example.org';
+  const maskedErr = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii mask: error messages are masked too', /\[PII:email\]/.test(maskedErr) && !/a\.person@example\.org/.test(maskedErr), maskedErr.slice(0, 200));
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, pii: { mode: 'block' } }));
+  replyWith(PAGE);
+  const blocked = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii block: a result with personal data -> PII_BLOCKED, no data returned', /PII_BLOCKED/.test(blocked) && !/a\.person@example\.org/.test(blocked), blocked.slice(0, 200));
+  fs.rmSync(polFile);
+  replyWith(PAGE);
+  check('no pii policy: results are unchanged', textOf(await callTool('get_dom_snapshot', {})).includes('a.person@example.org'));
+
+  let beforeF = received.length;
+  replyWith({ id: 7, url: 'https://app.example.com/login' });
+  const noRule = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  check('fill_credential with no credentials rule -> CREDENTIAL_DENIED, no FILL_SECRET sent', /CREDENTIAL_DENIED/.test(noRule) && !received.slice(beforeF).some((m) => m.action === 'FILL_SECRET'), noRule.slice(0, 200));
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, credentials: { allow: [{ ref: 'env://XDP_WIRE_SECRET', origins: ['https://app.example.com'] }] } }));
+  beforeF = received.length;
+  replyWith({ id: 7, url: 'https://evil.example.net/login' });
+  const wrongSite = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  check('fill_credential on a site the rule does not name -> CREDENTIAL_DENIED', /CREDENTIAL_DENIED/.test(wrongSite) && !received.slice(beforeF).some((m) => m.action === 'FILL_SECRET'), wrongSite.slice(0, 200));
+  replyWith({ id: 7, url: 'https://app.example.com/login' });
+  const filled = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  const fillMsg = received.slice(beforeF).find((m) => m.action === 'FILL_SECRET');
+  check('fill_credential on the allowed origin: FILL_SECRET carries the vault value to the browser, not to the agent', fillMsg && fillMsg.value === 'wire-s3cret-Value9' && fillMsg.tabId === 7 && !filled.includes('wire-s3cret-Value9'), { fillMsg: fillMsg && { ...fillMsg, value: fillMsg.value && fillMsg.value.length }, filled: filled.slice(0, 120) });
+  replyWith('<input value="wire-s3cret-Value9"> url ?p=wire-s3cret-Value9');
+  const echoed = textOf(await callTool('get_dom_snapshot', {}));
+  check('after a fill, the secret is scrubbed from later results', !echoed.includes('wire-s3cret-Value9') && /\[SECRET\]/.test(echoed), echoed.slice(0, 160));
+  fs.rmSync(polFile);
+  await sleep(300);
+  const auditText = fs.readdirSync(path.join(XDP_HOME, 'audit')).filter((f) => f.endsWith('.jsonl')).map((f) => fs.readFileSync(path.join(XDP_HOME, 'audit', f), 'utf8')).join('\n');
+  check('the audit log never contains the secret, and records the fill', !auditText.includes('wire-s3cret-Value9') && /"tool":"fill_credential"/.test(auditText), auditText.length);
 
   authed.close(); badAuth.close();
   ws.close();

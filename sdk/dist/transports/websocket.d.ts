@@ -8,8 +8,10 @@ export declare class WebSocketTransport extends BaseTransport {
     private messageIdCounter;
     private pendingRequests;
     private static readonly ACTION_MAP;
+    private authWaiter;
     private explicitToken?;
     private token;
+    private confirmActions;
     constructor(logger: Logger, host?: string, port?: number, timeoutMs?: number, token?: string);
     private static readBridgeToken;
     connect(): Promise<void>;

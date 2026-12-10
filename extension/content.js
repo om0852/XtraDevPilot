@@ -246,7 +246,7 @@ function findElementCss(selector, root = document) {
 
   // 3. Try exact ID lookup directly on document
   const cleanId = selector.replace(/^#/, '');
-  const byId = document.getElementById(cleanId);
+  const byId = (root.ownerDocument || root).getElementById ? (root.ownerDocument || root).getElementById(cleanId) : document.getElementById(cleanId);
   if (byId) return byId;
 
   // 4. Try attribute selectors for ID or name
@@ -298,6 +298,25 @@ function queryOpenShadowRoots(root, selector, depth = 0) {
     n = walker.nextNode();
   }
   return null;
+}
+
+// Fields filled by fill_credential (trust pack 6.2/6.5): their values never come back out.
+const filledSecrets = new WeakSet();
+const SECRET_MASK = '••••••••';
+const isFilledSecret = (el) => !!el && filledSecrets.has(el);
+let filledCount = 0;
+// outerHTML with any filled-secret field's value attribute replaced by dots (pages such as React
+// copy the value into the attribute). Works on a clone, never on the live page.
+function secretSafeHTML(node) {
+  if (!filledCount || !node) return node ? node.outerHTML : '';
+  const clone = node.isConnected ? node.cloneNode(true) : node;
+  const fix = (el) => {
+    if (el.hasAttribute && el.hasAttribute('value')) el.setAttribute('value', SECRET_MASK);
+    if (el.tagName === 'TEXTAREA') el.textContent = SECRET_MASK;
+  };
+  if (clone.matches && clone.matches('[data-xdp-secret]')) fix(clone);
+  clone.querySelectorAll('[data-xdp-secret]').forEach(fix);
+  return clone.outerHTML;
 }
 
 function setNativeValue(element, value) {
@@ -557,7 +576,7 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
     node: `${tag}${id}`,
     role,
     label: label || undefined,
-    value: element.value || undefined,
+    value: isFilledSecret(element) ? SECRET_MASK : (element.value || undefined),
     children: children.length > 0 ? children : undefined
   };
 }
@@ -1022,6 +1041,106 @@ async function simulateMouseAction(options = {}) {
 
 // Respond to IDE Bridge requests
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  // ---- fill_credential (trust pack 6.2, 6.5 items 8/11/12, 6.6 item 10, 6.7 item 6)
+  if (request.action === 'FILL_SECRET') {
+    try {
+      const origins = Array.isArray(request.origins) ? request.origins : [];
+      if (!origins.includes(location.origin)) throw new Error(`[CREDENTIAL_DENIED] this page (${location.origin}) is not allowed for this credential`);
+      const el = findElement(request.selector);
+      if (!el) throw new Error(`Element with selector '${request.selector}' not found.`);
+      const doc = el.ownerDocument;
+      const elOrigin = doc && doc.defaultView ? doc.defaultView.location.origin : null;
+      if (!origins.includes(elOrigin)) throw new Error('[CREDENTIAL_DENIED] the field is in a frame from another site');
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (!(tag === 'textarea' || (tag === 'input' && ['password', 'text', 'email', 'tel'].includes(type)))) throw new Error('[CREDENTIAL_DENIED] credentials can only go into a text, email, tel or password input or a textarea');
+      let form = null;
+      if (request.submit) {
+        form = el.form;
+        if (!form) throw new Error('[CREDENTIAL_DENIED] submit needs a form');
+        const base = doc.baseURI || doc.location.href;
+        const submitters = [...form.querySelectorAll('button:not([type]),button[type=submit],input[type=submit],input[type=image]')]
+          .concat(form.id ? [...doc.querySelectorAll(`button[form="${CSS.escape(form.id)}"],input[type=submit][form="${CSS.escape(form.id)}"],input[type=image][form="${CSS.escape(form.id)}"]`)] : []);
+        const actions = [form.getAttribute('action') || doc.location.href].concat(submitters.map((b) => b.getAttribute('formaction')).filter(Boolean));
+        const methods = [form.getAttribute('method') || 'get'].concat(submitters.map((b) => b.getAttribute('formmethod')).filter(Boolean));
+        if (methods.some((m) => String(m).toLowerCase() !== 'post')) throw new Error('[CREDENTIAL_DENIED] submit needs a POST form (a GET form would put the credential in the URL)');
+        for (const a of actions) {
+          let target;
+          try { target = new URL(a, base); } catch (e) { throw new Error('[CREDENTIAL_DENIED] the form action is not a valid URL'); }
+          const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(target.hostname);
+          if (target.origin !== elOrigin || (target.protocol !== 'https:' && !local)) throw new Error(`[CREDENTIAL_DENIED] the form posts to ${target.origin}, not to this site over HTTPS`);
+        }
+      }
+      el.focus();
+      setNativeValue(el, String(request.value || ''));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      filledSecrets.add(el);
+      filledCount++;
+      el.setAttribute('data-xdp-secret', '');
+      if (form) {
+        if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+      }
+      const field = `${tag}${el.id ? '#' + el.id : ''}${el.name ? `[name="${el.name}"]` : ''}`;
+      sendResponse({ result: { filled: true, field, masked: SECRET_MASK, submitted: !!form } });
+    } catch (e) {
+      sendResponse({ error: e.message });
+    }
+    return true;
+  }
+  // ---- screenshot masking (trust pack 6.5 item 5): opaque boxes over fields and PII text
+  if (request.action === 'PII_MASK') {
+    try {
+      document.querySelectorAll('[data-xdp-pii-mask]').forEach((n) => n.remove());
+      if (request.on) {
+        const core = self.XdpPiiCore;
+        const cfg = request.cfg && core ? { mode: 'mask', detectors: new Set(request.cfg.detectors || core.DEFAULT_DETECTORS), custom: core.compileCustom(request.cfg.custom || []), allowDomains: request.cfg.allowDomains || [] } : null;
+        const boxes = [];
+        const add = (rect, win) => {
+          if (!rect || rect.width < 1 || rect.height < 1) return;
+          let left = rect.left, top = rect.top;
+          // Add every frame's content offset up to the top document (nested same-origin frames).
+          for (let w = win; w && w !== window && w.frameElement; w = w.parent) {
+            const fe = w.frameElement, fr = fe.getBoundingClientRect(), cs = w.parent.getComputedStyle(fe);
+            left += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            top += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          }
+          // Document coordinates, so full-page captures are covered too.
+          boxes.push({ left: left + window.scrollX, top: top + window.scrollY, width: rect.width, height: rect.height });
+        };
+        const visit = (root, win) => {
+          root.querySelectorAll('input,textarea,select,[contenteditable=""],[contenteditable="true"]').forEach((el) => {
+            if (!request.fieldsOnly || isFilledSecret(el)) add(el.getBoundingClientRect(), win);
+          });
+          if (cfg && !request.fieldsOnly) {
+            const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+              if (!n.nodeValue || !n.nodeValue.trim()) continue;
+              if (core.total(core.scanText(n.nodeValue, cfg).counts)) {
+                const r = document.createRange(); r.selectNodeContents(n); add(r.getBoundingClientRect(), win);
+              }
+            }
+          }
+          root.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) visit(el.shadowRoot, win); });
+          root.querySelectorAll('iframe').forEach((f) => { try { if (f.contentDocument) visit(f.contentDocument, f.contentWindow); } catch (e) {} });
+        };
+        visit(document, window);
+        for (const b of boxes) {
+          const d = document.createElement('div');
+          d.setAttribute('data-xdp-pii-mask', '');
+          d.style.cssText = `position:absolute;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:#3f3f46;z-index:2147483647;pointer-events:none;border-radius:2px`;
+          document.documentElement.appendChild(d);
+        }
+        void getComputedStyle(document.documentElement).opacity; // force layout before the capture
+        sendResponse({ result: { masked: boxes.length } });
+      } else {
+        sendResponse({ result: { masked: 0 } });
+      }
+    } catch (e) {
+      sendResponse({ error: e.message });
+    }
+    return true;
+  }
   if (request && request.action && request.action !== 'PAGE_STATE') xdpAgentBusyUntil = Date.now() + 2000;
   // Paint the overlay cursor in the colour of whichever agent is acting in this tab.
   if (request && Object.prototype.hasOwnProperty.call(request, '_agent')) {
@@ -1232,7 +1351,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'GET_DOM') {
     try {
-      const html = document.documentElement.outerHTML;
+      const html = secretSafeHTML(document.documentElement);
       sendResponse({ result: html });
     } catch (e) {
       sendResponse({ error: e.message });
@@ -1275,7 +1394,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
       });
 
-      sendResponse({ result: clone.outerHTML });
+      sendResponse({ result: secretSafeHTML(clone) });
     } catch (e) {
       sendResponse({ error: e.message });
     }
@@ -1299,9 +1418,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           removeTags.forEach(tag => {
             clone.querySelectorAll(tag).forEach(item => item.remove());
           });
-          html = clone.outerHTML;
+          html = secretSafeHTML(clone);
         } else {
-          html = el.outerHTML;
+          html = secretSafeHTML(el);
         }
       } else {
         const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\n' : '<!DOCTYPE html>\n';
@@ -1311,9 +1430,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           removeTags.forEach(tag => {
             clone.querySelectorAll(tag).forEach(item => item.remove());
           });
-          html = doctype + clone.outerHTML;
+          html = doctype + secretSafeHTML(clone);
         } else {
-          html = doctype + document.documentElement.outerHTML;
+          html = doctype + secretSafeHTML(document.documentElement);
         }
       }
 
@@ -1627,7 +1746,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       clone.removeAttribute('style');
 
       const payload = {
-        html: clone.outerHTML,
+        html: secretSafeHTML(clone),
         originalClasses: typeof originalClasses === 'string' ? originalClasses : (originalClasses.baseVal || ''),
         computedStyles,
         inlineEvents
@@ -2610,12 +2729,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           actual = isAttached ? 'attached' : 'detached';
           break;
         case 'has_value':
+          if (isFilledSecret(el)) {
+            // No equality checks on a filled credential: they would let an agent guess it.
+            sendResponse({ error: '[CREDENTIAL_DENIED] has_value cannot be checked on a field filled from the vault' });
+            return true;
+          }
           actual = isAttached ? el.value : null;
           passed = isAttached && String(actual) === String(request.expected);
           break;
         case 'has_attribute':
           actual = isAttached ? el.getAttribute(request.expected) : null;
           passed = isAttached && actual !== null;
+          if (isFilledSecret(el) && actual !== null) actual = SECRET_MASK;
           break;
         default:
           sendResponse({ error: `Unsupported assertion condition: ${condition}` });
@@ -2673,7 +2798,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           } else if (e.type === 'change' || (e.type === 'input' && target.tagName.toLowerCase() === 'textarea')) {
             // Never store what is typed into a password field: the generated test
             // reads it from an environment variable instead.
-            const isSecret = (target.type || '').toLowerCase() === 'password';
+            const isSecret = (target.type || '').toLowerCase() === 'password' || isFilledSecret(target);
             window.__DEVPILOT_RECORDING__.events.push({
               type: 'type',
               selector,

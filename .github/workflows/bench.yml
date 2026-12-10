@@ -1,0 +1,74 @@
+name: Benchmarks
+
+# Live benchmark in a real (headless) Chrome with the extension loaded. Fails when a
+# tool gets slower or a page-reading result gets bigger than tests/live/bench-budgets.json.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'extension/**'
+      - 'mcp-server/**'
+      - 'src/**'
+      - 'tests/live/**'
+      - 'scripts/bench-check.mjs'
+      - '.github/workflows/bench.yml'
+  schedule:
+    - cron: '0 3 * * 1' # weekly, includes the public-site pages
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Isolated XtraDevPilot home (fresh pairing token, no license)
+        run: echo "XTRADEVPILOT_HOME=$RUNNER_TEMP/xdp-home" >> "$GITHUB_ENV"
+      # Branded Chrome no longer accepts --load-extension; Chrome for Testing does.
+      - name: Install Chrome for Testing
+        id: chrome
+        run: |
+          set -o pipefail
+          npx --yes @puppeteer/browsers@2 install chrome@stable --path "$RUNNER_TEMP/cft" | tee cft.txt
+          bin="$(tail -1 cft.txt | awk '{print $2}')"
+          test -x "$bin" || { echo "Chrome for Testing not found: '$bin'"; exit 1; }
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Start Chrome with the extension
+        run: |
+          "${{ steps.chrome.outputs.bin }}" --headless=new --no-sandbox --no-first-run --no-default-browser-check \
+            --disable-gpu --user-data-dir="$RUNNER_TEMP/profile" \
+            --disable-extensions-except="$PWD/extension" --load-extension="$PWD/extension" \
+            about:blank > "$RUNNER_TEMP/chrome.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/chrome.pid"
+          sleep 3
+          kill -0 "$(cat "$RUNNER_TEMP/chrome.pid")" || { echo "Chrome exited at start:"; cat "$RUNNER_TEMP/chrome.log"; exit 1; }
+          # The extension retries the bridge every 3 s; the benchmark starts the bridge next.
+      - name: Benchmark
+        env:
+          XDP_WAIT_BROWSER_MS: '60000'
+        # Local fixture pages only, except the weekly and manual runs, which add public sites
+        # (only the local pages have budgets; public sites are reported, never gated).
+        run: node tests/live/bench.mjs --iterations 10 --out "$RUNNER_TEMP/bench" ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && ' ' || '--no-public' }}
+      - name: Live policy and audit scenarios
+        env:
+          XDP_WAIT_BROWSER_MS: '60000'
+        run: node tests/live/policy.mjs
+      - name: Check budgets
+        run: node scripts/bench-check.mjs "$(ls "$RUNNER_TEMP"/bench/*-live.json | head -1)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-report
+          path: |
+            ${{ runner.temp }}/bench
+            ${{ runner.temp }}/chrome.log
+          if-no-files-found: warn

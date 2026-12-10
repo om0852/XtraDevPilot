@@ -1,6 +1,6 @@
 {
   "name": "xtradevpilot",
-  "version": "2.9.0",
+  "version": "2.12.0",
   "description": "Universal CLI & Autonomous Reverse Engineering Suite for Xtra DevPilot browser bridge",
   "type": "module",
   "main": "cli/index.js",
@@ -14,6 +14,7 @@
     "src",
     "mcp-server/index.js",
     "extension",
+    "examples/policies",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"
@@ -52,5 +53,8 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "xtradevpilot": {
+    "pricingUrl": "https://github.com/om0852/XtraDevPilot#pricing"
   }
 }

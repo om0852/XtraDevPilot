@@ -3,12 +3,12 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.12.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome_Extension-Manifest_V3-34d399.svg)](https://developer.chrome.com/docs/extensions/)
-[![Live Tools Verified](https://img.shields.io/badge/Tools_Verified-40%20Live-brightgreen.svg)](#-master-tools-catalog-40-live-verified-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP_Tools-60-brightgreen.svg)](#-master-tools-catalog-60-mcp-tools)
 [![Local First](https://img.shields.io/badge/Architecture-Local--First_ws%3A%2F%2F127.0.0.1%3A42819-orange.svg)](#%EF%B8%8F-system-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -18,7 +18,7 @@
 
 Traditional headless automation tools (Puppeteer, Selenium, raw Playwright) fail when dealing with modern authentication, Cloudflare bot challenges, CAPTCHAs, SSO sessions, and complex React/Vue state.
 
-**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 33 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
+**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 60 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
 
 ---
 
@@ -68,15 +68,17 @@ flowchart TD
 
 ---
 
-## 🧰 Master Tools Catalog (33 Live-Verified Tools)
+## 🧰 Master Tools Catalog (60 MCP Tools)
 
-All 33 tools have been verified with 100% pass rates against active Chrome sessions:
+The main tools by area (all 60 are listed by your MCP client):
 
 ### 1. 🗂️ Tabs & Window Management
 | Tool Name | Description | Key Arguments |
 | :--- | :--- | :--- |
 | `list_tabs` | Lists all open Chrome tabs with their unique IDs, titles, URLs, and active states. | _None_ |
 | `open_tab` | Opens a new browser tab in Chrome and navigates immediately to the URL. | `url` *(required)* |
+| `get_policy` | Shows the admin policy in force (each layer and the effective rules). | - |
+| `get_bridge_status` | Bridge health: versions, browsers, Stop state, edition, policy hash, audit status. | - |
 | `close_tab` | Closes tabs the agent is done with. Refuses a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless `force:true`. | `tabId` or `tabIds` |
 | `navigate` | Navigates the active or specified tab to a new URL, waiting for DOM readiness. | `url` *(required)*, `tabId` |
 | `get_tab_info` | Retrieves metadata (title, URL, dimensions, favicon, status) for a tab. | `tabId` |
@@ -144,9 +146,9 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 
 ---
 
-## 🤝 Multi-Agent Mode (parallel subagents), Enterprise
+## 🤝 Multi-Agent Mode (parallel subagents), Team and Enterprise
 
-> **Edition:** multi-agent mode needs an **XtraDevPilot Enterprise** license.
+> **Edition:** multi-agent mode needs an **XtraDevPilot Team or Enterprise** license.
 > - The license is a signed file, verified offline with no phone-home. Install it with `xtradevpilot license install <file>`, and check it with `xtradevpilot license status` or the `license_status` tool.
 > - **Multi-tab control** (`tabId`, `list_tabs`, `open_tab`, including `newWindow`) and **multi-browser control** (`list_browsers`, `switch_browser`, `browserId`) are in every edition.
 > - Without a license, all agents share one working tab, as in 2.8.
@@ -159,6 +161,95 @@ Several AI agents can drive different tabs of the same Chrome at the same time:
 - **Per-tab sessions:** real input and the DevTools session run per tab, so agents in different tabs no longer wait for each other. Up to 6 tabs keep a session open at once.
 - **Own window:** `open_tab` with `newWindow:true` gives an agent its own window. Chrome only delivers real input to visible tabs, so this is how canvas or drag-heavy agents run in parallel.
 - **Stop is global:** the Stop button halts every agent.
+
+## 🛡️ Admin Policy and Audit Log (every edition)
+
+Organizations can control what AI agents may do in the browser, and keep a record of what they did. It is free in every edition, works offline, and with no policy XtraDevPilot behaves exactly as before.
+
+**Where a policy comes from.** Every layer must allow an action; a layer can only add restrictions.
+- **Chrome managed policy** for the extension, pushed by IT (Google Admin, Intune, Group Policy). It is declared in `extension/managed_schema.json`, and the popup then shows "Managed by your organization".
+- **Machine file:** `%ProgramData%\XtraDevPilot\policy.json` on Windows, `/etc/xtradevpilot/policy.json` elsewhere.
+- **User file:** `~/.xtradevpilot/policy.json`, or the file named by `XTRADEVPILOT_POLICY_FILE`.
+
+Files are picked up within seconds; nothing needs a restart. Ready-made examples are in [`examples/policies/`](examples/policies):
+
+```jsonc
+// read-only.json: agents may open, read and navigate, but not click, type, run scripts or touch cookies
+{ "schemaVersion": 1, "tools": { "allowCategories": ["read", "navigate"] } }
+
+// corp-only-sites.json: only these sites; a blocked tab is shown as "[blocked by policy]"
+{ "schemaVersion": 1, "domains": { "allow": ["example.com", "*.example.com"], "block": ["admin.example.com"] } }
+
+// no-file-writes.json: nothing is written to disk (screenshots, HAR, page and source downloads)
+{ "schemaVersion": 1, "tools": { "denyCategories": ["file_write"] } }
+```
+
+**What a policy can contain:**
+- site allow and block lists;
+- tool and category rules: `read`, `navigate`, `input`, `script`, `network`, `cookies`, `file_write`, `admin`, `credential`;
+- `confirm.categories`: a person must approve these actions in a pop-up the web page cannot see or click, with no answer in 60 s counting as Deny;
+- a session time limit, and whether agents may resume after Stop;
+- folders that agents may read from or write to (`files.readRoots`, `files.writeRoots`);
+- the extension IDs the bridge accepts;
+- audit settings and a webhook (generic, Splunk HEC, Sentinel or Datadog);
+- a personal-data filter (`pii`) and vault credential rules (`credentials`), below.
+
+A refused action returns `POLICY_DENIED` with the rule that refused it, and agents can call `get_policy` to see the rules.
+
+**Audit log.** It is on by default and local only.
+- Every agent action is written to a hash-chained file in `~/.xtradevpilot/audit/`: tool, site, agent, the MCP client, whether it was allowed, the result and the duration. A changed or deleted line breaks the chain.
+- Typed text, scripts and file contents are never stored, only their length and a hash.
+- The extension keeps its own chain of the last 5000 actions. It syncs to the bridge, and you can download it from the popup with **Export audit log**.
+- An optional webhook sends the records to your own HTTPS endpoint, for example a SIEM.
+
+```bash
+xtradevpilot policy validate examples/policies/read-only.json   # exit 2 if invalid
+xtradevpilot policy show                                          # layers in force and the effective rules
+xtradevpilot audit tail -n 50                                     # newest records
+xtradevpilot audit verify                                         # exit 3 if any chain was tampered with
+```
+
+### Personal-data filter, vault credentials and SIEM (free in every edition)
+
+**Personal-data filter (`pii`).** Masks or blocks personal data before any tool result, error, audit record or written file leaves the bridge. Built-in detectors: email, phone, payment card (Luhn), Aadhaar (Verhoeff), PAN, US SSN, IBAN (mod-97), JWTs and API keys; IPv4 is opt-in, and you can add your own patterns. Screenshots get opaque boxes over fields and personal data.
+
+```jsonc
+{ "schemaVersion": 1, "pii": { "mode": "mask", "detectors": ["email", "phone", "card"], "allowDomains": ["example.com"], "screenshots": "mask" } }
+```
+
+`mask` replaces each match with `[PII:<type>]`; `block` refuses the result with `PII_BLOCKED`. The audit log records how many items were masked, never the values.
+
+**Vault credentials (`fill_credential`).** Agents can log in without ever seeing a password. The bridge reads the secret from your own vault CLI at fill time: 1Password (`op://vault/item/field`), Bitwarden (`bw://item/password`, needs `BW_SESSION`), Azure Key Vault (`akv://vault/secret`) or an environment variable (`env://NAME`). A fill only happens where the policy allows that secret on that exact origin:
+
+```jsonc
+{ "schemaVersion": 1, "credentials": { "allow": [{ "ref": "op://Engineering/staging-admin/password", "origins": ["https://staging.example.com"] }] } }
+```
+
+After a fill, the field reads back as dots, scripts are disabled on that page until it navigates, and the secret is scrubbed from every result and log. `xtradevpilot vault test <ref>` checks a ref resolves on this machine without printing it (exit 0 ok, 1 unavailable, 2 denied).
+
+**SIEM formats.** The audit webhook speaks `generic`, `splunk-hec`, `sentinel` (Azure Monitor Logs Ingestion: a DCE URL plus `sentinel.dcrImmutableId` and `sentinel.streamName`) and `datadog` (`datadog.site`). The token comes from `authEnv` or `authFile` (re-read before each send, so rotating it needs no restart).
+
+```jsonc
+{ "schemaVersion": 1, "audit": { "webhook": { "url": "https://splunk.example.com:8088/services/collector/event", "format": "splunk-hec", "authEnv": "SPLUNK_HEC_TOKEN" } } }
+```
+
+**Microsoft Edge.** The extension runs in Edge as is, and the fleet kit (`deploy/`) writes Chrome and Edge policies (`--browser chrome|edge|both`).
+
+## 💳 Pricing
+
+| | Community | Team | Enterprise |
+|---|---|---|---|
+| Price | free (MIT) | $10 per user / month, or $100 per year | $30 per user / month, or $300 per year (5 seats minimum) |
+| 60 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
+| Admin policy, audit log, confirmations, Stop, Do not disturb | ✓ | ✓ | ✓ |
+| Multi-agent mode (parallel subagents, tab leases) | - | ✓ | ✓ |
+| `audit export` (CSV / JSONL with manifest), `policy apply` | - | ✓ | ✓ |
+| Fleet kit for IT (`deploy/`), security whitepaper, data-handling statement, SBOM | - | - | ✓ |
+| Support | GitHub issues | email | priority email (reply within 2 business days) |
+
+**Buying.** Licenses are sold by *XtraDevPilot by Om Salunke* through Lemon Squeezy, which acts as merchant of record and handles payment, tax and invoices. Checkout links are on the website. Your license file arrives by email within one working day.
+
+**Installing a license.** Run `xtradevpilot license install <file>`, or add `--machine` from an elevated shell to cover every user of a machine. Licenses are verified offline: there is no account and no phone-home.
 
 ## 💻 DevPilot Universal CLI (`xtradevpilot`)
 
@@ -481,7 +572,7 @@ xtradevpilot/
 │   ├── popup.js               # Cockpit action handlers
 │   └── icons/                 # Brand assets
 ├── mcp-server/                # MCP Server Bridge (Node.js)
-│   ├── index.js               # 33 live-verified MCP tool handlers
+│   ├── index.js               # the 60 MCP tool handlers
 │   └── package.json           # Dual bin aliases: xtradevpilot-mcp, xtra-devpilot
 ├── sdk/                       # TypeScript / Node.js Automation SDK
 │   ├── src/                   # Typed client implementation

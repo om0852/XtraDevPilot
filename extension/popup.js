@@ -116,6 +116,12 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => {
       void chrome.runtime.lastError;
       render(state);
+      const ps = document.getElementById('policyState');
+      if (ps && state && state.policy) {
+        ps.textContent = state.policy.error ? 'policy error' : state.policy.managed ? 'Managed by your organization' : state.policy.layers ? 'Policy on' : '';
+        if (state.policy.error) ps.title = state.policy.error;
+      }
+      if (label && state && state.stopped && state.agentCanResume === false) label.title = 'Your organization requires you to resume automation here.';
       const dnd = document.getElementById('dndToggle');
       const lbl = document.getElementById('dndState');
       if (dnd && state && typeof state.doNotDisturb === 'boolean') {
@@ -317,4 +323,23 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('manageExtensionBtn').addEventListener('click', () => {
     chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
   });
+
+  // Audit export: saved from the popup page itself, so no downloads permission is needed.
+  const exportAuditBtn = document.getElementById('exportAuditBtn');
+  if (exportAuditBtn) {
+    exportAuditBtn.addEventListener('click', () => {
+      chrome.runtime.sendMessage({ type: 'XDP_EXPORT_AUDIT' }, (res) => {
+        void chrome.runtime.lastError;
+        if (!res || res.error || !res.jsonl) { showToast(res && res.error ? 'Export failed: ' + res.error : 'No audit records yet'); return; }
+        const blob = new Blob([res.jsonl], { type: 'application/x-ndjson' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `xtradevpilot-audit-${new Date().toISOString().slice(0, 10)}.jsonl`;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        showToast(`Exported ${res.lastSeq} audit records`);
+      });
+    });
+  }
 });

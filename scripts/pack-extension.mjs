@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Build the downloadable extension zip from the current extension/ folder, so the
 // "Download extension" links never serve a stale build again.
-//   node scripts/pack-extension.mjs   -> xtradevpilot-extension.zip + website/public copy
+//   node scripts/pack-extension.mjs           -> xtradevpilot-extension.zip + website/public copy
+//   node scripts/pack-extension.mjs --store   -> xtradevpilot-store.zip (manifest without "key"; the store assigns the ID)
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
@@ -44,7 +45,7 @@ function buildZip(files) {
   // Fixed DOS timestamp (1980-01-01) so the same sources give the same zip.
   const DOS_TIME = 0, DOS_DATE = (0 << 9) | (1 << 5) | 1;
   for (const f of files) {
-    const data = fs.readFileSync(f.abs);
+    const data = f.data || fs.readFileSync(f.abs);
     const comp = zlib.deflateRawSync(data, { level: 9 });
     const name = Buffer.from(f.name, 'utf8');
     const crc = crc32(data);
@@ -67,9 +68,16 @@ function buildZip(files) {
   return Buffer.concat([...locals, central, end]);
 }
 
-const files = listFiles(SRC);
+const STORE = process.argv.includes('--store');
+const files = listFiles(SRC).filter((f) => !/\.map$/.test(f.name));
+if (STORE) {
+  const m = files.find((f) => f.name === 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(m.abs, 'utf8'));
+  delete manifest.key;
+  m.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+}
 const zip = buildZip(files);
-for (const out of OUTS) {
+for (const out of STORE ? [path.join(ROOT, 'xtradevpilot-store.zip')] : OUTS) {
   if (!fs.existsSync(path.dirname(out))) continue;
   fs.writeFileSync(out, zip);
   console.log(`Wrote ${path.relative(ROOT, out)} (${files.length} files, ${(zip.length / 1024).toFixed(1)} KB)`);

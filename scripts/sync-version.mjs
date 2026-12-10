@@ -35,6 +35,7 @@ export const TARGETS = [
   ['extension/manifest.json', jsonVersion],
   ['sdk/package.json', jsonVersion],
   ['README.md', (s) => s.replace(/(badge\/version-)[0-9][^-]*(-blue)/, `$1${version}$2`)],
+  ['deploy/windows/install.ps1', (s) => s.replace(/(\$Version = ')[^']+(')/, `$1${version}$2`)],
   ['cli/index.js', (s) => s.replace(/(pkg\.version \|\| ')[^']+(')/, `$1${version}$2`).replace(/(console\.log\(')\d+\.\d+\.\d+[^']*('\);)/, `$1${version}$2`)]
 ];
 

@@ -1,0 +1,42 @@
+name: Release assets
+
+# On a version tag (v2.11.0 ...): test, build the extension zip and CycloneDX SBOMs, and attach
+# them to the GitHub release (Phase 2 design 6.7, 6.8 M10, 6.9 item 9). npm publishing stays a
+# manual step by the owner.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Tag matches package.json
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
+      - run: npm ci --ignore-scripts
+      - run: npm run version:check
+      - run: npm test
+      - run: npm run pack:extension
+      - name: SBOM (package)
+        run: npx --yes @cyclonedx/cyclonedx-npm@1.19.3 --omit dev --output-file sbom.cdx.json
+      - name: SBOM (SDK)
+        run: |
+          npm ci --ignore-scripts
+          npx --yes @cyclonedx/cyclonedx-npm@1.19.3 --omit dev --output-file ../sbom-sdk.cdx.json
+        working-directory: sdk
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+          gh release upload "$GITHUB_REF_NAME" sbom.cdx.json sbom-sdk.cdx.json xtradevpilot-extension.zip --clobber

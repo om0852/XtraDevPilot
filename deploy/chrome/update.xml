@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!-- Self-hosted update manifest: host it at __UPDATE_URL__ and the packed extension at __CRX_URL__. -->
+<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
+  <app appid='__EXTENSION_ID__'>
+    <updatecheck codebase='__CRX_URL__' version='__VERSION__' />
+  </app>
+</gupdate>

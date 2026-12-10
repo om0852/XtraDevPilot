@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "domains": { "allow": ["example.com", "*.example.com"] },
+  "tools": { "denyCategories": ["file_write"] },
+  "confirm": { "categories": ["script"] },
+  "audit": { "enabled": true, "retentionDays": 90 },
+  "userLabel": "${user}"
+}

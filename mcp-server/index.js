@@ -23,11 +23,18 @@ import { resolveWithin } from '../src/util/safe-path.js';
 import { saveSources } from '../src/io/files.js';
 import { loadLicense, hasFeature } from '../src/license/index.js';
 import { redactHarHeaders } from '../src/redact/index.js';
+import { createRequire } from 'node:module';
+import * as policy from '../src/policy/index.js';
+import { createAuditLog } from '../src/audit/index.js';
+import { createWebhookForwarder } from '../src/audit/webhook.js';
+import { redactArgs } from '../src/redact/index.js';
+import * as vault from '../src/vault/index.js';
+const PII = createRequire(import.meta.url)('../extension/pii-core.js');
 
-// Agent-supplied paths: no roots configured yet (Phase 1 adds policy roots), so only the
-// built-in deny list applies (bridge token/policy, ~/.ssh, machine policy folder).
-const readPath = (p) => resolveWithin(undefined, p, { mode: 'read' });
-const writePath = (p) => resolveWithin(undefined, p, { mode: 'write' });
+// Agent-supplied paths: the built-in deny list (bridge token/policy, ~/.ssh, machine policy
+// folder) plus every policy layer's files.readRoots / files.writeRoots (design 6.2, A.5).
+const readPath = (p) => policy.checkPath(p, 'read');
+const writePath = (p) => policy.checkPath(p, 'write');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -119,7 +126,7 @@ function classifyOrigin(origin) {
 }
 
 // Fields of a relayed client command that must never be forwarded to the browser.
-const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent']);
+const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent', '_client', '_srcPaths', '_confirmedCategories']);
 
 // Multi-agent mode: every command reaching the extension carries an agent key, so each
 // agent gets its own working tab and tab leases. One key per MCP server process (one
@@ -149,7 +156,7 @@ function editionOf(st) {
   return st && st.valid ? st.tier : 'community';
 }
 let warnedAgentIdUnlicensed = false;
-const MULTI_AGENT_LICENSE_MSG = '[LICENSE_REQUIRED] Multi-agent mode (agentId, tab leases, claim_tab / release_tab / list_tab_leases) is part of XtraDevPilot Enterprise. Multi-tab and multi-browser control work in every edition. See `xtradevpilot license status`.';
+const MULTI_AGENT_LICENSE_MSG = '[LICENSE_REQUIRED] Multi-agent mode (agentId, tab leases, claim_tab / release_tab / list_tab_leases) is part of XtraDevPilot Team and Enterprise. Multi-tab and multi-browser control work in every edition. See `xtradevpilot license status`.';
 function cleanAgentId(v, max = 64) {
   return String(v).replace(/[^A-Za-z0-9_.:@/-]/g, '_').slice(0, max);
 }
@@ -275,20 +282,41 @@ async function startWebSocketServer(retryCount = 0) {
           if (data.type === 'AUTH' && ws.clientName === undefined && typeof data.clientName === 'string') ws.clientName = data.clientName.slice(0, 80);
 
           if (data.type === 'AUTH') {
-            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, edition: editionOf(licenseStatus()), multiAgent: multiAgentEnabled() }));
+            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, edition: editionOf(licenseStatus()), multiAgent: multiAgentEnabled(),
+              ...(tokenAuthed ? { policy: { layers: policy.layerDocs() }, confirmActions: policy.confirmActions() } : {}) }));
             if (!tokenAuthed) ws.close(4401, 'unauthorized');
             return;
           }
 
           if (data.role === 'extension') {
-            const claimedId = data.meta && data.meta.extensionId;
-            if (!(extensionOrigin || tokenAuthed) || (claimedId && !extensionIdAllowed(String(claimedId)))) {
+            const reportedId = data.meta && data.meta.extensionId ? String(data.meta.extensionId) : null;
+            // The id Chrome put in the Origin header cannot be forged by a page or another
+            // extension; a reported id must agree with it (review 2026-12-10 #1).
+            const originMatch = /^chrome-extension:\/\/([a-p]{32})$/.exec(req.headers.origin || '');
+            const originId = originMatch ? originMatch[1] : null;
+            const claimedId = originId || reportedId;
+            const idMismatch = !!(originId && reportedId && originId !== reportedId);
+            const nodePol = policy.loadNodePolicy();
+            const pinned = nodePol.layers.some((l) => Array.isArray(l.bridge.extensionIdPin) && l.bridge.extensionIdPin.length);
+            const pinOk = !pinned || (claimedId && policy.core.pinAllows(nodePol.layers, String(claimedId)));
+            if (!(extensionOrigin || tokenAuthed) || idMismatch || (claimedId && !extensionIdAllowed(String(claimedId))) || !pinOk) {
               console.error('[DevPilot Bridge] Rejected unauthenticated or unpinned browser registration.');
               ws.close(4401, 'unauthorized');
               return;
             }
-            isExtensionSocket = true;
             const sessionId = data.sessionId;
+            // session.allowMultiBrowser:false - one browser only; the same browser may reconnect.
+            if (!policy.core.sessionSettings(policy.layersFor(undefined).layers).allowMultiBrowser
+                && [...browserSessions.values()].some((b) => b.ws !== ws && b.ws.readyState === 1 && b.sessionId !== sessionId)) {
+              try { ws.send(JSON.stringify({ type: 'HELLO_REJECTED', code: 'POLICY_DENIED', reason: 'session.allowMultiBrowser is false and another browser is connected' })); } catch (e) {}
+              ws.close(4403, 'policy');
+              return;
+            }
+            isExtensionSocket = true;
+            if (sessionId && data.managedPolicy !== undefined) {
+              const m = policy.setManagedPolicy(sessionId, data.managedPolicy);
+              if (!m.ok) console.error(`[DevPilot Bridge] Browser managed policy is invalid: ${m.error}`);
+            }
             let browserId = ws.browserId;
             if (!browserId && sessionId && sessionToBrowserId.has(sessionId)) {
               browserId = sessionToBrowserId.get(sessionId);
@@ -305,6 +333,7 @@ async function startWebSocketServer(retryCount = 0) {
               try { existing.ws.close(); } catch (e) {}
             }
 
+            ws.verifiedExtensionId = claimedId || null;
             browserSessions.set(ws.browserId, {
               id: ws.browserId,
               sessionId,
@@ -326,11 +355,49 @@ async function startWebSocketServer(retryCount = 0) {
             if ((Number(data.protocol) || 1) < PROTOCOL_VERSION) {
               console.error(`[DevPilot Bridge] Browser #${ws.browserId} runs an older extension (protocol ${data.protocol || 1}); reload the extension to update it.`);
             }
-            try { ws.send(JSON.stringify({ type: 'HELLO_ACK', protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION })); } catch (e) {}
+            const helloLog = ensureAudit();
+            if (helloLog && sessionId) {
+              try { helloLog.append({ event: 'ext_session', installSessionId: sessionId, browserId: ws.browserId, extensionId: claimedId || null, extVersion: data.extVersion || null }); } catch (e) {}
+            }
+            try { ws.send(JSON.stringify({ type: 'HELLO_ACK', protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, nodeLayers: policy.layerDocs({ includeManaged: false }),
+              auditEnabled: currentAuditSettings().enabled, lastAckedSeq: helloLog && sessionId ? helloLog.lastAckedSeq(sessionId) : null })); } catch (e) {}
             console.error(`[DevPilot Bridge] Browser #${ws.browserId} connected on port ${WSS_PORT}. Total active browsers: ${browserSessions.size}`);
             return;
           }
           
+          if (data.type === 'AUDIT' && tokenAuthed && !isExtensionSocket && ws.clientName === 'xtradevpilot-mcp(client-mode)' && data.event && typeof data.event === 'object') {
+            const log = ensureAudit();
+            const ev = data.event;
+            // Chain-maintenance records are the bridge's own; a client can't write them (review #5).
+            if (log && !(typeof ev.event === 'string' && AUDIT_RESERVED_EVENTS.has(ev.event))) {
+              const { ts, policyHash, seq, prev, v, src, host, osUser, ...rest } = ev;
+              try { log.append({ ...rest, relayedBy: ws.clientName, clientTs: typeof ts === 'string' ? ts.slice(0, 40) : undefined, policyHash: policy.policyHashFor(undefined) }); } catch (e) {}
+            }
+            return;
+          }
+
+          if (data.type === 'AUDIT_SYNC' && isExtensionSocket && ws.browserId && Array.isArray(data.lines)) {
+            const sess = browserSessions.get(ws.browserId);
+            const log = ensureAudit();
+            if (sess && sess.sessionId && log) {
+              try {
+                const r = log.appendExtensionLines(sess.sessionId, data.lines.slice(0, 200));
+                ws.send(JSON.stringify({ type: 'AUDIT_ACK', lastAckedSeq: r.lastAckedSeq }));
+              } catch (e) { console.error(`[DevPilot Bridge] extension audit sync failed: ${e.message}`); }
+            }
+            return;
+          }
+
+          if (data.type === 'POLICY_MANAGED' && isExtensionSocket && ws.browserId) {
+            const sess = browserSessions.get(ws.browserId);
+            if (sess && sess.sessionId) {
+              const m = policy.setManagedPolicy(sess.sessionId, data.managedPolicy);
+              if (!m.ok) console.error(`[DevPilot Bridge] Browser managed policy is invalid: ${m.error}`);
+              broadcastPolicy(true);
+            }
+            return;
+          }
+
           if (data.type === 'PING') {
             if (ws.browserId && browserSessions.has(ws.browserId)) {
               browserSessions.get(ws.browserId).lastSeen = Date.now();
@@ -343,6 +410,7 @@ async function startWebSocketServer(retryCount = 0) {
             // Only the browser the command went to may answer it; otherwise any
             // client could resolve guessable ids with fake page content.
             if (pending.socket !== ws) return;
+            if (data.meta && data.meta.tabUrl && pending.ctx) pending.ctx.tabUrl = data.meta.tabUrl;
             if (data.error) {
               pending.reject(new Error(data.error));
             } else {
@@ -361,6 +429,9 @@ async function startWebSocketServer(retryCount = 0) {
               refuse(data.id, 'browser sockets cannot issue commands.');
               return;
             }
+            const relayT0 = Date.now();
+            const relayCtx = { relay: true };
+            const relayAudit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null, pii: null, scrubbed: 0 };
             try {
               let result;
               // The relaying client's own agent key is namespaced under this socket's
@@ -374,7 +445,14 @@ async function startWebSocketServer(retryCount = 0) {
               const wsAgent = /^mcp-\d+(:[A-Za-z0-9_.:@/-]{1,64})?$/.test(relayed)
                 ? relayed
                 : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
-              if (data.action === 'LIST_BROWSERS') {
+              const relayManagedKey = managedKeyFor(data.browserId);
+              try { broadcastPolicy(); } catch (e) {}
+              try { await relayPolicyGate(data, relayManagedKey, ws.clientName === 'xtradevpilot-mcp(client-mode)'); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
+              if (data.action === 'GET_POLICY') {
+                result = policyReport();
+              } else if (data.action === 'GET_BRIDGE_STATUS') {
+                result = await bridgeStatus();
+              } else if (data.action === 'LIST_BROWSERS') {
                 result = await listBrowsers();
               } else if (data.action === 'SWITCH_BROWSER') {
                 const targetId = parseInt(data.browserId, 10);
@@ -389,14 +467,38 @@ async function startWebSocketServer(retryCount = 0) {
                 // bogus subAction and leaked the pairing token to the extension).
                 const payload = {};
                 for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
+                // A client-mode server confirmed its composite call with the user already (review #9).
+                if (ws.clientName === 'xtradevpilot-mcp(client-mode)' && Array.isArray(data._confirmedCategories)) payload._confirmedCategories = data._confirmedCategories.map(String).slice(0, 10);
                 if (multiAgentEnabled()) payload._agent = wsAgent;
-                result = await askExtension(data.action, payload);
+                result = await callContext.run(relayCtx, () => askExtension(data.action, payload));
+              }
+              {
+                const relayTool = policy.core.ACTION_TOOL[data.action];
+                const cfg = PII_EXEMPT_TOOLS.has(relayTool) ? null : piiConfig(['LIST_TABS', 'LIST_BROWSERS'].includes(data.action) ? 'all' : relayManagedKey);
+                if (!PII_EXEMPT_TOOLS.has(relayTool) || vault.hasSecrets()) {
+                  try { const o = outboundValue(result, cfg); result = o.value; relayAudit.pii = o.pii; relayAudit.scrubbed = o.scrubbed; }
+                  catch (e) { relayAudit.decision = 'deny'; if (e.piiCounts) relayAudit.pii = e.piiCounts; throw e; }
+                }
               }
               ws.send(JSON.stringify({ id: data.id, result }));
             } catch (err) {
               const { code } = classifyError(err.message);
-              const msg = /^\[[A-Z_]+\]/.test(err.message) ? err.message : `[${code}] ${err.message}`;
+              const safeMsg = outboundText(err.message, piiConfig(managedKeyFor(data.browserId)));
+              const msg = /^\[[A-Z_]+\]/.test(safeMsg) ? safeMsg : `[${code}] ${safeMsg}`;
+              relayAudit.outcome = 'error'; relayAudit.errorCode = code;
+              if (code === 'CREDENTIAL_DENIED' || code === 'PII_BLOCKED') relayAudit.decision = 'deny';
               ws.send(JSON.stringify({ id: data.id, error: msg, errorCode: code }));
+            } finally {
+              const fromClientMode = ws.clientName === 'xtradevpilot-mcp(client-mode)';
+              const tool = policy.core.ACTION_TOOL[data.action] || null;
+              const relayedClient = fromClientMode && data._client && typeof data._client === 'object'
+                ? { via: 'mcp', name: String(data._client.name || 'unknown').slice(0, 80), version: data._client.version ? String(data._client.version).slice(0, 40) : null }
+                : { via: 'ws', name: ws.clientName || 'unknown' };
+              auditCall({ client: relayedClient, relayedBy: fromClientMode ? ws.clientName : undefined, browserId: data.browserId ?? currentBrowserId ?? null,
+                agent: typeof data._agent === 'string' ? data._agent : null, tool: tool === policy.core.INTERNAL ? null : tool, action: data.action,
+                args: Object.fromEntries(Object.entries(data).filter(([k]) => !RELAY_STRIP.has(k))), decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
+                durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId),
+                extra: { ...(relayAudit.pii && PII.total(relayAudit.pii) ? { pii: relayAudit.pii } : {}), ...(relayAudit.scrubbed ? { scrubbed: relayAudit.scrubbed } : {}) } });
             }
             return;
           }
@@ -476,6 +578,7 @@ function probeBridge(port, timeoutMs = 1500) {
       let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
       if (msg.type === 'AUTH_RESULT') {
         clearTimeout(timer);
+        if (msg.ok && msg.policy && Array.isArray(msg.policy.layers)) applyRemoteManaged(msg.policy.layers);
         if (msg.ok) finish(sock);
         else { try { sock.close(); } catch (e) {} finish(null); }
       }
@@ -485,6 +588,16 @@ function probeBridge(port, timeoutMs = 1500) {
   });
 }
 
+// Client mode decides Node-side calls itself, so it keeps the primary's managed layers.
+function applyRemoteManaged(layers) {
+  const seen = new Set();
+  for (const l of layers || []) {
+    const m = /^managed:(.+)$/.exec(l.source || '');
+    if (m) { seen.add(m[1]); policy.setManagedPolicy(m[1], l.doc); }
+  }
+  for (const d of policy.managedLayerDocs()) { const k = d.source.slice('managed:'.length); if (!seen.has(k)) policy.clearManagedPolicy(k); }
+}
+
 function enterClientMode(sock) {
   clientModeSocket = sock;
   console.error(`[DevPilot Bridge] Another xtradevpilot bridge already owns port ${WSS_PORT}; running in client mode and relaying through it.`);
@@ -492,6 +605,7 @@ function enterClientMode(sock) {
   sock.removeAllListeners('close');
   sock.on('message', (raw) => {
     let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+    if (msg.type === 'POLICY_LAYERS' && Array.isArray(msg.layers)) { applyRemoteManaged(msg.layers); return; }
     if (msg.id == null || !clientPending.has(msg.id)) return;
     const p = clientPending.get(msg.id);
     clientPending.delete(msg.id);
@@ -524,6 +638,247 @@ if (!process.env.XTRADEVPILOT_NO_BRIDGE) startWebSocketServer();
 // Per-call browser targeting: a tool call's browserId applies to that call only
 // (it used to switch the default browser for every later call).
 const callContext = new AsyncLocalStorage();
+
+// ------------------------------------------------------------------ policy (Phase 1)
+// The managed layer that applies to a command: the target browser's (A.7 #6).
+function managedKeyFor(browserId) {
+  const id = browserId !== undefined && browserId !== null ? parseInt(browserId, 10) : currentBrowserId;
+  const s = browserSessions.get(id);
+  return s && s.sessionId ? s.sessionId : undefined;
+}
+
+// Disk exports: the caller's level, but never below the policy's (or 'mask' by default, 6.2).
+const LEVEL_RANK = { off: 0, mask: 1, drop: 2 };
+function exportRedaction(requested) {
+  const layers = policy.layersFor(undefined).layers;
+  let best = requested || 'mask';
+  for (const kind of ['authHeaders', 'cookies']) {
+    const lv = policy.core.redactionLevel(layers, kind, { explicitOnly: true });
+    if (LEVEL_RANK[lv] > LEVEL_RANK[best]) best = lv;
+  }
+  return best;
+}
+
+// ------------------------------------------------------------------ trust pack: outbound filter
+// PII masking (policy pii) and secret scrubbing (always, once a secret was filled) for every
+// result, error, audit text and written file (design 2026-12-10-enterprise-trust-pack 6.5/6.6).
+function piiConfig(managedKey) {
+  try { return PII.compilePii(managedKey === 'all' ? policy.layersFor(undefined).layers : policy.layersFor(managedKey).layers); } catch (e) { return null; }
+}
+const PII_EXEMPT_TOOLS = new Set(['get_policy', 'get_bridge_status', 'license_status', 'list_tab_leases', 'resume_automation', 'capture_screenshot']);
+function piiBlocked(counts) {
+  const types = Object.keys(counts);
+  const e = new Error(`[PII_BLOCKED] ${PII.total(counts)} item(s) of personal data (${types.join(', ')}) in the result; policy pii.mode is block.`);
+  e.piiCounts = counts;
+  return e;
+}
+/** Filter a result value. Returns {value, pii, scrubbed}; throws PII_BLOCKED in block mode. */
+function outboundValue(value, cfg) {
+  const s = vault.scrubValue(value);
+  if (!cfg) return { value: s.value, pii: {}, scrubbed: s.count };
+  const r = PII.scanValue(s.value, cfg);
+  if (cfg.mode === 'block' && PII.total(r.counts)) throw piiBlocked(r.counts);
+  return { value: cfg.mode === 'block' ? s.value : r.value, pii: r.counts, scrubbed: s.count };
+}
+/** Filter text that must never throw (errors, audit rules): block mode withholds it. */
+function outboundText(text, cfg) {
+  const s = vault.scrub(String(text));
+  if (!cfg) return s.text;
+  const r = PII.scanText(s.text, cfg);
+  if (cfg.mode === 'block' && PII.total(r.counts)) return '[PII_BLOCKED] error text withheld';
+  return r.text;
+}
+/** File content written by a tool: masked, scrubbed; block mode refuses file tools outright. */
+function fileText(text, cfg) {
+  const s = vault.scrub(String(text));
+  if (!cfg) return s.text;
+  return PII.scanText(s.text, cfg).text;
+}
+function refuseFileToolsUnderBlock(cfg, tool) {
+  if (cfg && cfg.mode === 'block') throw new Error(`[PII_BLOCKED] ${tool} writes raw page data to disk, which the policy blocks (pii.mode block).`);
+}
+function addCounts(into, from) { for (const [k, v] of Object.entries(from || {})) into[k] = (into[k] || 0) + v; return into; }
+
+function policyError(d, tool) {
+  return new Error(`[${d.code || 'POLICY_DENIED'}] ${d.rule || 'blocked by policy'}: ${tool}`);
+}
+
+// Gate for raw WS commands (14.3, 14.10 R1/R8). With no policy at all, behaviour stays as in 2.9.
+async function relayPolicyGate(data, managedKey, fromClientMode = false) {
+  const tool = policy.core.ACTION_TOOL[data.action];
+  if (data.action === 'FILL_SECRET') {
+    // Only a client-mode xtradevpilot server may relay a secret fill (6.6 item 8).
+    if (!fromClientMode) throw new Error('[CREDENTIAL_DENIED] FILL_SECRET can only come from an xtradevpilot MCP server.');
+    const tab = await askExtension('GET_TAB_INFO', { tabId: data.tabId, browserId: data.browserId });
+    let origin = null; try { origin = new URL(tab.url).origin; } catch (e) {}
+    if (tab.pendingUrl) {
+      let pend = null; try { pend = new URL(tab.pendingUrl).origin; } catch (e) {}
+      if (pend !== origin) throw new Error('[CREDENTIAL_DENIED] the tab is navigating to another site');
+    }
+    const c = policy.core.credentialAllowed(policy.layersFor(managedKey).layers, data.ref, origin);
+    if (!c.allow) throw new Error(`[CREDENTIAL_DENIED] ${c.rule}`);
+    const td = policy.decideTool({ tool: 'fill_credential', args: { ref: data.ref }, managedKey, urls: origin ? [origin] : [] });
+    if (!td.allow) throw new Error(`[${td.code || 'POLICY_DENIED'}] ${td.rule}: fill_credential`);
+    if (typeof data.value === 'string') vault.registerSecret(data.value);
+    return;
+  }
+  const strict = policy.hasPolicy();
+  if (tool === policy.core.INTERNAL) {
+    // A client-mode server asks the primary's browser to confirm its Node-side work (R2).
+    if (data.action === 'CONFIRM_REQUEST' && fromClientMode) return;
+    if (strict || data.action === 'CONFIRM_REQUEST') throw new Error(`[UNKNOWN_ACTION] ${data.action} is internal and cannot be sent by a client.`);
+    return;
+  }
+  if (!tool) {
+    if (strict) throw new Error(`[UNKNOWN_ACTION] Unknown action ${data.action}.`);
+    return;
+  }
+  const d = policy.decideTool({ tool, args: data, managedKey });
+  if (!d.allow) throw policyError(d, tool);
+  if ((data.action === 'UPLOAD_FILE' || data.action === 'DROP_FILES') && policy.readRootsSet(managedKey)) {
+    const paths = Array.isArray(data._srcPaths) ? data._srcPaths : [];
+    if (!paths.length) throw new Error('[POLICY_DENIED] files.readRoots: source path not declared (_srcPaths) for an upload from a client.');
+    for (const sp of paths) policy.checkPath(String(sp), 'read', { managedKey });
+  }
+}
+
+function policyReport() {
+  const node = policy.loadNodePolicy();
+  const effective = { node: policy.core.effective(node.layers) };
+  for (const [id, s] of browserSessions) if (s.sessionId) effective[String(id)] = policy.effectiveFor(s.sessionId);
+  return {
+    layers: policy.layerDocs(),
+    hash: node.hash,
+    errors: node.errors.map((e) => e.error),
+    files: policy.policyFiles(),
+    effective
+  };
+}
+
+async function bridgeStatus() {
+  const lic = licenseStatus();
+  const browsers = await Promise.all([...browserSessions.values()].filter((s) => s.ws.readyState === 1).map(async (s) => {
+    let stopped = null;
+    try {
+      const st = await Promise.race([askExtension('GET_AUTOMATION_STATE', { browserId: s.id }), new Promise((r) => setTimeout(() => r(null), 1500))]);
+      if (st && typeof st.stopped === 'boolean') stopped = st.stopped;
+    } catch (e) {}
+    return { browserId: s.id, extensionId: (s.meta && s.meta.extensionId) || null, extVersion: s.extVersion, protocol: s.protocol, stopped, policyHash: policy.policyHashFor(s.sessionId) };
+  }));
+  return {
+    serverVersion: PKG_VERSION,
+    protocol: PROTOCOL_VERSION,
+    edition: editionOf(lic),
+    licenseExpiresAt: lic && lic.expiresAt ? lic.expiresAt : null,
+    policyHash: policy.loadNodePolicy().hash,
+    browsers,
+    stopped: browsers.length ? browsers.some((b) => b.stopped === true) : null,
+    audit: auditStatus()
+  };
+}
+
+// ------------------------------------------------------------------ audit (Phase 1, 6.3 / 14.4)
+// Only the primary bridge writes (one writer per machine); a client-mode server sends its
+// Node-only records to the primary as {type:'AUDIT', event}.
+let auditLog = null;
+const webhookForwarders = new Map(); // url -> forwarder
+// Tools whose confirmation the bridge asks for up front (they write files themselves or
+// run several browser commands), instead of the extension prompting per command (14.8 B4).
+const BRIDGE_CONFIRMED_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'export_rea_evidence']);
+const AUDIT_RESERVED_EVENTS = new Set(['audit_anchor', 'ext_anchor', 'audit_gap', 'audit_recovered', 'audit_dropped', 'ext_session']);
+const NODE_ONLY_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'license_status', 'get_policy', 'get_bridge_status']);
+
+function currentAuditSettings() { return policy.core.auditSettings(policy.layersFor(undefined).layers); }
+function isPrimaryBridge() { return !!wss && !clientModeSocket; }
+
+function forwardToWebhooks(record) { for (const f of webhookForwarders.values()) f.enqueue(record); }
+
+function syncWebhooks(list) {
+  // Keyed by the whole webhook config, so changing any field restarts its forwarder (trust pack 6.5 item 20).
+  const want = new Map(list.map((w) => [w.key, w]));
+  for (const [key, f] of webhookForwarders) if (!want.has(key)) { f.close(0); webhookForwarders.delete(key); }
+  for (const [key, w] of want) {
+    if (webhookForwarders.has(key)) continue;
+    const forwarder = createWebhookForwarder({
+      config: { url: w.url, format: w.format, authEnv: w.authEnv, authFile: w.authFile, sentinel: w.sentinel, datadog: w.datadog },
+      onDrop: (count, reason) => { try { if (auditLog) auditLog.append({ event: 'audit_dropped', count, reason, webhook: forwarder.origin }); } catch (e) {} }
+    });
+    webhookForwarders.set(key, forwarder);
+  }
+}
+
+function ensureAudit() {
+  if (!isPrimaryBridge()) return null;
+  const st = currentAuditSettings();
+  if (!st.enabled) return null;
+  if (!auditLog) {
+    try { auditLog = createAuditLog({ retentionDays: st.retentionDays, onRecord: forwardToWebhooks, chain: WSS_PORT !== 42819 ? `bridge-p${WSS_PORT}` : 'bridge' }); }
+    catch (e) { console.error(`[DevPilot Bridge] Audit log unavailable: ${e.message}`); return null; }
+  }
+  auditLog.setRetentionDays(st.retentionDays);
+  syncWebhooks(st.webhooks);
+  return auditLog;
+}
+
+function mcpClientInfo() {
+  try { const v = server.getClientVersion(); if (v) return { via: 'mcp', name: v.name || 'unknown', version: v.version || null }; } catch (e) {}
+  return { via: 'mcp', name: 'unknown', version: null };
+}
+
+function originOf(u) { try { const x = new URL(u); return x.origin === 'null' ? x.protocol : x.origin; } catch (e) { return null; } }
+
+/** Write one audit record for a finished (or refused) call. */
+function auditCall(c) {
+  try {
+    const st = currentAuditSettings();
+    if (!st.enabled) return;
+    const { layers } = policy.layersFor(c.managedKey);
+    const event = {
+      client: c.client, browserId: c.browserId ?? null, agent: c.agent || null, userLabel: policy.core.userLabelOf(layers),
+      tabOrigin: c.tabUrl ? originOf(c.tabUrl) : null, tool: c.tool || null, action: c.action || null,
+      category: c.tool ? (policy.core.TOOL_CATEGORY[c.tool] || null) : null,
+      args: vault.scrubValue(redactArgs(c.tool, c.args || {}, st.includeArgs)).value, decision: c.decision || 'allow', rule: c.rule ? outboundText(c.rule, piiConfig(c.managedKey)) : null,
+      outcome: c.outcome, errorCode: c.errorCode || null, durationMs: c.durationMs, policyHash: policy.policyHashFor(c.managedKey),
+      ...(c.relayedBy ? { relayedBy: c.relayedBy } : {}), ...(c.extra || {})
+    };
+    if (isPrimaryBridge()) { const log = ensureAudit(); if (log) log.append(event); }
+    else if (clientModeSocket && clientModeSocket.readyState === 1 && c.sendToPrimary) {
+      clientModeSocket.send(JSON.stringify({ type: 'AUDIT', event }));
+    }
+  } catch (e) { console.error(`[DevPilot Bridge] audit write failed: ${e.message}`); }
+}
+
+let auditStatus = () => {
+  const st = currentAuditSettings();
+  if (!st.enabled) return { enabled: false };
+  const log = ensureAudit();
+  return { enabled: true, file: log ? log.currentFile : null, lastSeq: log ? log.lastSeq : null, writer: isPrimaryBridge() ? 'this bridge' : 'primary bridge',
+    webhooks: [...webhookForwarders.values()].map((f) => f.status()) };
+};
+
+// Push the Node policy layers to browsers and client-mode servers when they change.
+let lastPolicyHash = null;
+function broadcastPolicy(force = false) {
+  if (!wss) return;
+  const node = policy.loadNodePolicy();
+  const hash = `${node.hash}|${policy.layerDocs().length}|${node.errors.length}`;
+  if (!force && hash === lastPolicyHash) return;
+  lastPolicyHash = hash;
+  const nodeMsg = JSON.stringify({ type: 'POLICY_NODE_LAYERS', nodeLayers: policy.layerDocs({ includeManaged: false }), auditEnabled: currentAuditSettings().enabled });
+  const clientMsg = JSON.stringify({ type: 'POLICY_LAYERS', layers: policy.layerDocs(), confirmActions: policy.confirmActions() });
+  const pinLayers = node.layers;
+  for (const s of browserSessions.values()) {
+    if (s.ws.readyState !== 1) continue;
+    const id = s.ws.verifiedExtensionId;
+    const pinnedNow = pinLayers.some((l) => Array.isArray(l.bridge.extensionIdPin) && l.bridge.extensionIdPin.length);
+    if (pinnedNow && (!id || !policy.core.pinAllows(pinLayers, id))) { try { s.ws.close(4401, 'unauthorized'); } catch (e) {} continue; }
+    try { s.ws.send(nodeMsg); } catch (e) {}
+  }
+  for (const c of wss.clients) {
+    if (c.readyState === 1 && c.clientName === 'xtradevpilot-mcp(client-mode)') { try { c.send(clientMsg); } catch (e) {} }
+  }
+}
+setInterval(() => { try { broadcastPolicy(); } catch (e) {} }, 2000).unref();
 
 async function listBrowsers() {
   if (clientModeSocket) return askExtension('LIST_BROWSERS', {});
@@ -564,11 +919,21 @@ function computeTimeout(action, payload) {
     const per = (payload.delayMs != null ? Number(payload.delayMs) : 35) + 60;
     timeoutMs = Math.max(timeoutMs, String(payload.text || '').length * per + 8000);
   }
+  // A policy confirmation can keep a command waiting for the user (up to 60 s).
+  if (action === 'CONFIRM_REQUEST' || confirmActionSet().has(action)) timeoutMs = Math.max(timeoutMs, (Number(payload.timeoutMs) || 0) + 5000, 75000);
   return timeoutMs;
+}
+
+let confirmCache = { at: 0, set: new Set() };
+function confirmActionSet() {
+  if (Date.now() - confirmCache.at > 2000) confirmCache = { at: Date.now(), set: new Set(policy.confirmActions()) };
+  return confirmCache.set;
 }
 
 function sendViaClientMode(action, payload, timeoutMs) {
   const id = messageIdCounter++;
+  const store = callContext.getStore();
+  if (store && action !== 'CONFIRM_REQUEST') store.relayed = true;
   if (!clientModeSocket || clientModeSocket.readyState !== WebSocket.OPEN) {
     return Promise.reject(new Error('[BRIDGE_DISCONNECTED] Not connected to the primary bridge; retrying shortly.'));
   }
@@ -579,7 +944,7 @@ function sendViaClientMode(action, payload, timeoutMs) {
     }, timeoutMs + 2000);
     clientPending.set(id, { resolve, reject, timer });
     try {
-      clientModeSocket.send(JSON.stringify({ ...payload, action, id }));
+      clientModeSocket.send(JSON.stringify({ ...payload, _client: mcpClientInfo(), action, id }));
     } catch (e) {
       clearTimeout(timer);
       clientPending.delete(id);
@@ -593,6 +958,7 @@ async function askExtension(action, payload = {}) {
   const ctxBrowser = ctx?.browserId;
   if (payload.browserId === undefined && ctxBrowser !== undefined) payload = { ...payload, browserId: ctxBrowser };
   if (payload._agent === undefined && ctx?.agent) payload = { ...payload, _agent: ctx.agent };
+  if (ctx?.confirmedCategories && ctx.confirmedCategories.length) payload = { ...payload, _confirmedCategories: ctx.confirmedCategories };
 
   if (clientModeSocket) {
     const { action: subAction, ...rest } = payload;
@@ -636,6 +1002,7 @@ async function askExtension(action, payload = {}) {
     }, timeoutMs);
 
     pendingRequests.set(id, {
+      ctx: callContext.getStore() || null,
       socket: targetSocket,
       resolve: (result) => { clearTimeout(timeout); resolve(result); },
       reject: (err) => { clearTimeout(timeout); reject(err); }
@@ -1344,7 +1711,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'claim_tab',
-        description: '[Enterprise] Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
+        description: '[Team/Enterprise] Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1356,7 +1723,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'release_tab',
-        description: '[Enterprise] Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
+        description: '[Team/Enterprise] Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1366,13 +1733,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         }
       },
       {
+        name: 'fill_credential',
+        description: 'Fill a login field with a secret from the company vault (1Password op://, Bitwarden bw://, Azure Key Vault akv://, env://) without ever seeing it. Only on sites the admin policy allows for that secret. The field reads back as dots afterwards.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string', description: 'The input or textarea to fill' },
+            ref: { type: 'string', description: 'Secret reference, e.g. op://Engineering/staging-admin/password' },
+            submit: { type: 'boolean', description: 'Submit the form afterwards (default false)' },
+            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+          },
+          required: ['selector', 'ref']
+        }
+      },
+      {
+        name: 'get_policy',
+        description: 'Show the admin policy in force: each layer (machine, user, the browser\'s managed policy) and the effective rules. Call it after a POLICY_DENIED error.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'get_bridge_status',
+        description: 'Bridge health: server and extension versions, connected browsers, whether automation is stopped, edition, policy hash and audit status.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
         name: 'license_status',
         description: 'Show the XtraDevPilot edition and license (community, team or enterprise), its features and expiry. Licenses are verified offline.',
         inputSchema: { type: 'object', properties: {} }
       },
       {
         name: 'list_tab_leases',
-        description: '[Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
+        description: '[Team/Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
         inputSchema: { type: 'object', properties: {} }
       }
     ]),
@@ -1382,14 +1773,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 // Maps a raw error message to a stable, machine-readable code + a fix hint so the
 // calling agent can recover instead of parsing a stack trace.
 const CODE_HINTS = {
-  POLICY_DENIED: 'Blocked by policy (for files: the bridge folder, ~/.ssh and the machine policy folder are protected). Choose another path or target.',
+  POLICY_DENIED: 'Blocked by policy rule shown in the message; call get_policy to see the rules (for files: the bridge folder, ~/.ssh and the machine policy folder are always protected).',
+  POLICY_INVALID: 'A policy file is invalid, so automation is blocked until it is fixed; run `xtradevpilot policy validate <file>`.',
+  CONFIRMATION_BUSY: 'Another confirmation is open; retry in a few seconds.',
+  PII_BLOCKED: 'The policy blocks results that contain personal data (pii.mode block). Read less (a selector, get_ax_tree) or ask your admin.',
+  CREDENTIAL_DENIED: 'No policy rule lets this credential be used on this site; ask your admin (credentials.allow), or check the ref.',
+  CREDENTIAL_UNAVAILABLE: 'The vault CLI is missing, locked or failed; run `xtradevpilot vault test <ref>` on this machine.',
   POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
   CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
   CSP_BLOCKED: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.',
-  LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
+  LICENSE_REQUIRED: 'This is a Team or Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
   EXTENSION_CONFLICT: 'Another extension has a frame in this page, so Chrome blocks debugger features (screenshots). Set its site access to On click.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
@@ -1431,17 +1827,68 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     agent = wantsAgentId ? `${AGENT_BASE}:${cleanAgentId(String(a.agentId).trim())}` : AGENT_BASE;
   } else if (wantsAgentId && !warnedAgentIdUnlicensed) {
     warnedAgentIdUnlicensed = true;
-    console.error('[DevPilot Bridge] agentId ignored: multi-agent mode needs an Enterprise license (all agents share one working tab).');
+    console.error('[DevPilot Bridge] agentId ignored: multi-agent mode needs a Team or Enterprise license (all agents share one working tab).');
   }
   return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined, agent }, () => handleToolCall(request));
 });
 
 async function handleToolCall(request) {
   const __t0 = Date.now();
+  const __ctx = callContext.getStore() || {};
+  const __audit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null, pii: {}, scrubbed: 0 };
+  try {
+    return await handleToolCallInner(request, __t0, __audit);
+  } finally {
+    const name = request.params.name;
+    const relayedToPrimary = !!clientModeSocket && !!__ctx.relayed && !NODE_ONLY_TOOLS.has(name) && name !== 'export_rea_evidence' && __audit.decision === 'allow';
+    // In client mode the primary audits the relayed browser commands; this server only
+    // reports what it did itself (Node-only tools, local refusals).
+    if (!relayedToPrimary || isPrimaryBridge()) {
+      auditCall({ client: mcpClientInfo(), browserId: __ctx.browserId ?? null, agent: __ctx.agent || null, tool: name, action: null,
+        args: request.params.arguments || {}, decision: __audit.decision, rule: __audit.rule, outcome: __audit.outcome, errorCode: __audit.errorCode,
+        durationMs: Date.now() - __t0, tabUrl: __ctx.tabUrl || null, managedKey: managedKeyFor(__ctx.browserId), sendToPrimary: true,
+        extra: { ...(PII.total(__audit.pii) ? { pii: __audit.pii } : {}), ...(__audit.scrubbed ? { scrubbed: __audit.scrubbed } : {}), ...(__audit.piiMode ? { piiMode: __audit.piiMode } : {}) } });
+    }
+  }
+}
+
+async function handleToolCallInner(request, __t0, __audit) {
   try {
     const args = request.params.arguments || {};
+    // Policy gate (design 14.3): tool and category rules here; domains in the extension.
+    if (policy.core.TOOL_CATEGORY[request.params.name]) {
+      // Browsers get a just-edited policy before this call reaches them, not on the next 2 s tick
+      // (screenshot masking and credential checks run in the extension).
+      try { broadcastPolicy(); } catch (e) {}
+      const gate = policy.decideTool({ tool: request.params.name, args, managedKey: managedKeyFor(callContext.getStore()?.browserId) });
+      if (!gate.allow) { __audit.decision = 'deny'; __audit.rule = gate.rule; throw policyError(gate, request.params.name); }
+      if (gate.confirm && BRIDGE_CONFIRMED_TOOLS.has(request.params.name)) {
+        // Refuse a disallowed path before bothering the user (review #9).
+        if (request.params.name === 'export_rea_evidence') writePath(String(args.outputPath || 'xtradevpilot-rea-evidence.json'));
+        if (request.params.name === 'reconstruct_source_tree') { readPath(String(args.inputDir || './downloaded-sources')); writePath(String(args.outputDir || './reconstructed-codebase')); }
+        if (request.params.name === 'extract_api_endpoints') { readPath(String(args.inputPath || './downloaded-sources')); writePath(String(args.outputPath || 'xtradevpilot-openapi.json')); }
+        const items = gate.confirmCategories.map((category) => ({ tool: request.params.name, category, origin: null }));
+        let r;
+        try {
+          r = await askExtension('CONFIRM_REQUEST', { items, argsSummary: JSON.stringify(redactArgs(request.params.name, args, 'redacted')).slice(0, 500) });
+        } catch (e) {
+          __audit.decision = 'deny'; __audit.rule = 'confirmation';
+          if (/^\[(CONFIRMATION_|POLICY_)/.test(e.message)) throw e;
+          throw new Error(`[CONFIRMATION_DENIED] No browser could show the confirmation (${e.message.slice(0, 120)}).`);
+        }
+        if (!r || (r.choice !== 'once' && r.choice !== 'session')) { __audit.decision = 'deny'; __audit.rule = 'confirmation'; throw new Error('[CONFIRMATION_DENIED] The user declined or did not answer within 60 s.'); }
+        const store = callContext.getStore();
+        if (store) store.confirmedCategories = gate.confirmCategories;
+      }
+    }
     let result;
     switch (request.params.name) {
+      case 'get_policy':
+        result = clientModeSocket ? await askExtension('GET_POLICY', {}) : policyReport();
+        break;
+      case 'get_bridge_status':
+        result = clientModeSocket ? await askExtension('GET_BRIDGE_STATUS', {}) : await bridgeStatus();
+        break;
       case 'list_browsers': {
         result = await listBrowsers();
         break;
@@ -1604,7 +2051,8 @@ async function handleToolCall(request) {
           if (total > 25 * 1024 * 1024) throw new Error('drop_files is limited to 25 MB in total.');
           return { name: path.basename(abs), mimeType: DROP_MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream', base64: buf.toString('base64') };
         });
-        result = await askExtension('DROP_FILES', { files, selector: args.selector, x: args.x, y: args.y, timeoutMs: args.timeoutMs, tabId: args.tabId });
+        result = await askExtension('DROP_FILES', { files, selector: args.selector, x: args.x, y: args.y, timeoutMs: args.timeoutMs, tabId: args.tabId,
+          _srcPaths: list.map((fp) => readPath(String(fp))) });
         break;
       }
       case 'upload_file': {
@@ -1613,12 +2061,16 @@ async function handleToolCall(request) {
         const tabId = args.tabId;
 
         if (!inputPath) throw new Error('upload_file needs filePath.');
-        const candidatePaths = (path.isAbsolute(inputPath) || /^~[\\/]/.test(inputPath))
-          ? [readPath(inputPath)]
-          : [readPath(inputPath), readPath(path.join('..', inputPath))];
-
+        // Each candidate is checked on its own; refuse only when none is both allowed and present (14.8 M7).
+        const rawCandidates = (path.isAbsolute(inputPath) || /^~[\\/]/.test(inputPath)) ? [inputPath] : [inputPath, path.join('..', inputPath)];
+        const candidatePaths = [];
+        let policyRefusal = null;
+        for (const c of rawCandidates) {
+          try { candidatePaths.push(readPath(c)); } catch (e) { if (!policyRefusal) policyRefusal = e; }
+        }
         const resolvedPath = candidatePaths.find(p => fs.existsSync(p));
         if (!resolvedPath) {
+          if (policyRefusal) throw policyRefusal;
           throw new Error(`File not found at path: ${inputPath} (checked: ${candidatePaths.join(', ')})`);
         }
 
@@ -1640,6 +2092,7 @@ async function handleToolCall(request) {
         const mimeType = mimeMap[ext] || 'application/octet-stream';
 
         result = await askExtension('UPLOAD_FILE', {
+          _srcPaths: [resolvedPath],
           selector,
           base64,
           fileName,
@@ -1758,6 +2211,26 @@ async function handleToolCall(request) {
       case 'get_tab_info':
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
+      case 'fill_credential': {
+        // Policy first (ref rule + the tab's real origin), then the vault, then the browser (6.2, 6.5, 6.7).
+        const ref = String(args.ref || '');
+        vault.parseRef(ref);
+        const mk = managedKeyFor(callContext.getStore()?.browserId);
+        const tab = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
+        let origin = null;
+        try { origin = new URL(tab.url).origin; } catch (e) {}
+        if (tab.pendingUrl) {
+          let pend = null; try { pend = new URL(tab.pendingUrl).origin; } catch (e) {}
+          if (pend !== origin) throw new Error('[CREDENTIAL_DENIED] the tab is navigating to another site; try again once it has loaded');
+        }
+        const allowed = policy.core.credentialAllowed(policy.layersFor(mk).layers, ref, origin);
+        if (!allowed.allow) throw new Error(`[CREDENTIAL_DENIED] ${allowed.rule}: ${ref} on ${origin || 'this page'}`);
+        const forbiddenEnv = policy.core.auditSettings(policy.layersFor(undefined).layers).webhooks.map((w) => w.authEnv).filter(Boolean);
+        const value = await vault.resolveSecret(ref, { forbiddenEnv });
+        vault.registerSecret(value);
+        result = await askExtension('FILL_SECRET', { selector: args.selector, value, ref, submit: !!args.submit, tabId: args.tabId ?? tab.id });
+        break;
+      }
       case 'close_tab':
         if (args.tabId == null && !(Array.isArray(args.tabIds) && args.tabIds.length)) throw new Error('close_tab needs tabId or tabIds.');
         result = await askExtension('CLOSE_TAB', { tabId: args.tabId, tabIds: args.tabIds, force: args.force });
@@ -1863,6 +2336,7 @@ async function handleToolCall(request) {
         result = await askExtension('RELOAD_EXTENSION');
         break;
       case 'download_page_html': {
+        refuseFileToolsUnderBlock(piiConfig(managedKeyFor(args.browserId)), 'download_page_html');
         const htmlTarget = writePath(args.outputPath ? String(args.outputPath) : (args.selector ? 'downloaded-feature.html' : 'downloaded-page.html'));
         const data = await askExtension('DOWNLOAD_PAGE_HTML', {
           selector: args.selector,
@@ -1875,7 +2349,7 @@ async function handleToolCall(request) {
         if (!fs.existsSync(dir)) {
           fs.mkdirSync(dir, { recursive: true });
         }
-        fs.writeFileSync(targetPath, data.html, 'utf8');
+        fs.writeFileSync(targetPath, fileText(data.html, piiConfig(managedKeyFor(args.browserId))), 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
           status: 'success',
@@ -1899,8 +2373,9 @@ async function handleToolCall(request) {
           fs.mkdirSync(dir, { recursive: true });
         }
         // Auth headers and cookies are masked on disk; pass redact:'off' to keep them raw.
-        const jsonContent = JSON.stringify(redactHarHeaders(har, args.redact === 'off' ? 'off' : 'mask'), null, 2);
-        fs.writeFileSync(targetPath, jsonContent, 'utf8');
+        refuseFileToolsUnderBlock(piiConfig(managedKeyFor(args.browserId)), 'export_har');
+        const jsonContent = JSON.stringify(redactHarHeaders(har, exportRedaction(args.redact === 'off' ? 'off' : 'mask'), policy.core.headerPatterns(policy.layersFor(undefined).layers)), null, 2);
+        fs.writeFileSync(targetPath, fileText(jsonContent, piiConfig(managedKeyFor(args.browserId))), 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
           status: 'success',
@@ -1919,13 +2394,25 @@ async function handleToolCall(request) {
           includeSourceMaps: args.includeSourceMaps,
           tabId: args.tabId
         });
+        {
+          const cfg = piiConfig(managedKeyFor(args.browserId));
+          refuseFileToolsUnderBlock(cfg, 'download_sources');
+          if (cfg || vault.hasSecrets()) {
+            if (data && Array.isArray(data.files)) data.files = data.files.map((f) => (f && f.content !== undefined ? { ...f, content: fileText(f.content, cfg) } : f));
+            if (data && data.manifest) data.manifest = outboundValue(data.manifest, cfg && { ...cfg, mode: 'mask' }).value;
+          }
+        }
         result = saveSources(targetDir, data);
         break;
       }
       case 'reconstruct_source_tree': {
         const inputDir = readPath(String(args.inputDir || './downloaded-sources'));
         const outputDir = writePath(String(args.outputDir || './reconstructed-codebase'));
-        result = reconstructCodebaseFromDirectory(inputDir, outputDir);
+        {
+          const cfg = piiConfig(undefined);
+          refuseFileToolsUnderBlock(cfg, 'reconstruct_source_tree');
+          result = reconstructCodebaseFromDirectory(inputDir, outputDir, { transform: (t) => fileText(t, cfg) });
+        }
         break;
       }
       case 'trace_action_network': {
@@ -1941,6 +2428,8 @@ async function handleToolCall(request) {
       case 'extract_api_endpoints': {
         const inputPath = readPath(String(args.inputPath || './downloaded-sources'));
         const outPathEarly = writePath(String(args.outputPath || 'xtradevpilot-openapi.json'));
+        const epCfg = piiConfig(undefined);
+        refuseFileToolsUnderBlock(epCfg, 'extract_api_endpoints');
         const scanRes = scanEndpoints(inputPath);
         // Always persist the full spec + endpoint catalog to disk so the (potentially huge)
         // result never floods the model's context. Default next to the input if no path given.
@@ -1950,8 +2439,8 @@ async function handleToolCall(request) {
         try {
           const dir = path.dirname(outPath);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-          fs.writeFileSync(outPath, JSON.stringify(scanRes.openApiSpec, null, 2), 'utf8');
-          fs.writeFileSync(catalogPath, JSON.stringify(scanRes.endpoints, null, 2), 'utf8');
+          fs.writeFileSync(outPath, fileText(JSON.stringify(scanRes.openApiSpec, null, 2), epCfg), 'utf8');
+          fs.writeFileSync(catalogPath, fileText(JSON.stringify(scanRes.endpoints, null, 2), epCfg), 'utf8');
         } catch (e) {
           saveError = e.message;
         }
@@ -1975,19 +2464,24 @@ async function handleToolCall(request) {
         const harLog = await askExtension('EXPORT_HAR', { tabId: args.tabId });
         const domSnapshot = await askExtension('GET_CLEAN_DOM', { tabId: args.tabId });
         let storage = {};
-        try { storage = await askExtension('GET_STORAGE', { tabId: args.tabId }); } catch (e) {}
+        try { storage = await askExtension('GET_STORAGE', { tabId: args.tabId }); } catch (e) { if (/^\[(POLICY|CONFIRMATION)_/.test(e.message)) throw e; }
         let cookies = [];
-        try { cookies = await askExtension('MANAGE_COOKIES', { operation: 'get_all', tabId: args.tabId }); } catch (e) {}
+        try { cookies = await askExtension('MANAGE_COOKIES', { operation: 'get_all', tabId: args.tabId }); } catch (e) { if (/^\[(POLICY|CONFIRMATION)_/.test(e.message)) throw e; }
 
         const evidence = buildReaEvidenceBundle({
           tabInfo,
           harLog,
           domSnapshot,
           storage,
-          cookies
+          cookies,
+          redaction: exportRedaction('mask'),
+          headerPatterns: policy.core.headerPatterns(policy.layersFor(undefined).layers)
         });
 
-        const saveRes = exportReaEvidenceToFile(evidence, outputPath);
+        const reaCfg = piiConfig(managedKeyFor(args.browserId));
+        refuseFileToolsUnderBlock(reaCfg, 'export_rea_evidence');
+        // Walk the object (never regex over serialized JSON, which could break its syntax).
+        const saveRes = exportReaEvidenceToFile(outboundValue(evidence, reaCfg && { ...reaCfg, mode: 'mask' }).value, outputPath);
         result = {
           status: 'success',
           evidenceId: evidence.evidence_id,
@@ -2001,6 +2495,15 @@ async function handleToolCall(request) {
     }
 
     const durationMs = Date.now() - __t0;
+    {
+      const toolName = request.params.name;
+      const cfg = PII_EXEMPT_TOOLS.has(toolName) ? null : piiConfig(['list_tabs', 'list_browsers'].includes(toolName) ? 'all' : managedKeyFor(callContext.getStore()?.browserId));
+      if (cfg) __audit.piiMode = cfg.mode;
+      if (!PII_EXEMPT_TOOLS.has(toolName) || vault.hasSecrets()) {
+        const o = outboundValue(result, cfg);
+        result = o.value; addCounts(__audit.pii, o.pii); __audit.scrubbed += o.scrubbed;
+      }
+    }
     if (result && typeof result === 'object' && !Array.isArray(result)) {
       result = { ...result, durationMs };
     }
@@ -2011,6 +2514,11 @@ async function handleToolCall(request) {
   } catch (error) {
     const durationMs = Date.now() - __t0;
     const { code, hint } = classifyError(error.message);
+    __audit.outcome = 'error'; __audit.errorCode = code;
+    if (error.piiCounts) addCounts(__audit.pii, error.piiCounts);
+    error.message = outboundText(error.message, piiConfig(managedKeyFor(callContext.getStore()?.browserId)));
+    if (code === 'PII_BLOCKED' || code === 'CREDENTIAL_DENIED') __audit.decision = 'deny';
+    if (code === 'POLICY_DENIED' || code === 'POLICY_INVALID' || code === 'CONFIRMATION_DENIED') { __audit.decision = 'deny'; if (!__audit.rule) __audit.rule = String(error.message).slice(0, 300); }
     return {
       content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, PRETTY_JSON ? 2 : 0) }],
       isError: true,
@@ -2024,8 +2532,13 @@ async function run() {
   console.error(`[DevPilot Bridge] MCP Server connected to stdio transport.`);
   console.error(`[DevPilot Bridge] WebSocket server listening on port ${WSS_PORT}.`);
 
-  const cleanupAndExit = (signal) => {
+  let exiting = false;
+  const cleanupAndExit = async (signal) => {
+    if (exiting) return;
+    exiting = true;
     console.error(`[DevPilot Bridge] Received ${signal || 'exit'}, shutting down WebSocket server...`);
+    try { await Promise.race([Promise.all([...webhookForwarders.values()].map((f) => f.close(2000))), new Promise((r) => setTimeout(r, 2200))]); } catch (e) {}
+    try { if (auditLog) auditLog.close(); } catch (e) {}
     if (wss) {
       try { wss.close(); } catch (e) {}
     }

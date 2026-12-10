@@ -1,6 +1,82 @@
 # Changelog
 
-## Unreleased: tested on real sites, faster and leaner
+## 2.12.0 (2026-12-10): enterprise trust pack (free in every edition)
+
+Design: `docs/designs/2026-12-10-enterprise-trust-pack.md`. With no `pii` or `credentials` policy, results are the same as in 2.11.0, except that `fill_credential` (new) is refused until a policy allows a secret.
+
+- **Personal-data filter (`pii` policy):**
+  - detectors for email, phone, payment cards (Luhn), Aadhaar (Verhoeff), PAN, SSN, IBAN (mod-97), JWTs and API keys; opt-in IPv4; custom patterns (checked for slow regexes); `allowDomains`;
+  - `mask` replaces matches in every result, error, audit rule and written file; `block` refuses with `PII_BLOCKED` (file tools are refused outright);
+  - screenshots get opaque boxes over fields and personal data (`pii.screenshots`); the raw-canvas fallback is disabled while masking;
+  - the audit log records counts per type, never values.
+- **Vault credentials (`fill_credential`, tool 60):**
+  - secrets from 1Password (`op://`), Bitwarden (`bw://`), Azure Key Vault (`akv://`) or `env://`, read through the vendor CLI at fill time, never stored;
+  - only where `credentials.allow` names that ref and the tab's exact origin; checked in the bridge and again in the extension and the page (pending navigations and cross-site frames refused; `submit` only to the same origin over HTTPS);
+  - the field reads back as dots in every read tool, scripts are locked on the page until it navigates, and the secret is scrubbed (raw, URL, JSON and HTML forms) from everything the bridge returns or logs;
+  - new error codes `CREDENTIAL_DENIED` and `CREDENTIAL_UNAVAILABLE`; `xtradevpilot vault test <ref> [--json]`.
+- **SIEM formats for the audit webhook:** `splunk-hec`, `sentinel` (Logs Ingestion API, batches split under 1 MB) and `datadog` (six sites), plus `authFile` (re-read before every send). A 401 is retried three times and then dropped with reason `auth`; a 413 halves the batch.
+- **Microsoft Edge:**
+  - the hello message reports `browser: edge|chrome`;
+  - `fill-deploy-kit.mjs --browser chrome|edge|both`, separate Chrome and Edge IDs and update URLs, and `--store` for store-installed fleets; outputs move into `chrome/` and `edge/` folders.
+- **Policy changes reach the browser before the next tool call** (they used to arrive on a 2-second timer), so a just-edited policy applies to screenshots and credential checks at once.
+- **Store listing kit (`store/`):** listing text, permission justifications, privacy policy and submission steps for the Chrome Web Store and Edge Add-ons; `pack-extension.mjs --store`; `scripts/store-assets.mjs`; a `/privacy` page on the website.
+
+## 2.11.0 (2026-12-10): paid plans, audit export, policy apply, fleet kit
+
+Design: `docs/designs/2026-12-10-phase2-paid-features.md`. Nothing that worked without a license in 2.10.0 needs one now.
+
+- **Plans:**
+  - Team ($10 per user per month, or $100 per year) and Enterprise ($30, or $300 per year, 5 seats minimum), sold through Lemon Squeezy;
+  - Team includes multi-agent mode;
+  - a pricing table in the README (`#pricing`) and a pricing section on the website.
+- **`xtradevpilot audit export`** (Team/Enterprise):
+  - CSV or JSONL for a date range, filterable by decision and tool, optionally with the extension chains;
+  - JSONL keeps the original lines; the CSV is safe to open in a spreadsheet (formula guard);
+  - a `.manifest.json` with the sha256 and the verification of every chain covered;
+  - never overwrites a file.
+- **`xtradevpilot policy apply <file> [--machine] [--dry-run]`, or `--remove`** (Team/Enterprise):
+  - validates, backs up, writes atomically and shows a key-level diff;
+  - machine scope needs a real elevated shell, and locks the folder before writing (owner Administrators, ACL reset; links refused).
+- **`xtradevpilot license install <file> --machine`;** `license status` shows the paid-through date, days left and grace days, and warns 14 days ahead.
+- **Fix:** `audit verify --from` now checks that the first record in the range links to the record before it. It used to trust it.
+- **Fleet kit (`deploy/`):**
+  - an admin guide, Intune, Jamf and Google Admin guides, and a per-user Windows install script;
+  - `scripts/fill-deploy-kit.mjs` turns one policy into the Windows `.reg`, the macOS `.mobileconfig` and the Linux policy JSON, checked against the managed schema.
+- **Compliance:** `docs/security/whitepaper.md` and `docs/security/data-handling.md`. Releases get CycloneDX SBOMs and the extension zip from `release.yml`.
+- **Owner tooling:** `scripts/issue-license.mjs` gains `--paid-through`, `--renew`, `--order`, `--subscription`, `--email` (prints a ready-to-send email), a kept copy of every license, and `ledger.csv`. `scripts/license-ledger.mjs --due 14` lists licenses due for renewal.
+
+## 2.10.0 (2026-12-10): admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
+
+Design: `docs/designs/2026-12-09-enterprise-edition.md` section 14. With no policy, everything behaves as before.
+
+- **Admin policy**, layered: Chrome managed policy (`extension/managed_schema.json`), a machine file and a user file. Each layer can only add restrictions.
+  - Site allow and block lists are checked against the real tab URL, including pending navigations and redirects of downloaded sources.
+  - Tool and category rules. `tools.allowCategories` gives a read-only mode; `denyCategories: ["file_write"]` blocks every disk write.
+  - Session time limit, `agentCanResume`, file read/write roots, extension ID pins, and refusing a second browser.
+  - An invalid policy file fails closed (`POLICY_INVALID`); an unreadable managed policy gives `POLICY_UNAVAILABLE`. Meta tools still work.
+  - Read filters: `list_tabs` masks blocked tabs; logs, HAR, traces and `get_all` cookies drop blocked origins.
+  - New tools `get_policy` and `get_bridge_status`.
+  - Examples in `examples/policies/`.
+- **Confirmation prompts** for `confirm.categories`:
+  - an extension window the page cannot see or click; one at a time (`CONFIRMATION_BUSY`);
+  - 60 s, or closing the window, counts as Deny;
+  - "Allow for this session" lasts until Stop or Resume;
+  - Node-side writers and `export_rea_evidence` are confirmed once, up front.
+- **Audit log**, on by default and local:
+  - one hash-chained JSONL chain per bridge in `~/.xtradevpilot/audit/`;
+  - a record of every MCP tool call and every relayed command, refusals included, with the MCP client, agent, site and policy hash;
+  - typed text, scripts and file contents are summarized, never stored;
+  - crash recovery and 30-day retention with anchors;
+  - the extension keeps its own chain (the last 5000 actions), syncs it to the bridge, and can export it from the popup;
+  - optional webhook to your HTTPS endpoint (batched, retried, drops recorded).
+- **CLI:** `xtradevpilot policy show|validate`, `xtradevpilot audit tail|verify`.
+- **CLI and SDK:** they wait 80 s for actions that need a confirmation; the SDK now sends `AUTH`; uploads declare their source paths, which are checked against `files.readRoots`.
+- **Fixes found on the way:**
+  - `export_rea_evidence` no longer hides a policy refusal;
+  - `upload_file` refuses only when no candidate path is allowed and present;
+  - an agent can no longer stop automation with a reason that blocks resume.
+
+### Also in 2.10.0: tested on real sites, faster and leaner
 
 Found and fixed with 65 + 63 live scenarios, 19 real-site cases (Google, Wikipedia, Hacker News, GitHub, npm, Stack Overflow, Amazon, Flipkart, Translate, Maps, BBC, httpbin, Gemini) and live benchmarks (`docs/benchmarks/`).
 

@@ -1,0 +1,4 @@
+{
+  "//": "The shared policy and redaction cores are CommonJS for Node; Chrome ignores this file.",
+  "type": "commonjs"
+}

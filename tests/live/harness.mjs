@@ -62,11 +62,11 @@ export function cleanupOnExit(cleanup) {
   return () => { done = true; for (const [ev, fn] of Object.entries(handlers)) process.removeListener(ev, fn); };
 }
 
-export async function startHarness({ fixturePort = 42910 } = {}) {
+export async function startHarness({ fixturePort = 42910, env = null } = {}) {
   const serverPath = argValue('--server') ? path.resolve(argValue('--server')) : path.join(ROOT, 'mcp-server', 'index.js');
   // detached: Ctrl+C must not kill the server before cleanup has closed the test tabs.
   // It still exits with us: its stdin closes.
-  const srv = spawn(process.execPath, [serverPath], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'], detached: true, windowsHide: true });
+  const srv = spawn(process.execPath, [serverPath], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'], detached: true, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) });
   let stderr = '';
   srv.stderr.on('data', (d) => { stderr += d; });
   let buf = '';
@@ -110,7 +110,9 @@ export async function startHarness({ fixturePort = 42910 } = {}) {
   const fx = await startFixtureServer(fixturePort);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xdp-live', version: '1' } });
   for (let t = 0; t < 50 && !/listening on|client mode/.test(stderr); t++) await sleep(100);
-  for (let t = 0; t < 40; t++) { const r = await tool('list_browsers'); if (Array.isArray(r.data) && r.data.length) break; await sleep(250); }
+  // Wait for a browser to connect (CI starts Chrome just before: XDP_WAIT_BROWSER_MS=60000).
+  const waitUntil = Date.now() + (Number(process.env.XDP_WAIT_BROWSER_MS) || 10000);
+  while (Date.now() < waitUntil) { const r = await tool('list_browsers'); if (Array.isArray(r.data) && r.data.length) break; await sleep(250); }
 
   const h = {
     BASE: fx.base, srv, rpc, tool, opened, init,
@@ -130,7 +132,8 @@ export async function startHarness({ fixturePort = 42910 } = {}) {
       return r.data;
     },
     token() {
-      return (process.env.XTRADEVPILOT_TOKEN || fs.readFileSync(path.join(os.homedir(), '.xtradevpilot', 'bridge-token'), 'utf8')).trim();
+      const home = (env && env.XTRADEVPILOT_HOME) || process.env.XTRADEVPILOT_HOME || path.join(os.homedir(), '.xtradevpilot');
+      return ((env && env.XTRADEVPILOT_TOKEN) || process.env.XTRADEVPILOT_TOKEN || fs.readFileSync(path.join(home, 'bridge-token'), 'utf8')).trim();
     },
     async closeTabs() { return closeTestTabs(tool, opened, fx.base); },
     async close() {
