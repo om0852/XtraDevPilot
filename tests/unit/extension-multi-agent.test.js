@@ -272,3 +272,22 @@ test('do-not-disturb off (popup toggle): old behaviour comes back', async () => 
   env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, userIdleMs: 100 });
   await ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id });
 });
+
+test('agent windows survive a worker restart (set_viewport_size still allowed there)', async () => {
+  const { ctx, env } = await load();
+  const w = await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  await new Promise((r) => setTimeout(r, 20));
+  const { ctx: ctx2, env: env2 } = await load({ session: env.store.session, tabs: [...env.tabs.values()] });
+  await ctx2.handleAction('SET_VIEWPORT_SIZE', { tabId: w.tabId, width: 800, height: 600, _agent: 'A' });
+  assert.deepEqual(env2.created.windowUpdates.map((u) => u[0]), [2]);
+});
+
+test('a new agent navigating with no working tab is not blocked by another agent tab', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  env.setActive(a.tabId); // the active tab belongs to agent A
+  assert.equal(await ctx.checkLease('NAVIGATE', { url: 'https://n.example', _agent: 'N' }), null);
+  const r = await ctx.handleAction('NAVIGATE', { url: 'https://n.example', _agent: 'N' });
+  assert.equal(r.openedNewTab, true);
+  assert.notEqual(r.tabId, a.tabId);
+});

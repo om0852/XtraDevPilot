@@ -18,6 +18,7 @@ let harPendingRequests = {};
 // Commands without `_agent` (older bridges) share the legacy global sticky tab.
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
+const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
 const LEASE_IDLE_MS = 10 * 60 * 1000; // an untouched lease lapses after 10 minutes
 const AGENT_STATE_KEY = 'xdp.agents';
 const agentKey = (payload) => (payload && typeof payload._agent === 'string' ? payload._agent : '');
@@ -29,7 +30,8 @@ function writeAgentState() {
   try {
     chrome.storage.session.set({ [AGENT_STATE_KEY]: {
       sticky: Object.fromEntries(stickyByAgent),
-      leases: Object.fromEntries([...tabLeases].map(([k, v]) => [String(k), v]))
+      leases: Object.fromEntries([...tabLeases].map(([k, v]) => [String(k), v])),
+      windows: [...agentWindows]
     } });
   } catch (e) {}
 }
@@ -48,6 +50,7 @@ const agentStateReady = new Promise((resolve) => {
       if (st) {
         for (const [k, v] of Object.entries(st.sticky || {})) if (!stickyByAgent.has(k)) stickyByAgent.set(k, v);
         for (const [k, v] of Object.entries(st.leases || {})) if (!tabLeases.has(Number(k))) tabLeases.set(Number(k), v);
+        for (const w of st.windows || []) agentWindows.add(Number(w));
       }
       resolve();
     });
@@ -96,7 +99,9 @@ const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE']);
 const DND_KEY = 'xdp.doNotDisturb';
 const USER_ACTIVE_MS = 3000;
 let doNotDisturb = true;
-const agentWindows = new Set();
+try {
+  chrome.windows.onRemoved.addListener((id) => { if (agentWindows.delete(id)) saveAgentState(true); });
+} catch (e) {}
 const dndReady = new Promise((resolve) => {
   try {
     chrome.storage.local.get([DND_KEY], (r) => { if (r && typeof r[DND_KEY] === 'boolean') doNotDisturb = r[DND_KEY]; resolve(); });
@@ -132,6 +137,9 @@ async function checkUserActive(action, payload) {
 function isReadOnly(action, payload) {
   if (action === 'EXPORT_HAR') return !payload.clearAfterExport; // clearing wipes the owner's capture
   if (action === 'NAVIGATE' && payload.newTab) return true;       // opens a new tab, changes none
+  // With Do not disturb, navigate without a target and without a working tab opens a
+  // new background tab: it changes no existing tab.
+  if (action === 'NAVIGATE' && payload.tabId == null && doNotDisturb && getSticky(agentKey(payload)) == null) return true;
   return LEASE_READ_ONLY.has(action);
 }
 
@@ -455,6 +463,7 @@ async function handleAction(action, payload = {}) {
             const tab = win && win.tabs && win.tabs[0];
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
+            saveAgentState(true);
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
@@ -964,6 +973,7 @@ async function handleAction(action, payload = {}) {
       }, 150);
       return "Extension reloading initiated.";
     case 'SET_VIEWPORT_SIZE': {
+      await agentStateReady;
       // Resize the window of the caller's tab (not whichever window is current), so
       // one agent never resizes another agent's window.
       let targetWindowId = null;
