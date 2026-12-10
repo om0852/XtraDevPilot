@@ -2238,8 +2238,16 @@ async function captureViaDebugger(tabId, payload = {}) {
   try {
     res = await attempt(7000);
   } catch (e) {
-    if (!/timed out/.test(e.message)) throw e;
-    res = await attempt(5000);
+    if (params.captureBeyondViewport && /different extension/i.test(e.message)) {
+      // A full-page capture resizes the page, which Chrome refuses while another
+      // extension's frame is in it. Fall back to the visible viewport.
+      params.captureBeyondViewport = false;
+      res = await attempt(7000);
+    } else if (/timed out/.test(e.message)) {
+      res = await attempt(5000);
+    } else {
+      throw e;
+    }
   }
   if (!res || !res.data) throw new Error('No screenshot data returned by CDP.');
   return 'data:image/png;base64,' + res.data;
