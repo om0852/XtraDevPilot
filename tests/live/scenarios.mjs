@@ -48,7 +48,8 @@ function rpc(method, params, timeoutMs = 60000) {
 // Returns { ok, data, text, code }
 async function tool(name, args = {}, timeoutMs) {
   const r = await rpc('tools/call', { name, arguments: args }, timeoutMs);
-  const text = (r.result && r.result.content && r.result.content[0] && r.result.content[0].text) || JSON.stringify(r.error || r);
+  const first = r.result && r.result.content && r.result.content[0];
+  const text = first && typeof first.text === 'string' ? first.text : JSON.stringify(r.error || r);
   let data = text;
   try { data = JSON.parse(text); } catch (e) {}
   const isErr = !!(r.result && r.result.isError);
@@ -96,6 +97,18 @@ scenario('license_status reports the edition', async () => {
   expect(r.ok, r.text);
   ctx.enterprise = r.data.multiAgent === true;
   return `edition=${r.data.edition}`;
+});
+scenario('Do not disturb is on (popup switch)', async () => {
+  const token = fs.readFileSync(path.join(os.homedir(), '.xtradevpilot', 'bridge-token'), 'utf8').trim();
+  const w = new WebSocket('ws://127.0.0.1:42819');
+  await new Promise((res, rej) => { w.once('open', res); w.once('error', rej); });
+  w.send(JSON.stringify({ type: 'AUTH', token, clientName: 'xdp-scenarios' }));
+  await new Promise((res) => w.once('message', res));
+  w.send(JSON.stringify({ id: 7, action: 'GET_AUTOMATION_STATE' }));
+  const st = await new Promise((res) => w.once('message', (m) => res(JSON.parse(m))));
+  w.close();
+  ctx.dnd = !!(st.result && st.result.doNotDisturb);
+  expect(ctx.dnd, 'Do not disturb is OFF in the extension popup; the do-not-disturb scenarios will fail');
 });
 scenario('remember the tab the user is using', async () => {
   const r = await tool('list_tabs');

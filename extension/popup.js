@@ -118,10 +118,14 @@ document.addEventListener('DOMContentLoaded', () => {
       render(state);
       const dnd = document.getElementById('dndToggle');
       if (dnd && state && typeof state.doNotDisturb === 'boolean') dnd.checked = state.doNotDisturb;
+      const lbl = document.getElementById('dndState');
+      if (lbl && dnd) lbl.textContent = dnd.checked ? 'ON' : 'OFF';
     });
     const dndToggle = document.getElementById('dndToggle');
     if (dndToggle) {
       dndToggle.addEventListener('change', () => {
+        const lbl = document.getElementById('dndState');
+        if (lbl) lbl.textContent = dndToggle.checked ? 'ON' : 'OFF';
         chrome.runtime.sendMessage({ type: 'XDP_SET_DND', value: dndToggle.checked }, () => {
           void chrome.runtime.lastError;
           showToast(dndToggle.checked ? 'Do not disturb is on: agents stay out of your tab and never take focus.' : 'Do not disturb is off: agents may bring tabs to front (focusTab).');

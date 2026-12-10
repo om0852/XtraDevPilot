@@ -1373,25 +1373,68 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'BATCH_EXECUTE') {
+    // Steps: { action: click|type|select|check|uncheck|scroll|wait (or the old
+    // CLICK_ELEMENT / TYPE_TEXT), selector, text|value, timeoutMs, waitMs }.
+    // Each step waits for its element and reports ok/error; unknown actions and missing
+    // elements are errors (they used to be skipped silently). stopOnError stops at the
+    // first failing step.
     (async () => {
       try {
         ensureMcpBadge();
         const actions = request.actions || [];
-        const results = [];
-        for (const item of actions) {
-          const sel = item.selector ? findElement(item.selector) : null;
-          if (sel) {
-            flashInteractionHighlight(sel);
-            if (item.action === 'CLICK_ELEMENT') {
-              sel.click();
-              results.push(`Clicked ${item.selector}`);
-            } else if (item.action === 'TYPE_TEXT') {
-              setNativeValue(sel, item.text || '');
-              results.push(`Typed into ${item.selector}`);
+        const steps = [];
+        const log = [];
+        for (let i = 0; i < actions.length; i++) {
+          const item = actions[i] || {};
+          const raw = String(item.action || '').toLowerCase();
+          const act = { click_element: 'click', type_text: 'type', select_option: 'select' }[raw] || raw;
+          const step = { index: i, action: act, selector: item.selector, ok: false };
+          try {
+            if (isAutomationStopped || window.__XTRADEVPILOT_STOPPED__) throw new Error('Automation was stopped by the user.');
+            if (item.waitMs > 0) await new Promise((r) => setTimeout(r, item.waitMs));
+            if (act === 'wait') {
+              if (item.selector) {
+                const w = await waitForElement(item.selector, item.timeoutMs || 5000, item.state || 'visible');
+                if (!w) throw new Error(`Timeout waiting for '${item.selector}'`);
+              } else {
+                await new Promise((r) => setTimeout(r, Math.min(Number(item.ms || item.timeoutMs || 500), 30000)));
+              }
+            } else if (act === 'scroll' && !item.selector) {
+              window.scrollBy({ top: Number(item.amount || 500) * (item.direction === 'up' ? -1 : 1), behavior: 'auto' });
+            } else {
+              if (!['click', 'type', 'select', 'check', 'uncheck', 'scroll'].includes(act)) throw new Error(`Unsupported action '${item.action}' (use click, type, select, check, uncheck, scroll or wait)`);
+              const el = findElement(item.selector) || await waitForElement(item.selector, item.timeoutMs || 2000, 'attached');
+              if (!el) throw new Error(`Element not found: ${item.selector}`);
+              flashInteractionHighlight(el);
+              const value = item.text !== undefined ? item.text : item.value;
+              if (act === 'click') {
+                el.click();
+              } else if (act === 'type') {
+                setNativeValue(el, value == null ? '' : String(value));
+              } else if (act === 'select') {
+                if (el.tagName.toLowerCase() !== 'select') throw new Error(`${item.selector} is not a <select>`);
+                const want = String(value == null ? '' : value).trim().toLowerCase();
+                const opt = [...el.options].find((o) => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want);
+                if (!opt) throw new Error(`No option '${value}' in ${item.selector}`);
+                el.value = opt.value;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              } else if (act === 'check' || act === 'uncheck') {
+                if (el.checked !== (act === 'check')) el.click();
+              } else if (act === 'scroll') {
+                el.scrollIntoView({ behavior: 'auto', block: 'center' });
+              }
             }
+            step.ok = true;
+            log.push(`${act} ${item.selector || ''}`.trim());
+          } catch (err) {
+            step.error = err.message;
           }
+          steps.push(step);
+          if (!step.ok && request.stopOnError) break;
         }
-        sendResponse({ result: results });
+        const failed = steps.filter((x) => !x.ok).length;
+        sendResponse({ result: { total: actions.length, ran: steps.length, succeeded: steps.length - failed, failed, steps, log } });
       } catch (e) {
         sendResponse({ error: e.message });
       }
@@ -2297,14 +2340,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ error: `Scroll target '${request.scrollToSelector}' not found.` });
           return true;
         }
-        el.scrollIntoView({ behavior: request.smooth !== false ? 'smooth' : 'auto', block: 'center' });
+        el.scrollIntoView({ behavior: request.smooth !== false && document.visibilityState === 'visible' ? 'smooth' : 'auto', block: 'center' });
         sendResponse({ result: `Scrolled to element '${request.scrollToSelector}'` });
         return true;
       }
 
       const amount = request.amount || 500;
       const direction = request.direction || 'down';
-      const behavior = request.smooth !== false ? 'smooth' : 'auto';
+      // Smooth scrolling is animated with requestAnimationFrame, which Chrome pauses in
+      // hidden tabs, so a background tab never moved. Jump instead when hidden.
+      const behavior = request.smooth !== false && document.visibilityState === 'visible' ? 'smooth' : 'auto';
 
       if (isWindow) {
         if (direction === 'down') window.scrollBy({ top: amount, behavior });

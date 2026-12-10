@@ -774,15 +774,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'batch_execute',
-        description: 'Executes an array of sequential browser actions (e.g. click, type, select) in a single high-speed payload roundtrip.',
+        description: 'Runs a list of steps in one round trip, in order. Step actions: click, type (text), select (value or option text), check, uncheck, scroll, wait (selector or ms). Each step waits for its element and the result lists every step with ok/error. Pass stopOnError:true to stop at the first failure.',
         inputSchema: {
           type: 'object',
           properties: {
             actions: {
               type: 'array',
               items: { type: 'object' },
-              description: 'List of action steps (e.g. [{ action: "CLICK_ELEMENT", selector: "#btn" }])'
+              description: 'Steps, e.g. [{ action: "type", selector: "#q", text: "hello" }, { action: "click", selector: "text=Search" }]'
             },
+            stopOnError: { type: 'boolean', description: 'Stop at the first failing step (default false)' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           },
           required: ['actions']
@@ -1370,7 +1371,8 @@ function classifyError(message) {
   const m = String(message || '');
   // Errors that already carry a code ("[CODE] message") keep it.
   const pre = /^\[([A-Z_]+)\]/.exec(m);
-  if (pre) return { code: pre[1], hint: CODE_HINTS[pre[1]] || 'See the error message.' };
+  // A generic [TOOL_ERROR] from another (older) bridge is classified again from its text.
+  if (pre && pre[1] !== 'TOOL_ERROR') return { code: pre[1], hint: CODE_HINTS[pre[1]] || 'See the error message.' };
   if (/^Unknown action/i.test(m))
     return { code: 'UNKNOWN_ACTION', hint: CODE_HINTS.UNKNOWN_ACTION };
   if (/not currently connected to the bridge|no chrome browser|not connected/i.test(m))
@@ -1445,7 +1447,7 @@ async function handleToolCall(request) {
         result = await askExtension('GET_AX_TREE', { tabId: args.tabId });
         break;
       case 'batch_execute':
-        result = await askExtension('BATCH_EXECUTE', { actions: args.actions, tabId: args.tabId });
+        result = await askExtension('BATCH_EXECUTE', { actions: args.actions, stopOnError: args.stopOnError, tabId: args.tabId });
         break;
       case 'highlight_element':
         result = await askExtension('HIGHLIGHT_ELEMENT', { 

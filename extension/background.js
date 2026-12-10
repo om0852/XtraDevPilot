@@ -550,9 +550,16 @@ async function handleAction(action, payload = {}) {
         throw new Error(`[TAB_LEASED] Tab ${tabId} is leased to ${lease.agent}, not to you.`);
       }
       tabLeases.delete(tabId);
-      if (getSticky(agent) === tabId) stickyByAgent.delete(agent);
+      let workingTab = getSticky(agent);
+      if (workingTab === tabId) {
+        // Fall back to another tab this agent still holds, so it keeps a home tab
+        // instead of drifting onto the active (user's) tab.
+        stickyByAgent.delete(agent);
+        workingTab = null;
+        for (const [id, l] of tabLeases) if (l.agent === agent && activeLease(id)) { workingTab = id; setStickyTab(id, agent); break; }
+      }
       saveAgentState(true);
-      return { released: !!lease, tabId };
+      return { released: !!lease, tabId, workingTab };
     }
     case 'GET_NETWORK_LOGS':
       return await getActiveTabLogs(networkLogsByTab, payload);
@@ -599,8 +606,8 @@ async function handleAction(action, payload = {}) {
     case 'TRACE_ACTION': {
       const targetTab = await resolveTargetTab(payload);
       const tabId = targetTab.id;
-      const initialHarCount = (harDataByTab[tabId] || []).length;
-      const initialNetLogCount = (networkLogsByTab[tabId] || []).length;
+      // Select by time, not by array position: the buffers are capped (oldest dropped).
+      const traceStart = Date.now() - 50;
 
       let actionResult = null;
       // The sub-action travels as `subAction` (a payload key named `action` is clobbered
@@ -615,16 +622,22 @@ async function handleAction(action, payload = {}) {
       const waitMs = Math.min(Math.max(payload.waitDurationMs || 1500, 200), 10000);
       await new Promise(r => setTimeout(r, waitMs));
 
-      const newHarEntries = (harDataByTab[tabId] || []).slice(initialHarCount);
-      const newNetLogs = (networkLogsByTab[tabId] || []).slice(initialNetLogCount);
+      const newHarEntries = (harDataByTab[tabId] || []).filter((r) => (r.startTime || 0) >= traceStart);
+      const newNetLogs = (networkLogsByTab[tabId] || []).filter((r) => (r.time || 0) >= traceStart);
 
-      const correlatedRequests = newHarEntries.map(e => ({
-        url: e.request.url,
-        method: e.request.method,
-        status: e.response.status,
-        statusText: e.response.statusText,
-        mimeType: e.response.content.mimeType,
-        sizeBytes: e.response.content.size,
+      // The buffers hold raw webRequest records ({url, method, statusCode, ...}), not HAR
+      // entries; reading e.request.url crashed with "Cannot read properties of undefined".
+      const header = (list, name) => {
+        const h = (list || []).find((x) => String(x.name).toLowerCase() === name);
+        return h ? h.value : undefined;
+      };
+      const correlatedRequests = newHarEntries.map((e) => ({
+        url: e.url,
+        method: e.method,
+        type: e.type,
+        status: e.statusCode,
+        statusLine: e.statusLine,
+        mimeType: header(e.responseHeaders, 'content-type'),
         timeMs: e.time,
         startedDateTime: e.startedDateTime
       }));
@@ -1885,6 +1898,29 @@ async function runInput(action, payload = {}) {
       const fresh = await pageState(tab.id);
       if (fresh) Object.assign(state, fresh);
     } else {
+      // Keys and keystroke typing have synthetic twins, so background tabs (the normal
+      // case with Do not disturb) still work: chords become key events, keystroke
+      // typing becomes a value set.
+      if (action === 'PRESS_KEYS') {
+        const pressed = [];
+        for (const chord of (Array.isArray(payload.keys) ? payload.keys : [payload.keys]).filter(Boolean)) {
+          const parts = String(chord).split('+').map((x) => x.trim()).filter(Boolean);
+          const key = parts.length > 1 ? parts[parts.length - 1] : String(chord);
+          const mods = parts.slice(0, -1).map((m) => m.toLowerCase());
+          await askContentScript('PRESS_KEY', {
+            ...payload, tabId: tab.id, key, selector: payload.selector,
+            ctrlKey: mods.includes('ctrl') || mods.includes('control'), shiftKey: mods.includes('shift'),
+            altKey: mods.includes('alt') || mods.includes('option'), metaKey: mods.includes('meta') || mods.includes('cmd') || mods.includes('command')
+          });
+          pressed.push(String(chord));
+          if (payload.delayMs) await sleep(Math.min(Number(payload.delayMs) || 0, 2000));
+        }
+        return { status: 'pressed', keys: pressed, inputMode: 'synthetic-hidden-tab', note: 'the tab is in the background, so synthetic key events were used' };
+      }
+      if (action === 'TYPE_TEXT' && payload.keystrokes) {
+        const res = await askContentScript('TYPE_TEXT', { ...payload, keystrokes: false, trusted: false, tabId: tab.id });
+        return decorate(res, 'synthetic-hidden-tab', 'the tab is in the background, so the text was set directly instead of typed key by key');
+      }
       // Drags crawl in hidden tabs (timer throttling) and trusted-only gestures have
       // no synthetic twin, so fail fast instead of hanging until the bridge times out.
       if (trustedOnly || mouseKind === 'drag') {
