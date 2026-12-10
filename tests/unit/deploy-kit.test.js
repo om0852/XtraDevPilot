@@ -11,10 +11,10 @@ const out = () => fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-kit-'));
 test('fills every template; JSON parses; ids and URLs filled; nothing left as a placeholder', () => {
   const dir = out();
   fillKit({ id: ID, updateUrl: 'https://intranet.example.com/xdp/update.xml', crxUrl: 'https://intranet.example.com/xdp/x.crx', out: dir });
-  for (const f of ['extension-settings.json', 'managed-policy.json', 'linux/xtradevpilot.json']) JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
-  const all = ['extension-settings.json', 'update.xml', 'windows-gpo.reg', 'macos-xtradevpilot.mobileconfig', 'linux/xtradevpilot.json'].map((f) => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n');
+  for (const f of ['chrome/extension-settings.json', 'edge/extension-settings.json', 'managed-policy.json', 'chrome/linux/xtradevpilot.json']) JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+  const all = ['chrome', 'edge'].flatMap((b) => ['extension-settings.json', 'update.xml', 'windows-gpo.reg', 'macos-xtradevpilot.mobileconfig', 'linux/xtradevpilot.json'].map((f) => fs.readFileSync(path.join(dir, b, f), 'utf8'))).join('\n');
   assert.doesNotMatch(all, /__[A-Z_]+__/);
-  const linux = JSON.parse(fs.readFileSync(path.join(dir, 'linux/xtradevpilot.json'), 'utf8'));
+  const linux = JSON.parse(fs.readFileSync(path.join(dir, 'chrome/linux/xtradevpilot.json'), 'utf8'));
   assert.equal(linux.ExtensionSettings[ID].installation_mode, 'force_installed');
   assert.deepEqual(linux['3rdparty'].extensions[ID].tools.denyCategories, ['file_write']);
   assert.ok(fs.existsSync(path.join(dir, 'install.ps1')));
@@ -32,7 +32,7 @@ test('the .reg uses nested keys, numbered list values, dwords and a JSON Extensi
 test('the .mobileconfig has both payloads', () => {
   const dir = out();
   fillKit({ id: ID, updateUrl: 'https://intranet.example.com/u.xml', out: dir });
-  const m = fs.readFileSync(path.join(dir, 'macos-xtradevpilot.mobileconfig'), 'utf8');
+  const m = fs.readFileSync(path.join(dir, 'chrome/macos-xtradevpilot.mobileconfig'), 'utf8');
   assert.equal((m.match(/<string>com\.apple\.ManagedClient\.preferences<\/string>/g) || []).length, 2);
   assert.match(m, /<key>com\.google\.Chrome<\/key>/);
   assert.match(m, new RegExp(`<key>com\\.google\\.Chrome\\.extensions\\.${ID}</key>`));
@@ -54,6 +54,34 @@ test('invalid input is refused: bad id, http URL, policy keys or types not in th
 test('update.xml values are XML-escaped', () => {
   const dir = out();
   fillKit({ id: ID, updateUrl: "https://x.example.com/u.xml?a=1&b='2'", crxUrl: 'https://x.example.com/c.crx?x=$&', out: dir });
-  const u = fs.readFileSync(path.join(dir, 'update.xml'), 'utf8');
+  const u = fs.readFileSync(path.join(dir, 'chrome/update.xml'), 'utf8');
   assert.match(u, /codebase='https:\/\/x\.example\.com\/c\.crx\?x=\$&amp;'/);
+});
+
+const EDGE = 'ponmlkjihgfedcbaponmlkjihgfedcba';
+test('Edge: its own registry key, macOS domain com.microsoft.edgemac, separate id and update.xml', () => {
+  const dir = out();
+  fillKit({ chromeId: ID, edgeId: EDGE, chromeUpdateUrl: 'https://intranet.example.com/c.xml', edgeUpdateUrl: 'https://intranet.example.com/e.xml', out: dir });
+  const reg = fs.readFileSync(path.join(dir, 'edge/windows-gpo.reg'), 'utf8');
+  assert.match(reg, /\[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Edge\]/);
+  assert.match(reg, new RegExp(`Microsoft\\\\Edge\\\\3rdparty\\\\extensions\\\\${EDGE}\\\\policy`));
+  assert.doesNotMatch(reg, /Google/);
+  const m = fs.readFileSync(path.join(dir, 'edge/macos-xtradevpilot.mobileconfig'), 'utf8');
+  assert.match(m, /<key>com\.microsoft\.edgemac<\/key>/);
+  assert.match(m, new RegExp(`<key>com\\.microsoft\\.edgemac\\.extensions\\.${EDGE}</key>`));
+  assert.match(fs.readFileSync(path.join(dir, 'edge/update.xml'), 'utf8'), new RegExp(`appid='${EDGE}'`));
+  assert.match(fs.readFileSync(path.join(dir, 'chrome/update.xml'), 'utf8'), new RegExp(`appid='${ID}'`));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'edge/extension-settings.json'), 'utf8'))[EDGE].update_url, 'https://intranet.example.com/e.xml');
+});
+
+test('--store: store update URLs, no update.xml; --browser edge writes only Edge', () => {
+  const dir = out();
+  const files = fillKit({ chromeId: ID, edgeId: EDGE, store: true, out: dir });
+  assert.ok(!files.some((f) => f.endsWith('update.xml')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'chrome/extension-settings.json'), 'utf8'))[ID].update_url, 'https://clients2.google.com/service/update2/crx');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'edge/extension-settings.json'), 'utf8'))[EDGE].update_url, 'https://edge.microsoft.com/extensionwebstorebase/v1/crx');
+  const d2 = out();
+  const only = fillKit({ id: EDGE, updateUrl: 'https://intranet.example.com/u.xml', browser: 'edge', out: d2 });
+  assert.ok(only.every((f) => f === 'managed-policy.json' || f.startsWith('edge/')));
+  assert.throws(() => fillKit({ id: ID, updateUrl: 'https://x.example.com', browser: 'firefox', out: out() }), KitError);
 });
