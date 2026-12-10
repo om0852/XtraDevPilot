@@ -8,6 +8,16 @@
   - Output opens in a sheet with Copy and Save.
   - The popup refreshes stop and Do not disturb state every 2 s, and shows "State unknown" when the background can't be reached.
 - **Confirm window restyled to match the popup.** Same buttons and behavior as before.
+- **Fixes from a live multi-agent sweep in Chrome.** Five agents ran in parallel: three tested leases, two tested 48 tools.
+  - `open_tab` no longer reports a timeout for a tab it opened. The extension's load wait counts from when the command arrived; the bridge waits the load time plus 8 s; after a timeout the bridge returns the opened tab instead of an error. Before, agents retried and opened duplicates.
+  - Reading a tab by `tabId` (snapshot, screenshot, tab info) no longer makes it the agent's working tab.
+  - A call without `agentId` never adopts another agent's leased tab as its working tab.
+  - `get_network_logs` also lists page and frame loads, plus failed requests of any type (for example a missing image).
+  - `record_user_flow` writes `page.check`/`uncheck` for checkboxes and radios, `selectOption` for selects, `setInputFiles` for file inputs. Before, a checkbox click became `fill(..., "on")`.
+  - `execute_script` returns the value of the last statement for scripts with several statements (it returned `null`).
+  - `extract_structured_data` returns the page's schema.org JSON-LD as `jsonLd`; new type `"jsonld"`.
+  - `extract_api_endpoints` keeps IP and `localhost` hosts as their own `primaryDomain` (it showed `0.1:47140`).
+  - `scroll_page` reports the real `maxScrollY`.
 
 ## 2.12.0 (2026-12-10): enterprise trust pack (free in every edition)
 
