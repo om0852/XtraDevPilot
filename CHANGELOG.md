@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Team licenses include multi-agent mode**, like Enterprise. Team and Enterprise now have the same product features; Enterprise adds the fleet kit, compliance documents and priority support.
+
 ## 2.10.0 (2026-12-10): admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
 
 Design: `docs/designs/2026-12-09-enterprise-edition.md` section 14. With no policy, everything behaves as before.

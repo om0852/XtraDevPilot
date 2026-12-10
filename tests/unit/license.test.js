@@ -32,8 +32,8 @@ test('a correctly signed enterprise license is valid and includes multi-agent', 
   assert.ok(hasFeature(st, 'multi-agent'));
 });
 
-test('team tier does not include multi-agent unless listed', () => {
-  assert.equal(hasFeature(verifyLicense(base({ tier: 'team' }), { publicKey: PUB }), 'multi-agent'), false);
+test('team tier includes multi-agent, like enterprise (owner decision 2026-12-10)', () => {
+  assert.equal(hasFeature(verifyLicense(base({ tier: 'team' }), { publicKey: PUB }), 'multi-agent'), true);
   assert.equal(hasFeature(verifyLicense(base({ tier: 'team', features: ['multi-agent'] }), { publicKey: PUB }), 'multi-agent'), true);
 });
 

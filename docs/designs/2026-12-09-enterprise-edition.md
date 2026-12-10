@@ -1368,3 +1368,25 @@ Built on branch `claude/vibrant-carson-aa4aec`. Readiness round 2 (Antigravity) 
 - Wire 107.
 - Live: `scenarios` 65/65 and `scenarios2` 64/68 with the policy code loaded. The 4 failures were one parallel-`open_tab` timeout (passed on two reruns) and its 3 dependent cases.
 - `tests/live/policy.mjs` needs to be the primary bridge. On the owner's machine an older 2.8.0 bridge from another session held the port, so it ran only as SKIP there; CI runs it.
+
+## 15. Owner decisions on editions and pricing (2026-12-10)
+
+These answer open questions 2, 3 and the open item of section 13.
+
+| Question | Decision |
+|---|---|
+| Pricing (Q2) | **Team $10 per user per month, Enterprise $30 per user per month.** |
+| Does Team include multi-agent mode? (section 13) | **Yes.** Team has the same product features as Enterprise. `TIER_FEATURES.team` includes `multi-agent`. |
+| Legal entity (Q3) | **None: the owner sells as a solo developer.** |
+| Support / SLA (Q3) | Still open. Proposed: email support, best effort, with a reply within 2 business days for Enterprise. No uptime SLA, since everything runs on the customer's machine. |
+
+**What Enterprise adds over Team at $30**, given that the product features are the same:
+- the fleet kit (Chrome policy templates, Intune and Google Admin guides, an install script);
+- the compliance documents (security whitepaper, data-handling statement, SBOM);
+- `audit export` and `policy apply` for central rollout;
+- priority support.
+
+**Selling as an individual.** Use a merchant of record, such as Lemon Squeezy or Paddle. It is the legal seller: it takes the payment, handles VAT/GST and invoices, and buyers accept its terms. The owner receives payouts as an individual, so no company is needed to start.
+- The licensing service and fulfilment stay as designed: a signed license file, verified offline.
+- Phase 2 adds a small issuing step after each sale. It runs from the purchase webhook, or by hand at first, using `scripts/issue-license.mjs`.
+- Larger customers may ask for a contract or a DPA, which needs a legal entity. Until then the product answers that with its design: XtraDevPilot receives no customer data, and everything runs locally. That makes a data-handling statement enough for most buyers. A company can be registered when the first customer that needs a signed contract appears.

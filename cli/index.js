@@ -341,7 +341,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         console.log(fmt.dim(`Features: ${st.features.join(', ') || '(none)'} | expires ${st.expiresAt}${st.inGrace ? ' (expired, in grace period)' : ''} | ${st.source}`));
       } else {
         console.log(fmt.info(`Community edition (${st.reason}).`));
-        console.log(fmt.dim('Multi-tab and multi-browser control are included. Multi-agent mode (agentId, tab leases) needs an Enterprise license: xtradevpilot license install <file>'));
+        console.log(fmt.dim('Multi-tab and multi-browser control are included. Multi-agent mode (agentId, tab leases) needs a Team or Enterprise license: xtradevpilot license install <file>'));
       }
       return 0;
     }

@@ -21,8 +21,10 @@ MCowBQYDK2VwAyEAoN8W3AKm+TzQWuLRPDY1qvryL/uM2jZ2Gd1JF7Lvb3c=
 `;
 
 // Features each tier includes (a license may also list extra features explicitly).
+// Owner decision 2026-12-10: Team gets the same product features as Enterprise; Enterprise
+// adds the fleet kit, compliance documents and priority support (design section 15).
 export const TIER_FEATURES = {
-  team: [],
+  team: ['multi-agent'],
   enterprise: ['multi-agent']
 };
 

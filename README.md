@@ -146,9 +146,9 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 
 ---
 
-## 🤝 Multi-Agent Mode (parallel subagents), Enterprise
+## 🤝 Multi-Agent Mode (parallel subagents), Team and Enterprise
 
-> **Edition:** multi-agent mode needs an **XtraDevPilot Enterprise** license.
+> **Edition:** multi-agent mode needs an **XtraDevPilot Team or Enterprise** license.
 > - The license is a signed file, verified offline with no phone-home. Install it with `xtradevpilot license install <file>`, and check it with `xtradevpilot license status` or the `license_status` tool.
 > - **Multi-tab control** (`tabId`, `list_tabs`, `open_tab`, including `newWindow`) and **multi-browser control** (`list_browsers`, `switch_browser`, `browserId`) are in every edition.
 > - Without a license, all agents share one working tab, as in 2.8.

@@ -438,7 +438,7 @@ try {
   await rpc4('tools/call', { name: 'click_element', arguments: { selector: '#ce', agentId: 'sub-1', tabId: 3 } }, 3);
   const ceMsg = received4.find((m) => m.action === 'CLICK_ELEMENT');
   check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);
-  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs an Enterprise license/.test(err4), err4.slice(-300));
+  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs a Team or Enterprise license/.test(err4), err4.slice(-300));
   const ceClaim = textOf(await rpc4('tools/call', { name: 'claim_tab', arguments: { tabId: 3 } }, 4));
   check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code":s*"LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
   const ceLeases = textOf(await rpc4('tools/call', { name: 'list_tab_leases', arguments: {} }, 5));

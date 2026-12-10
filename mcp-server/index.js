@@ -153,7 +153,7 @@ function editionOf(st) {
   return st && st.valid ? st.tier : 'community';
 }
 let warnedAgentIdUnlicensed = false;
-const MULTI_AGENT_LICENSE_MSG = '[LICENSE_REQUIRED] Multi-agent mode (agentId, tab leases, claim_tab / release_tab / list_tab_leases) is part of XtraDevPilot Enterprise. Multi-tab and multi-browser control work in every edition. See `xtradevpilot license status`.';
+const MULTI_AGENT_LICENSE_MSG = '[LICENSE_REQUIRED] Multi-agent mode (agentId, tab leases, claim_tab / release_tab / list_tab_leases) is part of XtraDevPilot Team and Enterprise. Multi-tab and multi-browser control work in every edition. See `xtradevpilot license status`.';
 function cleanAgentId(v, max = 64) {
   return String(v).replace(/[^A-Za-z0-9_.:@/-]/g, '_').slice(0, max);
 }
@@ -1638,7 +1638,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'claim_tab',
-        description: '[Enterprise] Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
+        description: '[Team/Enterprise] Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1650,7 +1650,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'release_tab',
-        description: '[Enterprise] Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
+        description: '[Team/Enterprise] Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1676,7 +1676,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'list_tab_leases',
-        description: '[Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
+        description: '[Team/Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
         inputSchema: { type: 'object', properties: {} }
       }
     ]),
@@ -1695,7 +1695,7 @@ const CODE_HINTS = {
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
   CSP_BLOCKED: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.',
-  LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
+  LICENSE_REQUIRED: 'This is a Team or Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
   EXTENSION_CONFLICT: 'Another extension has a frame in this page, so Chrome blocks debugger features (screenshots). Set its site access to On click.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
@@ -1737,7 +1737,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     agent = wantsAgentId ? `${AGENT_BASE}:${cleanAgentId(String(a.agentId).trim())}` : AGENT_BASE;
   } else if (wantsAgentId && !warnedAgentIdUnlicensed) {
     warnedAgentIdUnlicensed = true;
-    console.error('[DevPilot Bridge] agentId ignored: multi-agent mode needs an Enterprise license (all agents share one working tab).');
+    console.error('[DevPilot Bridge] agentId ignored: multi-agent mode needs a Team or Enterprise license (all agents share one working tab).');
   }
   return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined, agent }, () => handleToolCall(request));
 });
