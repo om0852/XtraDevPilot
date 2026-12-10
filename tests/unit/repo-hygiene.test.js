@@ -42,7 +42,7 @@ test('no personal data in shipped code', () => {
 test('no outbound hosts in shipped code', () => {
   // Hosts allowed to appear: loopback, documentation/spec links inside strings that are
   // never fetched (schemas, examples), and the Chrome Web Store / Playwright docs.
-  const ALLOWED = /^(127\.0\.0\.1|localhost|\[::1\]|example\.(com|org)|www\.w3\.org|json-schema\.org|schemas\.xmlsoap\.org|developer\.chrome\.com|chromewebstore\.google\.com|github\.com|www\.npmjs\.com|modelcontextprotocol\.io|playwright\.dev|io\.github\.morluto)$/i;
+  const ALLOWED = /^(127\.0\.0\.1|localhost|\[::1\]|example\.(com|org)|www\.w3\.org|json-schema\.org|schemas\.xmlsoap\.org|developer\.chrome\.com|chromewebstore\.google\.com|github\.com|www\.npmjs\.com|modelcontextprotocol\.io|playwright\.dev|io\.github\.morluto|http-intake\.logs\.(datadoghq\.com|datadoghq\.eu|us3\.datadoghq\.com|us5\.datadoghq\.com|ap1\.datadoghq\.com|ddog-gov\.com))$/i;
   const hits = [];
   for (const f of SHIPPED) {
     if (/\.d\.ts$/.test(f)) continue;

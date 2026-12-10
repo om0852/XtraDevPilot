@@ -14,6 +14,7 @@ import { exportAudit, ExportError } from '../src/audit/export.js';
 import { applyPolicy, removePolicy, ApplyError } from '../src/policy/apply.js';
 import { assertElevated, prepareMachineDir, writeFileSecure, MachineWriteError } from '../src/util/machine-write.js';
 import * as policy from '../src/policy/index.js';
+import * as vault from '../src/vault/index.js';
 import { createAuditLog, auditDir } from '../src/audit/index.js';
 
 // Agent-supplied paths: the built-in deny list plus the files.readRoots / writeRoots of the
@@ -133,6 +134,7 @@ ${fmt.bold('COMMANDS:')}
   ${fmt.cyan('policy apply <file> [--machine] [--dry-run]')} Install a policy (Team/Enterprise); --remove to undo
   ${fmt.cyan('audit tail|verify')}                      Read the audit log / check its hash chains
   ${fmt.cyan('audit export --format csv|jsonl')}        Export the audit log with a manifest (Team/Enterprise)
+  ${fmt.cyan('vault test <ref>')}                      Check a vault secret ref resolves (never prints it)
 
 ${fmt.bold('GLOBAL OPTIONS:')}
   --json                     Output strictly structured JSON for AI tools & automation
@@ -269,6 +271,23 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       console.log(fmt.cyan("\nYour AI agent can now drive, inspect, automate, and test via Xtra DevPilot!"));
     }
     return 0;
+  }
+
+  // Vault: check a credential ref resolves on this machine, never printing the secret (trust pack 6.6).
+  if (command === 'vault') {
+    const sub = (positional[1] || '').toLowerCase();
+    const ref = positional[2];
+    if (sub !== 'test' || !ref) { console.error(fmt.error('Usage: xtradevpilot vault test <ref> [--json]')); return 2; }
+    try {
+      const value = await vault.resolveSecret(ref);
+      const out = { ok: true, ref, length: value.length };
+      if (flags.json) fmt.printJson(out); else console.log(fmt.success(`${ref} resolves (${value.length} characters). The value is not shown.`));
+      return 0;
+    } catch (e) {
+      const code = e instanceof vault.VaultError ? e.code : 'CREDENTIAL_UNAVAILABLE';
+      if (flags.json) fmt.printJson({ ok: false, ref, code, error: e.message }); else console.error(fmt.error(e.message));
+      return e instanceof vault.VaultError ? e.exitCode : 1;
+    }
   }
 
   // License: works without a browser or bridge.

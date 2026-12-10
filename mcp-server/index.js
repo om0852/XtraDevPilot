@@ -785,14 +785,16 @@ function isPrimaryBridge() { return !!wss && !clientModeSocket; }
 function forwardToWebhooks(record) { for (const f of webhookForwarders.values()) f.enqueue(record); }
 
 function syncWebhooks(list) {
-  const want = new Map(list.map((w) => [w.url, w]));
-  for (const [url, f] of webhookForwarders) if (!want.has(url)) { f.close(0); webhookForwarders.delete(url); }
-  for (const [url, w] of want) {
-    if (webhookForwarders.has(url)) continue;
-    webhookForwarders.set(url, createWebhookForwarder({
-      url, authEnv: w.authEnv,
-      onDrop: (count, reason) => { try { if (auditLog) auditLog.append({ event: 'audit_dropped', count, reason, webhook: (() => { try { return new URL(url).origin; } catch (e) { return null; } })() }); } catch (e) {} }
-    }));
+  // Keyed by the whole webhook config, so changing any field restarts its forwarder (trust pack 6.5 item 20).
+  const want = new Map(list.map((w) => [w.key, w]));
+  for (const [key, f] of webhookForwarders) if (!want.has(key)) { f.close(0); webhookForwarders.delete(key); }
+  for (const [key, w] of want) {
+    if (webhookForwarders.has(key)) continue;
+    const forwarder = createWebhookForwarder({
+      config: { url: w.url, format: w.format, authEnv: w.authEnv, authFile: w.authFile, sentinel: w.sentinel, datadog: w.datadog },
+      onDrop: (count, reason) => { try { if (auditLog) auditLog.append({ event: 'audit_dropped', count, reason, webhook: forwarder.origin }); } catch (e) {} }
+    });
+    webhookForwarders.set(key, forwarder);
   }
 }
 
