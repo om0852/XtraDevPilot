@@ -524,12 +524,23 @@ async function loadAuditState() {
 const chunkKey = (seq) => `xdp.audit.ring.${Math.floor((seq - 1) / AUDIT_CHUNK) % AUDIT_CHUNKS}`;
 
 // Serialized through a promise chain, so concurrent completions never lose a record.
+// Values this worker filled with fill_credential (memory only, never stored): scrubbed from its
+// own audit records, like the bridge does for everything it returns or logs.
+const filledValues = new Set();
+function scrubFilledSecrets(v) {
+  if (!filledValues.size) return v;
+  if (typeof v === 'string') { let out = v; for (const sec of filledValues) out = out.split(sec).join('[SECRET]'); return out; }
+  if (Array.isArray(v)) return v.map(scrubFilledSecrets);
+  if (v && typeof v === 'object') { const o = {}; for (const [k, x] of Object.entries(v)) o[k] = scrubFilledSecrets(x); return o; }
+  return v;
+}
+
 function recordExtensionAudit(fields) {
   if (!PolicyCore || !auditEnabledByBridge) return Promise.resolve();
   auditChain = auditChain.then(async () => {
     const st = await loadAuditState();
     const seq = st.seq + 1;
-    let rec = { v: 1, src: 'extension', installSessionId: BROWSER_SESSION_ID, ts: new Date().toISOString(), seq, prev: st.prev, ...fields };
+    let rec = { v: 1, src: 'extension', installSessionId: BROWSER_SESSION_ID, ts: new Date().toISOString(), seq, prev: st.prev, ...scrubFilledSecrets(fields) };
     rec = self.XdpRedactCore ? self.XdpRedactCore.capEvent(rec, 2048) : rec;
     const line = JSON.stringify(rec);
     const key = chunkKey(seq);
@@ -955,6 +966,7 @@ async function handleAction(action, payload = {}) {
       if (!t || originOf(t.url) !== (payload.origins || [])[0] || (t.pendingUrl && originOf(t.pendingUrl) !== originOf(t.url))) {
         throw new Error('[CREDENTIAL_DENIED] the tab changed site before the fill');
       }
+      if (typeof payload.value === 'string' && payload.value.length >= 4) filledValues.add(payload.value);
       const r = await askContentScript('FILL_SECRET', { selector: payload.selector, value: payload.value, origins: payload.origins, submit: payload.submit, tabId: payload.tabId });
       lockSecretTab(payload.tabId);
       return r;

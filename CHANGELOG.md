@@ -18,6 +18,7 @@ Design: `docs/designs/2026-12-10-enterprise-trust-pack.md`. With no `pii` or `cr
 - **Microsoft Edge:**
   - the hello message reports `browser: edge|chrome`;
   - `fill-deploy-kit.mjs --browser chrome|edge|both`, separate Chrome and Edge IDs and update URLs, and `--store` for store-installed fleets; outputs move into `chrome/` and `edge/` folders.
+- **Policy changes reach the browser before the next tool call** (they used to arrive on a 2-second timer), so a just-edited policy applies to screenshots and credential checks at once.
 - **Store listing kit (`store/`):** listing text, permission justifications, privacy policy and submission steps for the Chrome Web Store and Edge Add-ons; `pack-extension.mjs --store`; `scripts/store-assets.mjs`; a `/privacy` page on the website.
 
 ## 2.11.0 (2026-12-10): paid plans, audit export, policy apply, fleet kit

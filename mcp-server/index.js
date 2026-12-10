@@ -446,6 +446,7 @@ async function startWebSocketServer(retryCount = 0) {
                 ? relayed
                 : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
               const relayManagedKey = managedKeyFor(data.browserId);
+              try { broadcastPolicy(); } catch (e) {}
               try { await relayPolicyGate(data, relayManagedKey, ws.clientName === 'xtradevpilot-mcp(client-mode)'); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
               if (data.action === 'GET_POLICY') {
                 result = policyReport();
@@ -836,7 +837,7 @@ function auditCall(c) {
       client: c.client, browserId: c.browserId ?? null, agent: c.agent || null, userLabel: policy.core.userLabelOf(layers),
       tabOrigin: c.tabUrl ? originOf(c.tabUrl) : null, tool: c.tool || null, action: c.action || null,
       category: c.tool ? (policy.core.TOOL_CATEGORY[c.tool] || null) : null,
-      args: redactArgs(c.tool, c.args || {}, st.includeArgs), decision: c.decision || 'allow', rule: c.rule ? outboundText(c.rule, piiConfig(c.managedKey)) : null,
+      args: vault.scrubValue(redactArgs(c.tool, c.args || {}, st.includeArgs)).value, decision: c.decision || 'allow', rule: c.rule ? outboundText(c.rule, piiConfig(c.managedKey)) : null,
       outcome: c.outcome, errorCode: c.errorCode || null, durationMs: c.durationMs, policyHash: policy.policyHashFor(c.managedKey),
       ...(c.relayedBy ? { relayedBy: c.relayedBy } : {}), ...(c.extra || {})
     };
@@ -1856,6 +1857,9 @@ async function handleToolCallInner(request, __t0, __audit) {
     const args = request.params.arguments || {};
     // Policy gate (design 14.3): tool and category rules here; domains in the extension.
     if (policy.core.TOOL_CATEGORY[request.params.name]) {
+      // Browsers get a just-edited policy before this call reaches them, not on the next 2 s tick
+      // (screenshot masking and credential checks run in the extension).
+      try { broadcastPolicy(); } catch (e) {}
       const gate = policy.decideTool({ tool: request.params.name, args, managedKey: managedKeyFor(callContext.getStore()?.browserId) });
       if (!gate.allow) { __audit.decision = 'deny'; __audit.rule = gate.rule; throw policyError(gate, request.params.name); }
       if (gate.confirm && BRIDGE_CONFIRMED_TOOLS.has(request.params.name)) {
