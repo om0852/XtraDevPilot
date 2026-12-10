@@ -123,7 +123,7 @@ function classifyOrigin(origin) {
 }
 
 // Fields of a relayed client command that must never be forwarded to the browser.
-const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent', '_client', '_srcPaths']);
+const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent', '_client', '_srcPaths', '_confirmedCategories']);
 
 // Multi-agent mode: every command reaching the extension carries an agent key, so each
 // agent gets its own working tab and tab leases. One key per MCP server process (one
@@ -431,7 +431,7 @@ async function startWebSocketServer(retryCount = 0) {
                 ? relayed
                 : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
               const relayManagedKey = managedKeyFor(data.browserId);
-              try { relayPolicyGate(data, relayManagedKey); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
+              try { relayPolicyGate(data, relayManagedKey, ws.clientName === 'xtradevpilot-mcp(client-mode)'); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
               if (data.action === 'GET_POLICY') {
                 result = policyReport();
               } else if (data.action === 'GET_BRIDGE_STATUS') {
@@ -623,10 +623,12 @@ function policyError(d, tool) {
 }
 
 // Gate for raw WS commands (14.3, 14.10 R1/R8). With no policy at all, behaviour stays as in 2.9.
-function relayPolicyGate(data, managedKey) {
+function relayPolicyGate(data, managedKey, fromClientMode = false) {
   const tool = policy.core.ACTION_TOOL[data.action];
   const strict = policy.hasPolicy();
   if (tool === policy.core.INTERNAL) {
+    // A client-mode server asks the primary's browser to confirm its Node-side work (R2).
+    if (data.action === 'CONFIRM_REQUEST' && fromClientMode) return;
     if (strict || data.action === 'CONFIRM_REQUEST') throw new Error(`[UNKNOWN_ACTION] ${data.action} is internal and cannot be sent by a client.`);
     return;
   }
@@ -683,6 +685,9 @@ async function bridgeStatus() {
 // Node-only records to the primary as {type:'AUDIT', event}.
 let auditLog = null;
 const webhookForwarders = new Map(); // url -> forwarder
+// Tools whose confirmation the bridge asks for up front (they write files themselves or
+// run several browser commands), instead of the extension prompting per command (14.8 B4).
+const BRIDGE_CONFIRMED_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'export_rea_evidence']);
 const NODE_ONLY_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'license_status', 'get_policy', 'get_bridge_status']);
 
 function currentAuditSettings() { return policy.core.auditSettings(policy.layersFor(undefined).layers); }
@@ -807,7 +812,15 @@ function computeTimeout(action, payload) {
     const per = (payload.delayMs != null ? Number(payload.delayMs) : 35) + 60;
     timeoutMs = Math.max(timeoutMs, String(payload.text || '').length * per + 8000);
   }
+  // A policy confirmation can keep a command waiting for the user (up to 60 s).
+  if (action === 'CONFIRM_REQUEST' || confirmActionSet().has(action)) timeoutMs = Math.max(timeoutMs, (Number(payload.timeoutMs) || 0) + 5000, 75000);
   return timeoutMs;
+}
+
+let confirmCache = { at: 0, set: new Set() };
+function confirmActionSet() {
+  if (Date.now() - confirmCache.at > 2000) confirmCache = { at: Date.now(), set: new Set(policy.confirmActions()) };
+  return confirmCache.set;
 }
 
 function sendViaClientMode(action, payload, timeoutMs) {
@@ -836,6 +849,7 @@ async function askExtension(action, payload = {}) {
   const ctxBrowser = ctx?.browserId;
   if (payload.browserId === undefined && ctxBrowser !== undefined) payload = { ...payload, browserId: ctxBrowser };
   if (payload._agent === undefined && ctx?.agent) payload = { ...payload, _agent: ctx.agent };
+  if (ctx?.confirmedCategories && ctx.confirmedCategories.length) payload = { ...payload, _confirmedCategories: ctx.confirmedCategories };
 
   if (clientModeSocket) {
     const { action: subAction, ...rest } = payload;
@@ -1718,6 +1732,20 @@ async function handleToolCallInner(request, __t0, __audit) {
     if (policy.core.TOOL_CATEGORY[request.params.name]) {
       const gate = policy.decideTool({ tool: request.params.name, args, managedKey: managedKeyFor(callContext.getStore()?.browserId) });
       if (!gate.allow) { __audit.decision = 'deny'; __audit.rule = gate.rule; throw policyError(gate, request.params.name); }
+      if (gate.confirm && BRIDGE_CONFIRMED_TOOLS.has(request.params.name)) {
+        const items = gate.confirmCategories.map((category) => ({ tool: request.params.name, category, origin: null }));
+        let r;
+        try {
+          r = await askExtension('CONFIRM_REQUEST', { items, argsSummary: JSON.stringify(redactArgs(request.params.name, args, 'redacted')).slice(0, 500) });
+        } catch (e) {
+          __audit.decision = 'deny'; __audit.rule = 'confirmation';
+          if (/^\[(CONFIRMATION_|POLICY_)/.test(e.message)) throw e;
+          throw new Error(`[CONFIRMATION_DENIED] No browser could show the confirmation (${e.message.slice(0, 120)}).`);
+        }
+        if (!r || (r.choice !== 'once' && r.choice !== 'session')) { __audit.decision = 'deny'; __audit.rule = 'confirmation'; throw new Error('[CONFIRMATION_DENIED] The user declined or did not answer within 60 s.'); }
+        const store = callContext.getStore();
+        if (store) store.confirmedCategories = gate.confirmCategories;
+      }
     }
     let result;
     switch (request.params.name) {
@@ -1889,7 +1917,8 @@ async function handleToolCallInner(request, __t0, __audit) {
           if (total > 25 * 1024 * 1024) throw new Error('drop_files is limited to 25 MB in total.');
           return { name: path.basename(abs), mimeType: DROP_MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream', base64: buf.toString('base64') };
         });
-        result = await askExtension('DROP_FILES', { files, selector: args.selector, x: args.x, y: args.y, timeoutMs: args.timeoutMs, tabId: args.tabId });
+        result = await askExtension('DROP_FILES', { files, selector: args.selector, x: args.x, y: args.y, timeoutMs: args.timeoutMs, tabId: args.tabId,
+          _srcPaths: list.map((fp) => readPath(String(fp))) });
         break;
       }
       case 'upload_file': {
@@ -1898,12 +1927,16 @@ async function handleToolCallInner(request, __t0, __audit) {
         const tabId = args.tabId;
 
         if (!inputPath) throw new Error('upload_file needs filePath.');
-        const candidatePaths = (path.isAbsolute(inputPath) || /^~[\\/]/.test(inputPath))
-          ? [readPath(inputPath)]
-          : [readPath(inputPath), readPath(path.join('..', inputPath))];
-
+        // Each candidate is checked on its own; refuse only when none is both allowed and present (14.8 M7).
+        const rawCandidates = (path.isAbsolute(inputPath) || /^~[\\/]/.test(inputPath)) ? [inputPath] : [inputPath, path.join('..', inputPath)];
+        const candidatePaths = [];
+        let policyRefusal = null;
+        for (const c of rawCandidates) {
+          try { candidatePaths.push(readPath(c)); } catch (e) { if (!policyRefusal) policyRefusal = e; }
+        }
         const resolvedPath = candidatePaths.find(p => fs.existsSync(p));
         if (!resolvedPath) {
+          if (policyRefusal) throw policyRefusal;
           throw new Error(`File not found at path: ${inputPath} (checked: ${candidatePaths.join(', ')})`);
         }
 
@@ -1925,6 +1958,7 @@ async function handleToolCallInner(request, __t0, __audit) {
         const mimeType = mimeMap[ext] || 'application/octet-stream';
 
         result = await askExtension('UPLOAD_FILE', {
+          _srcPaths: [resolvedPath],
           selector,
           base64,
           fileName,

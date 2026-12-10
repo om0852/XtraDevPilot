@@ -28,7 +28,7 @@ function makeChrome() {
   const windowsInfo = new Map([[1, { id: 1, focused: true }], [2, { id: 2, focused: false }]]);
   const log = { attach: [], detach: [] };
   const chrome = {
-    runtime: { id: 'abcdefghijklmnopabcdefghijklmnop', lastError: undefined, getManifest: () => ({ version: 'test' }), onMessage: ev(), onStartup: ev(), onInstalled: ev(), getPlatformInfo: () => {} },
+    runtime: { id: 'abcdefghijklmnopabcdefghijklmnop', lastError: undefined, getManifest: () => ({ version: 'test' }), getURL: (p) => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${p}`, onMessage: ev(), onStartup: ev(), onInstalled: ev(), getPlatformInfo: () => {} },
     storage: {
       local: area('local'), session: area('session'),
       managed: { get: (k, cb) => { if (store.managedError) { chrome.runtime.lastError = { message: store.managedError }; cb(undefined); chrome.runtime.lastError = undefined; return; } cb(store.managed || {}); } },
@@ -44,6 +44,7 @@ function makeChrome() {
       sendMessage: (id, m, cb) => { if (m && m.action === 'PAGE_STATE') return cb && cb({ result: pageStates.get(id) || { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: null } }); return cb && cb(); }
     },
     windows: {
+      onRemoved: ev(),
       create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
       get: (id, cb) => cb(windowsInfo.get(id)),
       update: (id, o, cb) => { created.windowUpdates.push([id, o]); cb && cb(); },
@@ -72,7 +73,8 @@ async function load(seed) {
   const ctx = vm.createContext({
     chrome: env.chrome, console: { log() {}, error() {}, warn() {} }, WebSocket: FakeWS,
     navigator: { userAgent: 'test', platform: 'test' },
-    setTimeout: (f, ms) => { const t = setTimeout(f, Math.min(ms, 5)); t.unref?.(); timers.push(t); return t; },
+    // Short waits run at once; 60 s+ deadlines (confirmation auto-deny) keep their real length.
+    setTimeout: (f, ms) => { const t = setTimeout(f, ms >= 60000 ? ms : Math.min(ms, 5)); t.unref?.(); timers.push(t); return t; },
     clearTimeout, setInterval: () => 0, clearInterval: () => {}, Promise, Date, Map, Set, JSON, Math, Error, URL, btoa, atob,
     self: { navigator: { platform: 'test' } },
     importScripts: (...files) => { for (const f of files) vm.runInContext(fs.readFileSync(new URL(`../../extension/${f}`, import.meta.url), 'utf8'), ctx, { filename: f }); }
@@ -462,4 +464,75 @@ test('audit ring: after 5000 records the oldest chunk is overwritten', async () 
   assert.equal(seqs[0], 101, 'chunk 0 (seq 1-100) was overwritten by seq 5001');
   assert.equal(seqs.at(-1), 5002);
   assert.equal(seqs.length, 4902);
+});
+
+// ---------------------------------------------------------------- confirmation prompts (6.2, 14.10 R2)
+async function answerNextConfirm(env, choice) {
+  for (let i = 0; i < 100; i++) {
+    const w = env.created.windows.filter((o) => o.type === 'popup').at(-1);
+    if (w && !w._answered) {
+      w._answered = true;
+      const reqId = new URL(w.url).searchParams.get('req');
+      env.chrome.runtime.onMessage._fire({ type: 'XDP_CONFIRM_RESULT', reqId, choice }, { url: w.url }, () => {});
+      return reqId;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('no confirmation window opened');
+}
+
+test('confirm: a confirm category opens one extension window; Allow once lets the action through', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/', _agent: 'A', background: true });
+  ctx.applyNodeLayers([{ source: 'machine', doc: { schemaVersion: 1, confirm: { categories: ['script'] } } }]);
+  const d = await ctx.enforcePolicy('EXECUTE_SCRIPT', { tabId: a.tabId, script: 'document.title' });
+  assert.equal(JSON.stringify(d.confirmCategories), '["script"]');
+  const p = ctx.confirmIfNeeded(d, 'EXECUTE_SCRIPT', { tabId: a.tabId, script: 'document.title' });
+  await answerNextConfirm(env, 'once');
+  await p;
+  const w = env.created.windows.filter((o) => o.type === 'popup').at(-1);
+  assert.equal(w.focused, true);
+  assert.match(w.url, /^chrome-extension:\/\/[a-p]+\/confirm\.html\?req=/);
+  const stored = Object.keys(env.store.session).filter((k) => k.startsWith('xdp.confirm.'));
+  assert.deepEqual(stored, [], 'the request is removed once answered');
+});
+
+test('confirm: a second request while one is open gets CONFIRMATION_BUSY; Deny refuses', async () => {
+  const { ctx, env } = await load();
+  ctx.applyNodeLayers([{ source: 'machine', doc: { schemaVersion: 1, confirm: { categories: ['file_write'] } } }]);
+  const first = ctx.requestConfirmation([{ tool: 'export_har', category: 'file_write', origin: 'https://a.example.com' }], '{}');
+  await assert.rejects(ctx.requestConfirmation([{ tool: 'export_har', category: 'file_write', origin: 'https://b.example.com' }], '{}'), /CONFIRMATION_BUSY/);
+  await answerNextConfirm(env, 'deny');
+  await assert.rejects(first, /CONFIRMATION_DENIED/);
+});
+
+test('confirm: Allow for this session skips the next prompt for that category and site, until Stop', async () => {
+  const { ctx, env } = await load();
+  const item = [{ tool: 'execute_script', category: 'script', origin: 'https://a.example.com' }];
+  const p = ctx.requestConfirmation(item, '{}');
+  await answerNextConfirm(env, 'session');
+  assert.equal(await p, 'session');
+  const windowsBefore = env.created.windows.length;
+  assert.equal(await ctx.requestConfirmation(item, '{}'), 'session');
+  assert.equal(env.created.windows.length, windowsBefore, 'no second window');
+  ctx.setStopped('user');
+  ctx.clearStopped();
+  const p2 = ctx.requestConfirmation(item, '{}');
+  await answerNextConfirm(env, 'once');
+  assert.equal(await p2, 'once', 'the grant was cleared by Stop');
+});
+
+test('confirm: only our own confirm page can answer', async () => {
+  const { ctx, env } = await load();
+  const p = ctx.requestConfirmation([{ tool: 'execute_script', category: 'script', origin: null }], '{}');
+  let settled = null;
+  p.then(() => { settled = 'allowed'; }, (e) => { settled = e.message; });
+  let reqId = null;
+  for (let i = 0; i < 100 && !reqId; i++) { const w = env.created.windows.filter((o) => o.type === 'popup').at(-1); if (w) reqId = new URL(w.url).searchParams.get('req'); else await new Promise((r) => setTimeout(r, 5)); }
+  env.chrome.runtime.onMessage._fire({ type: 'XDP_CONFIRM_RESULT', reqId, choice: 'once' }, { url: 'https://evil.example/' }, () => {});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settled, null, 'a message from a web page does not answer the prompt');
+  env.chrome.windows.onRemoved._fire(2); // the user closes the window instead
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(String(settled), /CONFIRMATION_DENIED/);
 });

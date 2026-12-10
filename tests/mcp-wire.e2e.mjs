@@ -519,6 +519,26 @@ try {
   const st = JSON.parse(textOf(await callTool('get_bridge_status', {})));
   check('get_bridge_status reports the audit file and last seq', st.audit && st.audit.enabled === true && st.audit.lastSeq > 0 && /bridge-(p\d+-)?\d{4}-\d{2}-\d{2}\.jsonl$/.test(st.audit.file || ''), st.audit);
 
+  // ---- Phase 1 confirmations (6.2, 14.8 B4, 14.10 R2)
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, confirm: { categories: ['file_write'] } }));
+  let beforeC = received.length;
+  const noAnswer = textOf(await callTool('reconstruct_source_tree', { inputDir: os.tmpdir(), outputDir: path.join(os.tmpdir(), 'xdp-wire-recon') }));
+  const askMsg = received.slice(beforeC).find((m) => m.action === 'CONFIRM_REQUEST');
+  check('confirm: a Node-side writer asks the browser first (CONFIRM_REQUEST with the items)', askMsg && askMsg.items && askMsg.items[0].tool === 'reconstruct_source_tree' && askMsg.items[0].category === 'file_write', askMsg);
+  check('confirm: no allow from the browser -> CONFIRMATION_DENIED', /"code":"CONFIRMATION_DENIED"/.test(noAnswer), noAnswer.slice(0, 200));
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: { choice: 'once' } }));
+  const allowed = textOf(await callTool('reconstruct_source_tree', { inputDir: path.join(os.tmpdir(), 'xdp-wire-no-such-dir'), outputDir: path.join(os.tmpdir(), 'xdp-wire-recon') }));
+  check('confirm: after Allow the tool runs (here it then fails on the missing folder, not on policy)', !/CONFIRMATION_DENIED|POLICY_DENIED/.test(allowed), allowed.slice(0, 200));
+  authed.send(JSON.stringify({ id: 9201, action: 'CONFIRM_REQUEST', items: [{ tool: 'x', category: 'script' }] }));
+  const forgedAsk = await nextMsg(authed);
+  check('confirm: a client cannot send CONFIRM_REQUEST', forgedAsk && forgedAsk.errorCode === 'UNKNOWN_ACTION', forgedAsk);
+  beforeC = received.length;
+  authed.send(JSON.stringify({ id: 9202, action: 'GET_TAB_INFO', _confirmedCategories: ['script', 'file_write'] }));
+  await nextMsg(authed);
+  const relayedTabInfo = received.slice(beforeC).find((m) => m.action === 'GET_TAB_INFO');
+  check('confirm: a client cannot forge _confirmedCategories (stripped on relay)', relayedTabInfo && !('_confirmedCategories' in relayedTabInfo), relayedTabInfo);
+  fs.rmSync(polFile);
+
   authed.close(); badAuth.close();
   ws.close();
 } catch (e) {

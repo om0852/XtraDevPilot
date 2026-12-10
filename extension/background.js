@@ -84,12 +84,13 @@ const LEASE_READ_ONLY = new Set([
   'LIST_TAB_LEASES', 'GET_AUTOMATION_STATE', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'OPEN_TAB',
   'CLAIM_TAB', 'RELEASE_TAB',
   'CLOSE_TAB', // checks each tab's lease itself
+  'CONFIRM_REQUEST',
   // Not tab-scoped: cookies belong to the browser profile, the extension to Chrome.
   'MANAGE_COOKIES', 'RELOAD_EXTENSION'
 ]);
 
 // Actions that must not have a default tab pinned (they treat tabId differently).
-const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE', 'CLOSE_TAB']);
+const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE', 'CLOSE_TAB', 'CONFIRM_REQUEST']);
 
 // ---------------------------------------------------------------------------
 // Do not disturb (default ON, popup toggle): automation never takes the user's focus
@@ -121,7 +122,7 @@ try {
 
 // Not checked for USER_ACTIVE: they don't touch the page the user is working in.
 const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
-  'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
+  'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'CONFIRM_REQUEST', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
 
 function getWindow(id) {
   return new Promise((r) => { try { chrome.windows.get(id, (w) => r(chrome.runtime.lastError ? null : w)); } catch (e) { r(null); } });
@@ -363,6 +364,8 @@ function broadcastToTabs(message) {
 
 function setStopped(reason) {
   stopState = { stopped: true, reason: reason || 'user', at: Date.now() };
+  try { chrome.storage.session.remove('xdp.grants'); } catch (e) {}
+  if (typeof confirmOpen !== 'undefined' && confirmOpen) confirmOpen.resolve('deny');
   automationStopped = true; // aborts in-flight trusted gestures
   try { chrome.storage.session.set({ [STOP_KEY]: stopState }); } catch (e) {}
   broadcastToTabs({ action: 'STOP_AUTOMATION' });
@@ -374,6 +377,7 @@ function clearStopped() {
   automationStopped = false;
   try { chrome.storage.session.set({ [STOP_KEY]: stopState }); } catch (e) {}
   try { chrome.storage.session.remove('xdp.sessionStart'); } catch (e) {}
+  try { chrome.storage.session.remove('xdp.grants'); } catch (e) {}
   broadcastToTabs({ action: 'RESUME_AUTOMATION' });
   try { chrome.action.setBadgeText({ text: '' }); } catch (e) {}
 }
@@ -578,6 +582,74 @@ async function commandTabUrl(action, payload, result) {
 }
 function originOfUrl(u) { try { const x = new URL(u); return x.origin === 'null' ? x.protocol : x.origin; } catch (e) { return null; } }
 
+// ---------------------------------------------------------------------------
+// Confirmation prompts (6.2, 14.10 R2): for a category in policy confirm.categories, the
+// user decides in an extension-origin window. One window at a time; a second request gets
+// CONFIRMATION_BUSY. No answer in 60 s (or closing the window) = Deny. "Allow for this
+// session" grants last until the next Stop or Resume.
+// ---------------------------------------------------------------------------
+const GRANTS_KEY = 'xdp.grants';
+let confirmOpen = null; // { reqId, windowId, resolve }
+const sessionGet = (keys) => new Promise((r) => { try { chrome.storage.session.get(keys, (x) => r(x || {})); } catch (e) { r({}); } });
+const sessionSet = (obj) => new Promise((r) => { try { chrome.storage.session.set(obj, () => r()); } catch (e) { r(); } });
+
+async function requestConfirmation(items, argsSummary) {
+  if (stopState.stopped) throw new Error('[CONFIRMATION_DENIED] Automation is stopped, so nothing is confirmed.');
+  // Reserve the one confirmation slot before any await, so two requests can't both open.
+  if (confirmOpen) throw new Error('[CONFIRMATION_BUSY] Another confirmation is open; retry in a few seconds.');
+  const reqId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let release = null;
+  confirmOpen = { reqId, windowId: null, resolve: (c) => { if (release) release(c); else confirmOpen = null; } };
+  let pending;
+  try {
+    const grants = (await sessionGet([GRANTS_KEY]))[GRANTS_KEY] || {};
+    pending = items.filter((it) => !grants[`${it.category}|${it.origin || 'node'}`]);
+  } catch (e) { pending = items; }
+  if (!pending.length) { confirmOpen = null; return 'session'; }
+  const key = `xdp.confirm.${reqId}`;
+  await sessionSet({ [key]: { items: pending, argsSummary: String(argsSummary || '').slice(0, 500), createdAt: Date.now() } });
+  if (!confirmOpen || confirmOpen.reqId !== reqId) { try { chrome.storage.session.remove(key); } catch (e) {} throw new Error('[CONFIRMATION_DENIED] The request was cancelled (automation stopped).'); }
+  const choice = await new Promise((resolve) => {
+    const finish = (c) => { if (!confirmOpen || confirmOpen.reqId !== reqId) return; clearTimeout(timer); confirmOpen = null; resolve(c); };
+    const timer = setTimeout(() => finish('deny'), 62000);
+    release = finish;
+    confirmOpen.resolve = finish;
+    try {
+      chrome.windows.create({ type: 'popup', url: chrome.runtime.getURL(`confirm.html?req=${encodeURIComponent(reqId)}`), focused: true, width: 460, height: 420 }, (w) => {
+        if (chrome.runtime.lastError || !w) return finish('deny');
+        if (confirmOpen && confirmOpen.reqId === reqId) confirmOpen.windowId = w.id;
+      });
+    } catch (e) { finish('deny'); }
+  });
+  try { chrome.storage.session.remove(key); } catch (e) {}
+  if (choice === 'session') {
+    const g = (await sessionGet([GRANTS_KEY]))[GRANTS_KEY] || {};
+    for (const it of pending) g[`${it.category}|${it.origin || 'node'}`] = true;
+    await sessionSet({ [GRANTS_KEY]: g });
+  }
+  if (choice !== 'once' && choice !== 'session') throw new Error('[CONFIRMATION_DENIED] The user declined or did not answer within 60 s.');
+  return choice;
+}
+try {
+  chrome.windows.onRemoved.addListener((id) => { if (confirmOpen && confirmOpen.windowId === id) confirmOpen.resolve('deny'); });
+} catch (e) {}
+function clearGrants() { try { chrome.storage.session.remove(GRANTS_KEY); } catch (e) {} }
+
+// The confirmation a policy decision asks for, after every other check passed (14.3).
+async function confirmIfNeeded(decision, action, payload) {
+  if (!decision || !decision.confirm) return;
+  const already = new Set(Array.isArray(payload._confirmedCategories) ? payload._confirmedCategories : []);
+  const cats = decision.confirmCategories.filter((c) => !already.has(c));
+  if (!cats.length) return;
+  let origin = null;
+  const tabUrl = await commandTabUrl(action, payload, null);
+  if (tabUrl) origin = originOfUrl(tabUrl);
+  else if (payload.url) origin = originOfUrl(String(payload.url));
+  const tool = PolicyCore.ACTION_TOOL[action];
+  const summary = self.XdpRedactCore ? JSON.stringify(self.XdpRedactCore.redactArgs(tool, payload, 'redacted', { extension: true })) : '';
+  await requestConfirmation(cats.map((category) => ({ tool, category, origin })), summary);
+}
+
 // session.maxMinutes: counted from the first command after the last resume (6.2).
 async function checkSessionLimit(action) {
   if (!PolicyCore || !policyActive()) return;
@@ -691,10 +763,11 @@ function connectWebSocket() {
         await agentStateReady;
         await dndReady;
         await checkSessionLimit(action);
-        await enforcePolicy(action, payload);
+        const decision = await enforcePolicy(action, payload);
         const leasedTab = await checkLease(action, payload);
         await checkUserActive(action, payload);
         if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
+        await confirmIfNeeded(decision, action, payload);
         let result = await handleAction(action, payload);
         const tabUrl = await commandTabUrl(action, payload, result);
         socket.send(JSON.stringify({ id, result, ...(tabUrl ? { meta: { tabUrl } } : {}) }));
@@ -754,6 +827,11 @@ async function getActiveTabLogs(logsObj, payload) {
 
 async function handleAction(action, payload = {}) {
   switch (action) {
+    case 'CONFIRM_REQUEST': {
+      const items = (Array.isArray(payload.items) ? payload.items : []).slice(0, 10).map((it) => ({ tool: String(it.tool || ''), category: String(it.category || ''), origin: it.origin ? String(it.origin) : null }));
+      if (!items.length) throw new Error('[CONFIRMATION_DENIED] Nothing to confirm.');
+      return { choice: await requestConfirmation(items, payload.argsSummary) };
+    }
     case 'STOP_AUTOMATION':
       setStopped('agent'); // a caller-supplied reason could block resume (14.8 M4)
       return { stopped: true };
@@ -2990,6 +3068,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     doNotDisturb = message.value !== false;
     try { chrome.storage.local.set({ [DND_KEY]: doNotDisturb }); } catch (e) {}
     sendResponse({ doNotDisturb });
+    return false;
+  }
+  if (message && message.type === 'XDP_CONFIRM_RESULT') {
+    // Only our own confirm page may answer (it runs at our extension origin).
+    if (sender && sender.url && sender.url.startsWith(chrome.runtime.getURL('confirm.html')) && confirmOpen && confirmOpen.reqId === message.reqId) {
+      confirmOpen.resolve(['once', 'session'].includes(message.choice) ? message.choice : 'deny');
+    }
+    sendResponse({ ok: true });
     return false;
   }
   if (message && message.type === 'XDP_EXPORT_AUDIT') {
