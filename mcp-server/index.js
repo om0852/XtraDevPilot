@@ -720,7 +720,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
             background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
-            emulateVisible: { type: 'boolean', description: 'Background tabs are told they are visible (and keep animation frames running) so sites that only render when visible still work. Default true; false keeps the real hidden state.' },
+            emulateVisible: { type: 'boolean', description: 'Tell the background tab it is visible (and keep animation frames running) for sites that only render when visible, e.g. Google Translate. Default false: it changes page behaviour and can break interactive apps.' },
             newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
           },
           required: ['url']

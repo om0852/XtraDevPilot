@@ -118,7 +118,8 @@ scenario('Flipkart: product search results', async () => {
   return `${n} product links`;
 });
 scenario('Google Translate: translate text and read the output', async () => {
-  const t = await openBg('https://translate.google.com/?sl=en&tl=hi&text=good%20morning&op=translate');
+  // Translate renders its output only when visible: ask for visible emulation.
+  const t = await openBg('https://translate.google.com/?sl=en&tl=hi&text=good%20morning&op=translate', { emulateVisible: true });
   const b = await blockedBy(t); if (b) return `skipped by site: ${b}`;
   const out = await until(t, "(() => { const e=document.querySelector('[jsname=\"W297wb\"], span[lang=\"hi\"]'); return e && e.textContent.trim() })()", 15000);
   expect(out, 'no translation');
@@ -178,8 +179,11 @@ async function askAi(name, url, composer, sendBtn, replySel) {
   const typed = await tool('type_text', { selector: composer, text: 'This is an automated test. Reply with exactly: XDP-OK', tabId: t });
   expect(typed.ok, typed.text.slice(0, 160));
   await sleep(500);
-  let sent = await tool('click_element', { selector: sendBtn, tabId: t, timeoutMs: 4000 });
-  if (!sent.ok) sent = await tool('press_key', { key: 'Enter', selector: composer, tabId: t });
+  // Enter is what a person presses; the send button is the fallback.
+  await tool('press_key', { key: 'Enter', selector: composer, tabId: t });
+  await sleep(1500);
+  const stillThere = await js(t, `(() => { const e=document.querySelector(${JSON.stringify(composer)}); return e ? /XDP-OK/.test(e.innerText||e.value||'') : false })()`);
+  if (stillThere) await tool('click_element', { selector: sendBtn, tabId: t, timeoutMs: 4000 });
   const reply = await until(t, `(() => { const r=[...document.querySelectorAll(${JSON.stringify(replySel)})]; if (r.length <= ${before}) return ''; const last=r[r.length-1].innerText||''; return /XDP-OK/.test(last) ? last.trim().slice(0,40) : '' })()`, 60000, 1000);
   if (!reply) {
     const stuck = await js(t, `(() => { const e=document.querySelector(${JSON.stringify(composer)}); return e ? (e.innerText||e.value||'').slice(0,60) : '' })()`);

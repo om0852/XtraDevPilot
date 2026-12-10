@@ -19,9 +19,10 @@ let harPendingRequests = {};
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
 const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
-// Tabs an agent opened in the background. Some sites only render when they are visible
-// (search results, translations), so these tabs are told they are visible and get
-// animation frames even while hidden. The user's own tabs are never touched.
+// Agent tabs opened with emulateVisible:true. Some sites only render when visible
+// (e.g. Google Translate's output), so these tabs are told they are visible and get
+// animation frames while hidden. Opt-in: it changes how a page behaves (it broke
+// sending in Gemini), so it is off by default. The user's own tabs are never touched.
 const visibleEmulationTabs = new Set();
 const LEASE_IDLE_MS = 10 * 60 * 1000; // an untouched lease lapses after 10 minutes
 const AGENT_STATE_KEY = 'xdp.agents';
@@ -512,7 +513,7 @@ async function handleAction(action, payload = {}) {
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
             saveAgentState(true);
-            if (payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
+            if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
@@ -520,7 +521,7 @@ async function handleAction(action, payload = {}) {
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
           createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
-            if (!tab.active && payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
+            if (!tab.active && payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, leasedTo: agent || undefined });
@@ -536,7 +537,7 @@ async function handleAction(action, payload = {}) {
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
           const openInstead = () => createTab({ url, active: false }).then((tab) => {
-            if (payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
+            if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, openedNewTab: true, note: 'Do-not-disturb: there was no working tab, so this opened a new background tab instead of navigating the tab you are using.' });
