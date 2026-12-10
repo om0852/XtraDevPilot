@@ -28,7 +28,11 @@ function stampOf(file) {
 
 /** Validate a policy document; returns { ok, layer?, error? }. */
 export function validatePolicy(doc, source = 'user') {
-  try { return { ok: true, layer: core.compile(doc, source) }; } catch (e) { return { ok: false, error: e.message }; }
+  const warnings = [];
+  if (doc && typeof doc === 'object' && 'userLabel' in doc && !/^managed/.test(source)) {
+    warnings.push('userLabel only has an effect in the Chrome managed policy; it is ignored in a policy file.');
+  }
+  try { return { ok: true, layer: core.compile(doc, source), warnings }; } catch (e) { return { ok: false, error: e.message, warnings }; }
 }
 
 function readFileLayer(source, file) {

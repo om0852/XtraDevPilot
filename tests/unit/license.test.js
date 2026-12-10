@@ -77,3 +77,46 @@ test('loadLicense skips a broken file and falls back to the machine license', ()
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+// ---- Phase 2 (design 2026-12-10-phase2 6.1, 6.8, 6.9)
+test('Team and Enterprise unlock audit-export and policy-apply; Enterprise adds its labels', () => {
+  const team = verifyLicense(base({ tier: 'team' }), { publicKey: PUB });
+  const ent = verifyLicense(base({ tier: 'enterprise' }), { publicKey: PUB });
+  for (const f of ['multi-agent', 'audit-export', 'policy-apply']) { assert.ok(hasFeature(team, f), f); assert.ok(hasFeature(ent, f), f); }
+  assert.ok(hasFeature(ent, 'fleet-kit') && hasFeature(ent, 'priority-support'));
+  assert.ok(!hasFeature(team, 'fleet-kit'));
+});
+
+test('paidThrough, daysLeft and graceDaysLeft', () => {
+  const now = Date.now();
+  const fresh = verifyLicense(base({ expiresAt: new Date(now + 10 * DAY).toISOString() }), { publicKey: PUB, now });
+  assert.equal(fresh.daysLeft, 10); assert.equal(fresh.graceDaysLeft, null); assert.equal(fresh.paidThrough, fresh.expiresAt); assert.equal(fresh.inGrace, false);
+  const grace = verifyLicense(base({ expiresAt: new Date(now - 3 * DAY).toISOString(), graceDays: 14 }), { publicKey: PUB, now });
+  assert.equal(grace.valid, true); assert.equal(grace.inGrace, true); assert.equal(grace.daysLeft, -3); assert.equal(grace.graceDaysLeft, 11);
+  const gone = verifyLicense(base({ expiresAt: new Date(now - 20 * DAY).toISOString(), graceDays: 14 }), { publicKey: PUB, now });
+  assert.equal(gone.valid, false); assert.equal(gone.graceDaysLeft, null);
+});
+
+test('requireFeature: returns the status when licensed, throws LICENSE_REQUIRED with the pricing link otherwise', async () => {
+  const { requireFeature, LicenseError, pricingUrl, userLicensePath } = await import('../../src/license/index.js');
+  fs.rmSync(userLicensePath(), { force: true });
+  fs.rmSync(path.join(process.env.XTRADEVPILOT_MACHINE_DIR, 'license.json'), { force: true });
+  assert.throws(() => requireFeature('audit-export', { publicKey: PUB }), (e) => e instanceof LicenseError && e.code === 'LICENSE_REQUIRED' && e.message.includes(pricingUrl()));
+  fs.mkdirSync(path.dirname(userLicensePath()), { recursive: true });
+  fs.writeFileSync(userLicensePath(), JSON.stringify(base({ tier: 'team' })));
+  assert.equal(requireFeature('audit-export', { publicKey: PUB }).tier, 'team');
+  fs.rmSync(userLicensePath());
+});
+
+test('the test public key is honoured only with NODE_ENV=test', async () => {
+  const { testPublicKey } = await import('../../src/license/index.js');
+  const saved = { env: process.env.NODE_ENV, key: process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY };
+  process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY = PUB;
+  process.env.NODE_ENV = 'production';
+  assert.equal(testPublicKey(), null);
+  assert.equal(verifyLicense(base()).valid, false);
+  process.env.NODE_ENV = 'test';
+  assert.equal(verifyLicense(base()).valid, true);
+  process.env.NODE_ENV = saved.env; if (saved.key === undefined) delete process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY; else process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY = saved.key;
+  if (saved.env === undefined) delete process.env.NODE_ENV;
+});

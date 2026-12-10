@@ -53,5 +53,8 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "xtradevpilot": {
+    "pricingUrl": "https://github.com/om0852/XtraDevPilot#pricing"
   }
 }

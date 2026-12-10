@@ -222,55 +222,95 @@ export function createAuditLog(opts = {}) {
     },
 
     /** Verify every chain. Returns {ok, chains: [{chain, checked, brokenAt?, anchorMissing?}]} */
-    verify({ from } = {}) {
+    /**
+     * Verify the chains. Files are read one at a time (they are daily, so bounded).
+     * With `from`, the first record in range must link to the last record before it (or to
+     * genesis or an anchor); there is no shortcut (Phase 2 design 6.8 B2).
+     * Returns {ok, chains: [{chain, checked, brokenAt?, anchorMissing?}]}.
+     */
+    verify({ from, to, includeExtension = true } = {}) {
       const { bridge, ext } = listFiles(dir);
       const chains = [];
-      // Bridge chain, plus the records the extension checks need.
+      // Chain-maintenance records (anchors, gaps) live in the bridge chains.
       const anchors = new Set();
       const extAnchors = new Map();
       const gaps = new Map();
-      const bridgeLines = [];
       for (const n of bridge) {
         for (const line of readLines(path.join(dir, n))) {
-          bridgeLines.push({ file: n, line });
+          if (!line.includes('"event":"audit_anchor"') && !line.includes('"event":"ext_anchor"') && !line.includes('"event":"audit_gap"')) continue;
           let r; try { r = JSON.parse(line); } catch (e) { continue; }
           if (r.event === 'audit_anchor') anchors.add(r.lastHash);
           if (r.event === 'ext_anchor') { if (!extAnchors.has(r.installSessionId)) extAnchors.set(r.installSessionId, new Set()); extAnchors.get(r.installSessionId).add(r.lastHash); }
           if (r.event === 'audit_gap') gaps.set(`${r.installSessionId}|${r.atSeq}|${r.expectedPrev}|${r.gotPrev}`, true);
         }
       }
-      const checkChain = (name, entries, firstOk, gapOk) => {
+      const checkFiles = (name, files, dayOf, startOk, gapOk) => {
         const res = { chain: name, checked: 0 };
+        const before = files.filter((n) => from && dayOf(n) < from);
+        const inRange = files.filter((n) => (!from || dayOf(n) >= from) && (!to || dayOf(n) <= to));
         let expected = null;
-        for (const { file, line } of entries) {
-          let r;
-          try { r = JSON.parse(line); } catch (e) { res.brokenAt = { file, reason: 'unparseable line' }; return res; }
-          if (expected === null) {
-            if (!firstOk(r.prev)) { res.anchorMissing = true; res.brokenAt = { file, seq: r.seq, reason: 'first record does not start the chain and no anchor matches' }; return res; }
-          } else if (r.prev !== expected && !gapOk(r, expected)) {
-            res.brokenAt = { file, seq: r.seq, reason: 'prev does not match the previous record' };
-            return res;
+        if (before.length) {
+          const lines = readLines(path.join(dir, before[before.length - 1]));
+          if (lines.length) expected = sha256(lines[lines.length - 1]);
+        }
+        let first = true;
+        for (const file of inRange) {
+          for (const line of readLines(path.join(dir, file))) {
+            let r;
+            try { r = JSON.parse(line); } catch (e) { res.brokenAt = { file, reason: 'unparseable line' }; return res; }
+            if (first) {
+              first = false;
+              const linked = expected !== null ? (r.prev === expected || gapOk(r, expected)) : startOk(r.prev);
+              if (!linked) {
+                if (expected === null) res.anchorMissing = true;
+                res.brokenAt = { file, seq: r.seq, reason: expected === null ? 'first record does not start the chain and no anchor matches' : 'first record in range does not link to the record before it' };
+                return res;
+              }
+            } else if (r.prev !== expected && !gapOk(r, expected)) {
+              res.brokenAt = { file, seq: r.seq, reason: 'prev does not match the previous record' };
+              return res;
+            }
+            expected = sha256(line);
+            res.checked++;
           }
-          expected = sha256(line);
-          res.checked++;
         }
         return res;
       };
-      const inRange = (n, re, idx) => !from || re.exec(n)[idx] >= from;
-      const chainNames = [...new Set(bridge.map(bridgeChainOf))];
-      for (const name of chainNames) {
-        const entries = bridgeLines.filter((e) => bridgeChainOf(e.file) === name && inRange(e.file, BRIDGE_RE, 2));
-        chains.push(checkChain(name, entries, (p) => p === GENESIS || anchors.has(p) || !!from, () => false));
+      for (const name of [...new Set(bridge.map(bridgeChainOf))]) {
+        chains.push(checkFiles(name, bridge.filter((n) => bridgeChainOf(n) === name), bridgeDayOf,
+          (p) => p === GENESIS || anchors.has(p), () => false));
       }
-      for (const [id, files] of ext) {
-        const entries = [];
-        for (const n of files) if (inRange(n, EXT_RE, 2)) for (const line of readLines(path.join(dir, n))) entries.push({ file: n, line });
-        const anc = extAnchors.get(id) || new Set();
-        chains.push(checkChain(`extension:${id}`, entries,
-          (p) => p === GENESIS || anc.has(p) || !!from || [...gaps.keys()].some((k) => k.startsWith(`${id}|`) && k.endsWith(`|${p}`)),
-          (r, expected) => gaps.has(`${id}|${r.seq}|${expected}|${r.prev}`)));
+      if (includeExtension) {
+        for (const [id, files] of ext) {
+          const anc = extAnchors.get(id) || new Set();
+          chains.push(checkFiles(`extension:${id}`, files, (n) => EXT_RE.exec(n)[2],
+            (p) => p === GENESIS || anc.has(p) || [...gaps.keys()].some((k) => k.startsWith(`${id}|`) && k.endsWith(`|${p}`)),
+            (r, expected) => gaps.has(`${id}|${r.seq}|${expected}|${r.prev}`)));
+        }
       }
       return { ok: chains.every((c) => !c.brokenAt), chains };
+    },
+
+    /**
+     * Every record in [from, to] (days, UTC, inclusive), chain by chain: the bridge chains,
+     * then (with includeExtension) each extension chain. Yields {chain, file, line, record}.
+     */
+    *records({ from, to, includeExtension = false } = {}) {
+      const { bridge, ext } = listFiles(dir);
+      const inRange = (d) => (!from || d >= from) && (!to || d <= to);
+      const order = [...new Set(bridge.map(bridgeChainOf))].sort((x, y) => (x === 'bridge' ? -1 : y === 'bridge' ? 1 : x.localeCompare(y)));
+      const groups = order.map((name) => [name, bridge.filter((n) => bridgeChainOf(n) === name && inRange(bridgeDayOf(n)))]);
+      if (includeExtension) for (const [id, files] of ext) groups.push([`extension:${id}`, files.filter((n) => inRange(EXT_RE.exec(n)[2]))]);
+      for (const [chainName, files] of groups) {
+        for (const file of files) {
+          for (const line of readLines(path.join(dir, file))) {
+            let record; try { record = JSON.parse(line); } catch (e) { continue; }
+            const day = typeof record.ts === 'string' ? record.ts.slice(0, 10) : null;
+            if (day && !inRange(day)) continue;
+            yield { chain: chainName, file, line, record };
+          }
+        }
+      }
     },
 
     /** The newest n records of the bridge chain (or one extension chain). */
