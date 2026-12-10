@@ -962,7 +962,11 @@ async function handleAction(action, payload = {}) {
           });
           return dataUrl;
         } catch (visErr) {
-          return await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId });
+          // A page that is itself a canvas can still be read; otherwise say why it
+          // failed instead of returning a drawn placeholder that looks like a screenshot.
+          const snap = await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId, realCanvasOnly: true }).catch(() => null);
+          if (snap) return snap;
+          throw new Error(`Could not capture tab ${tabId}: ${cdpErr.message}. It is in the background, so Chrome's visible-tab capture cannot be used either.`);
         }
       }
     }
@@ -1051,20 +1055,63 @@ async function executeInMainWorld(payload) {
   return out.value;
 }
 
+// chrome.userScripts (Chrome 135+, optional permission + the "Allow user scripts" switch
+// on the extension's details page) injects a code string into the page world. The
+// injected code is not eval, so the page's CSP does not block it, and it needs no
+// debugger, so other extensions' frames in the tab do not matter either.
+function userScriptsReady() {
+  try { return !!(chrome.userScripts && typeof chrome.userScripts.execute === 'function'); } catch (e) { return false; }
+}
+
+async function executeViaUserScript(payload) {
+  const tab = await resolveTargetTab(payload);
+  const src = String(payload.script || '').trim();
+  const hasReturn = /^\s*return\b/m.test(src);
+  // Same expression-vs-statements handling as the in-page path; JSON round trip keeps
+  // the result cloneable.
+  const body = hasReturn ? src : `try { return (${src}\n); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }`;
+  const code = `(async () => {
+    const __v = await (async () => { ${body}
+    })();
+    if (__v === undefined) return null;
+    try { return JSON.parse(JSON.stringify(__v)); } catch (e) { return Object.prototype.toString.call(__v); }
+  })()`;
+  let results;
+  try {
+    results = await chrome.userScripts.execute({ target: { tabId: tab.id, frameIds: [0] }, js: [{ code }], world: 'MAIN', injectImmediately: true });
+  } catch (e) {
+    // A statement list (not an expression) is a syntax error in the try/return form.
+    if (!hasReturn && /syntax/i.test(String(e && e.message))) {
+      results = await chrome.userScripts.execute({ target: { tabId: tab.id, frameIds: [0] }, js: [{ code: `(async () => { ${src}\n })()` }], world: 'MAIN', injectImmediately: true });
+    } else {
+      throw e;
+    }
+  }
+  const r = Array.isArray(results) ? results[0] : null;
+  if (r && r.error) throw new Error(String(r.error));
+  return r ? (r.result === undefined ? null : r.result) : null;
+}
+
 async function executeScriptWithFallback(payload) {
   try {
     return await executeInMainWorld(payload);
   } catch (err) {
     const msg = String((err && err.message) || err);
-    // CSP eval blocks and Trusted Types (e.g. Gemini) both stop the in-page path;
-    // the DevTools protocol evaluates outside those policies.
+    // CSP eval blocks and Trusted Types (e.g. Gemini, ChatGPT, Hacker News) stop the
+    // in-page path. Next: a user script (no eval, no debugger), then the DevTools protocol.
     if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type|trusted.?script/i.test(msg)) {
+      if (userScriptsReady()) {
+        try { return await executeViaUserScript(payload); } catch (usErr) { /* fall through to the debugger */ }
+      }
       try {
         return await evaluateViaDebugger(payload);
       } catch (dbgErr) {
         const d = String((dbgErr && dbgErr.message) || dbgErr);
-        if (/chrome-extension:\/\/ URL of different extension|cannot attach|another debugger/i.test(d)) {
-          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback could not attach: ${d}. Another extension (or open DevTools) is holding this tab. Close DevTools or disable that extension for this site, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
+        if (/chrome-extension:\/\/ URL of different extension|cannot attach|another debugger|attach timed out/i.test(d)) {
+          const how = userScriptsReady()
+            ? 'Close DevTools or disable that extension for this site'
+            : 'Turn on "Script fallback for strict sites" in the XtraDevPilot popup (one click, then switch on "Allow user scripts" on the extension details page)';
+          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback is not available here (${d}; another extension or DevTools holds this tab). ${how}, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
         }
         throw dbgErr;
       }
@@ -1094,9 +1141,28 @@ const inputChains = new Map();    // tabId -> Promise: input is serialized per t
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The debuggee for a tab: { tabId } normally. Some extensions (e.g. Jam, password
+// managers) put their own chrome-extension:// frame into pages, and Chrome then refuses a
+// tab-level attach from any other extension. Attaching to the page target itself
+// ({ targetId }) still works, so such tabs use that.
+const debuggeeByTab = new Map();   // tabId -> { targetId }
+const tabByTarget = new Map();     // targetId -> tabId
+function debuggeeFor(tabId) { return debuggeeByTab.get(tabId) || { tabId }; }
+function tabOfSource(src) {
+  if (!src) return null;
+  if (src.tabId != null) return src.tabId;
+  return src.targetId != null && tabByTarget.has(src.targetId) ? tabByTarget.get(src.targetId) : null;
+}
+function pageTargetOf(tabId) {
+  return new Promise((resolve) => chrome.debugger.getTargets((targets) => {
+    const t = (targets || []).find((x) => x.tabId === tabId && x.type === 'page');
+    resolve(t ? t.id : null);
+  }));
+}
+
 function dbgRaw(tabId, method, params) {
   return new Promise((resolve, reject) => {
-    chrome.debugger.sendCommand({ tabId }, method, params || {}, (r) =>
+    chrome.debugger.sendCommand(debuggeeFor(tabId), method, params || {}, (r) =>
       chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve(r));
   });
 }
@@ -1114,13 +1180,16 @@ function dbgForget(tabId) {
   const s = dbgSessions.get(tabId);
   if (s) clearTimeout(s.idleTimer);
   dbgSessions.delete(tabId);
+  const d = debuggeeByTab.get(tabId);
+  if (d) { tabByTarget.delete(d.targetId); debuggeeByTab.delete(tabId); }
 }
 
 const dbgDetaching = new Map(); // tabId -> Promise of an in-flight detach
 async function dbgDetach(tabId) {
   if (tabId == null || !dbgSessions.has(tabId)) return;
   dbgForget(tabId);
-  const p = new Promise((res) => chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; res(); }));
+  const debuggee = debuggeeFor(tabId);
+  const p = new Promise((res) => chrome.debugger.detach(debuggee, () => { void chrome.runtime.lastError; res(); }));
   dbgDetaching.set(tabId, p);
   try { await p; } finally { if (dbgDetaching.get(tabId) === p) dbgDetaching.delete(tabId); }
 }
@@ -1142,15 +1211,35 @@ async function dbgEnsure(tabId) {
   // callers for this tab wait for it and the cap can't be exceeded.
   const sess = { attaching: null, idleTimer: null, dragData: null, lastUsed: Date.now() };
   dbgSessions.set(tabId, sess);
-  const attachOnce = () => new Promise((res, rej) => chrome.debugger.attach({ tabId }, '1.3', () => {
-    const err = chrome.runtime.lastError;
-    if (!err) return res();
-    // A previous service-worker instance may still own the session: adopt it.
-    if (/already attached/i.test(err.message)) {
-      return dbgRaw(tabId, 'Runtime.evaluate', { expression: '1' }).then(res, () => rej(new Error(err.message)));
+  const attachTo = (debuggee) => new Promise((res, rej) => {
+    // Never wait forever on an attach (a hung attach used to block screenshots for 15 s).
+    const timer = setTimeout(() => rej(new Error('debugger attach timed out')), 5000);
+    chrome.debugger.attach(debuggee, '1.3', () => {
+      clearTimeout(timer);
+      const err = chrome.runtime.lastError;
+      if (!err) return res();
+      // A previous service-worker instance may still own the session: adopt it.
+      if (/already attached/i.test(err.message)) {
+        return new Promise((r2, j2) => chrome.debugger.sendCommand(debuggee, 'Runtime.evaluate', { expression: '1' }, () => chrome.runtime.lastError ? j2(new Error(err.message)) : r2()))
+          .then(res, rej);
+      }
+      rej(new Error(err.message));
+    });
+  });
+  const attachOnce = async () => {
+    try {
+      debuggeeByTab.delete(tabId);
+      await attachTo({ tabId });
+    } catch (e) {
+      if (!/different extension|chrome-extension:\/\//i.test(e.message)) throw e;
+      // Another extension's frame is in this tab: attach to the page target instead.
+      const targetId = await pageTargetOf(tabId);
+      if (!targetId) throw e;
+      await attachTo({ targetId });
+      debuggeeByTab.set(tabId, { targetId });
+      tabByTarget.set(targetId, tabId);
     }
-    rej(new Error(err.message));
-  }));
+  };
   sess.attaching = (async () => {
     if (dbgSessions.size > DBG_MAX_SESSIONS) {
       // Evict the least recently used session that is not mid-attach and has no input
@@ -1211,13 +1300,31 @@ async function dbgSend(tabId, method, params) {
 }
 
 chrome.debugger.onDetach.addListener((src) => {
-  if (src.tabId != null) dbgForget(src.tabId);
+  const tabId = tabOfSource(src);
+  if (tabId != null) dbgForget(tabId);
+});
+
+// Execution contexts seen per tab (only collected after Runtime.enable), used to aim
+// Runtime.evaluate at the main frame's page world explicitly.
+const execContextsByTab = new Map(); // tabId -> Map(contextId -> { frameId, isDefault })
+chrome.debugger.onEvent.addListener((src, method, params) => {
+  const tabId0 = tabOfSource(src);
+  if (tabId0 != null && method === 'Runtime.executionContextCreated' && params && params.context) {
+    const c = params.context;
+    if (!execContextsByTab.has(tabId0)) execContextsByTab.set(tabId0, new Map());
+    execContextsByTab.get(tabId0).set(c.id, { frameId: c.auxData && c.auxData.frameId, isDefault: !!(c.auxData && c.auxData.isDefault) });
+  } else if (tabId0 != null && method === 'Runtime.executionContextDestroyed' && execContextsByTab.has(tabId0)) {
+    execContextsByTab.get(tabId0).delete(params.executionContextId);
+  } else if (tabId0 != null && method === 'Runtime.executionContextsCleared') {
+    execContextsByTab.delete(tabId0);
+  }
 });
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
   // Fired when a trusted mouse drag starts a native HTML5 drag (draggable=true).
-  if (method === 'Input.dragIntercepted' && src.tabId != null) {
-    setDragData(src.tabId, params && params.data);
+  const tabId = tabOfSource(src);
+  if (method === 'Input.dragIntercepted' && tabId != null) {
+    setDragData(tabId, params && params.data);
   }
 });
 
@@ -2062,9 +2169,36 @@ async function evaluateViaDebugger(payload) {
   const hasReturn = /^\s*return\b/m.test(code);
   const exprWrap = `(async () => { ${hasReturn ? code : 'return (' + code + '\n);'} })()`;
   const stmtWrap = `(async () => { ${code} })()`;
+  let contextId;
+  let isolated = false;
   const runEval = async (expression) => send('Runtime.evaluate', {
-    expression, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true
+    expression, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true,
+    ...(contextId != null ? { contextId } : {})
   });
+
+  // When another extension has a frame in this tab, Chrome refuses a plain
+  // Runtime.evaluate ("Cannot access a chrome-extension:// URL of different extension").
+  // Aim it at the main frame's page world by context id; if Chrome refuses that too,
+  // use an isolated world, which can read the whole DOM but not page JS variables.
+  try {
+    await runEval('1');
+  } catch (probeErr) {
+    if (!/different extension|chrome-extension:\/\//i.test(probeErr.message)) throw probeErr;
+    const tree = await send('Page.getFrameTree', {});
+    const mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+    execContextsByTab.delete(tabId);
+    await send('Runtime.enable', {});
+    await sleep(150);
+    const ctxs = execContextsByTab.get(tabId) || new Map();
+    for (const [id, c] of ctxs) if (c.isDefault && c.frameId === mainFrameId) { contextId = id; break; }
+    let ok = false;
+    if (contextId != null) { try { await runEval('1'); ok = true; } catch (e) {} }
+    if (!ok) {
+      const w = await send('Page.createIsolatedWorld', { frameId: mainFrameId, worldName: 'xtradevpilot-eval', grantUniveralAccess: false });
+      contextId = w.executionContextId;
+      isolated = true;
+    }
+  }
 
   {
     let evalRes;
@@ -2435,7 +2569,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message && message.type === 'XDP_GET_STATE') {
-    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb }));
+    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb, userScripts: userScriptsReady() }));
     return true;
   }
 

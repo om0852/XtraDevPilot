@@ -1750,15 +1750,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           altKey: !!request.altKey
         };
 
-        el.dispatchEvent(new KeyboardEvent('keydown', eventInit));
+        const notCancelled = el.dispatchEvent(new KeyboardEvent('keydown', { ...eventInit, cancelable: true }));
         el.dispatchEvent(new KeyboardEvent('keypress', eventInit));
         el.dispatchEvent(new KeyboardEvent('keyup', eventInit));
 
-        if (key === 'Enter' && el.tagName === 'INPUT') {
-          el.blur();
-          if (el.form) {
-            el.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-          }
+        // Real Enter in a text field submits its form ("implicit submission") unless the
+        // page cancelled the keydown. A dispatched 'submit' event only ran handlers and
+        // never submitted, so search boxes (e.g. Wikipedia) did nothing.
+        const textLike = el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|color|range)$/i.test(el.type || '');
+        if (key === 'Enter' && textLike && el.form && notCancelled) {
+          if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+          else el.form.submit();
         }
 
         sendResponse({ result: `Key '${key}' pressed successfully.` });
@@ -2703,6 +2705,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (canvas) {
         const dataUrl = canvas.toDataURL('image/png');
         sendResponse({ result: dataUrl });
+      } else if (request.realCanvasOnly) {
+        sendResponse({ result: null });
       } else {
         const c = document.createElement('canvas');
         c.width = Math.max(window.innerWidth || 1200, 800);

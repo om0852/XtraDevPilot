@@ -11,6 +11,9 @@
     "cookies",
     "debugger"
   ],
+  "optional_permissions": [
+    "userScripts"
+  ],
   "host_permissions": [
     "<all_urls>"
   ],

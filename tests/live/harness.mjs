@@ -88,7 +88,7 @@ export async function runScenarios(S, h, ctx) {
   const results = [];
   const only = argValue('--only') ? Number(argValue('--only')) : null;
   for (const s of S) {
-    if (only && s.n !== only) continue;
+    if (only && s.n !== only && !/^setup/.test(s.name)) continue; // setup steps always run
     if (s.needsEnterprise && ctx.enterprise === false) { results.push({ ...s, status: 'SKIP', note: 'needs an Enterprise license' }); continue; }
     const t0 = Date.now();
     try {
