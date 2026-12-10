@@ -81,9 +81,8 @@ scenario('MDN: read a docs page (title, sections, code samples)', async () => {
   const t = await openBg('https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API');
   const w = await tool('wait_for_element', { selector: 'h1', timeoutMs: 10000, tabId: t });
   expect(w.ok, w.text.slice(0, 200));
-  const info = await js(t, "JSON.stringify({ h1: document.querySelector('h1').textContent.trim(), h2: document.querySelectorAll('h2').length, code: document.querySelectorAll('pre').length })");
-  const d = JSON.parse(info);
-  expect(/fetch/i.test(d.h1) && d.h2 > 2, info);
+  const d = await js(t, "({ h1: document.querySelector('h1').textContent.trim(), h2: document.querySelectorAll('h2').length, code: document.querySelectorAll('pre').length })");
+  expect(d && /fetch/i.test(d.h1) && d.h2 > 2, JSON.stringify(d));
   return `${d.h1}: ${d.h2} sections, ${d.code} code blocks`;
 });
 scenario('GitHub: read a public repo (README headings, files)', async () => {
