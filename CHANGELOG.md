@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: multi-agent mode (Enterprise)
+## 2.9.0 (2026-12-10): multi-agent mode (Enterprise), Do not disturb
 
 - **Do not disturb**, on by default with a switch in the extension popup: automation never takes your focus or works in the tab you are using.
   - `open_tab` opens in the background, and new windows open unfocused.
