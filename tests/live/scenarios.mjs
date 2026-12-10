@@ -3,6 +3,7 @@
 //
 //   node tests/live/scenarios.mjs            run everything
 //   node tests/live/scenarios.mjs --only 12  run one scenario by number
+//   node tests/live/scenarios.mjs --server <path/to/mcp-server/index.js>  test another install
 //
 // Uses only BACKGROUND tabs on a local test site (127.0.0.1:42910), never the tab you are
 // working in, and closes every tab it opened. Multi-agent scenarios need an Enterprise
@@ -27,7 +28,9 @@ const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-live-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ------------------------------------------------------------------ MCP client
-const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+// --server <path>: test another copy of the server, e.g. the globally installed package.
+const SERVER = process.argv.includes('--server') ? path.resolve(process.argv[process.argv.indexOf('--server') + 1]) : path.join(ROOT, 'mcp-server', 'index.js');
+const srv = spawn(process.execPath, [SERVER], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 srv.stderr.on('data', (d) => { stderr += d; });
 let buf = '';
