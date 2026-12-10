@@ -114,7 +114,11 @@ export function createWebhookForwarder({ config, url, authEnv, onDrop, fetchImpl
       clearInterval(tick);
       clearTimeout(retryTimer);
       retryTimer = null;
-      await Promise.race([flush(), new Promise((r) => { const t = setTimeout(r, capMs); if (t.unref) t.unref(); })]);
+      // The cap timer stays referenced: with a hung endpoint nothing else may keep the event loop
+      // alive, and an unref'd timer would end the process (or a test) before close() returns.
+      let capTimer;
+      await Promise.race([flush(), new Promise((r) => { capTimer = setTimeout(r, capMs); })]);
+      clearTimeout(capTimer);
     }
   };
 }

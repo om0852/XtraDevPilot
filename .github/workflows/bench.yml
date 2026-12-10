@@ -38,7 +38,7 @@ jobs:
         id: chrome
         run: |
           set -o pipefail
-          npx --yes @puppeteer/browsers@2 install chrome@stable --install-deps --path "$RUNNER_TEMP/cft" | tee cft.txt
+          npx --yes @puppeteer/browsers@2 install chrome@stable --path "$RUNNER_TEMP/cft" | tee cft.txt
           bin="$(tail -1 cft.txt | awk '{print $2}')"
           test -x "$bin" || { echo "Chrome for Testing not found: '$bin'"; exit 1; }
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
