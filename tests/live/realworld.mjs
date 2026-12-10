@@ -55,7 +55,7 @@ scenario('Wikipedia: search, open article, read heading + infobox table', async 
   await until(t, "location.search.includes('search=') || location.pathname !== '/wiki/Special:Search'", 8000);
   // Full-text results page: open the article.
   if (/search=/.test(await js(t, 'location.search'))) await tool('click_element', { selector: '.mw-search-result-heading a, .searchmatch', tabId: t });
-  const head = await until(t, "document.querySelector('#firstHeading') && document.querySelector('#firstHeading').textContent", 12000);
+  const head = await until(t, "(() => { const h = document.querySelector('#firstHeading'); return h && /browser/i.test(h.textContent) ? h.textContent : '' })()", 12000);
   expect(/browser/i.test(head || ''), `heading: ${head}`);
   const tbl = await tool('extract_structured_data', { type: 'table', tabId: t });
   expect(tbl.ok, tbl.text.slice(0, 160));
@@ -192,7 +192,21 @@ scenario('ChatGPT: send a test prompt and read the reply', async () => askAi('Ch
 scenario('Gemini: send a test prompt and read the reply', async () => askAi('Gemini', 'https://gemini.google.com/app',
   'rich-textarea .ql-editor, div[contenteditable="true"][role="textbox"]', 'button[aria-label*="Send"], button.send-button', 'model-response, message-content'), ai);
 
-const S2 = S.map((s) => (s.needsAi && !AI ? { ...s, fn: async () => 'skipped (run with --ai)' } : s));
+// Close each case's tabs as soon as it ends (Wikipedia stays open for the next cases),
+// so a run never piles up 20 heavy sites in the background.
+const keep = () => new Set([ctx.wiki].filter(Boolean));
+const withCleanup = (s) => ({ ...s, fn: async () => {
+  const before = new Set(h.opened);
+  try { return await s.fn(); } finally {
+    for (const id of [...h.opened]) {
+      if (!before.has(id) && !keep().has(id)) {
+        try { await tool('execute_script', { tabId: id, script: 'window.close()' }, 5000); } catch (e) {}
+        h.opened.delete(id);
+      }
+    }
+  }
+} });
+const S2 = S.map((s) => withCleanup(s.needsAi && !AI ? { ...s, fn: async () => 'skipped (run with --ai)' } : s));
 const results = await runScenarios(S2, h, ctx);
 await h.close();
 process.exit(results.some((r) => r.status === 'FAIL') ? 1 : 0);

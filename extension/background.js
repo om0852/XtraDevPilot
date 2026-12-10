@@ -259,7 +259,9 @@ function emulateVisiblePage() {
     window.requestAnimationFrame = (cb) => {
       if (!realHidden()) return raf(cb);
       const id = -(++seq);
-      timers.set(id, setTimeout(() => { timers.delete(id); cb(performance.now()); }, 16));
+      // ~10 fps is plenty for a page nobody is watching and keeps many background
+      // agent tabs from loading the CPU (60 fps in 20 tabs starved Chrome in tests).
+      timers.set(id, setTimeout(() => { timers.delete(id); cb(performance.now()); }, 100));
       return id;
     };
     window.cancelAnimationFrame = (id) => {
