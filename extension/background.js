@@ -341,7 +341,7 @@ const sessionReady = new Promise((resolve) => {
 // ---------------------------------------------------------------------------
 const STOP_KEY = 'xdp.stop';
 const AGENT_CAN_RESUME = true; // Community default; Phase 1 policy can turn it off
-const STOP_EXEMPT = new Set(['STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE']);
+const STOP_EXEMPT = new Set(['STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'LIST_TAB_LEASES', 'PAGE_STATE']);
 let stopState = { stopped: false, reason: null, at: null };
 const stopReady = new Promise((resolve) => {
   try {
@@ -373,8 +373,127 @@ function clearStopped() {
   stopState = { stopped: false, reason: null, at: null };
   automationStopped = false;
   try { chrome.storage.session.set({ [STOP_KEY]: stopState }); } catch (e) {}
+  try { chrome.storage.session.remove('xdp.sessionStart'); } catch (e) {}
   broadcastToTabs({ action: 'RESUME_AUTOMATION' });
   try { chrome.action.setBadgeText({ text: '' }); } catch (e) {}
+}
+
+// ---------------------------------------------------------------------------
+// Admin policy (Phase 1, design 14.3): Chrome managed policy (chrome.storage.managed) plus
+// the machine/user layers the bridge sends. Every decision uses the real tab URL.
+// ---------------------------------------------------------------------------
+try { importScripts('policy-core.js', 'redact-core.js'); } catch (e) { console.error('[DevPilot] policy core failed to load', e); }
+const PolicyCore = self.XdpPolicyCore;
+let managedPolicyDoc = null;
+let managedState = { ok: true, layer: null, error: null };
+let nodeLayerDocs = [];
+let policyLayers = PolicyCore ? [PolicyCore.defaultLayer()] : [];
+const SESSION_START_KEY = 'xdp.sessionStart';
+
+function rebuildPolicyLayers() {
+  if (!PolicyCore) return;
+  const out = [PolicyCore.defaultLayer()];
+  for (const d of nodeLayerDocs) {
+    try { out.push(PolicyCore.compile(d.doc, d.source)); } catch (e) { console.error('[DevPilot] ignoring an invalid policy layer from the bridge', d.source, e.message); }
+  }
+  if (managedState.layer) out.push(managedState.layer);
+  policyLayers = out;
+}
+function policyActive() { return policyLayers.length > 1; }
+function applyNodeLayers(docs) { nodeLayerDocs = Array.isArray(docs) ? docs : []; rebuildPolicyLayers(); }
+
+function loadManagedPolicy() {
+  return new Promise((resolve) => {
+    const done = (st, doc) => { managedState = st; managedPolicyDoc = doc; resolve(); };
+    try {
+      if (!PolicyCore) return done({ ok: true, layer: null, error: null }, null);
+      if (!chrome.storage.managed) return done({ ok: true, layer: null, error: null }, null);
+      chrome.storage.managed.get(null, (doc) => {
+        if (chrome.runtime.lastError) return done({ ok: false, layer: null, error: chrome.runtime.lastError.message }, null);
+        const d = doc && Object.keys(doc).length ? doc : null;
+        try { done({ ok: true, layer: d ? PolicyCore.compile(d, 'managed:' + BROWSER_SESSION_ID) : null, error: null }, d); }
+        catch (e) { done({ ok: false, layer: null, error: e.message }, d); }
+      });
+    } catch (e) { done({ ok: false, layer: null, error: e.message }, null); }
+  }).then(rebuildPolicyLayers);
+}
+// Never stays rejected (14.8 B6): a failed read is a state, re-read on every change.
+const policyReady = new Promise((resolve) => { setTimeout(() => sessionReady.then(loadManagedPolicy).then(resolve, resolve), 0); });
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'managed') return;
+    loadManagedPolicy().then(() => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try { socket.send(JSON.stringify({ type: 'POLICY_MANAGED', managedPolicy: managedPolicyDoc || {} })); } catch (e) {}
+      }
+    });
+  });
+} catch (e) {}
+
+function policyUrlAllowed(url, opts) {
+  if (!PolicyCore || !policyActive() || !url) return true;
+  return PolicyCore.urlAllowed(policyLayers, url, opts);
+}
+
+// Actions checked against their target only, never the current tab's URL (14.10 R10).
+const POLICY_URL_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'LIST_TABS', 'CLOSE_TAB', 'MANAGE_COOKIES', 'SET_VIEWPORT_SIZE',
+  'RELOAD_EXTENSION', 'GET_AUTOMATION_STATE', 'LIST_TAB_LEASES', 'RELEASE_TAB', 'LIST_BROWSERS', 'SWITCH_BROWSER']);
+
+// Throws [POLICY_UNAVAILABLE] / [POLICY_DENIED] / [UNKNOWN_ACTION]; returns the decision.
+async function enforcePolicy(action, payload) {
+  if (!PolicyCore) return null;
+  const tool = PolicyCore.ACTION_TOOL[action];
+  if (tool === PolicyCore.INTERNAL) return null; // the bridge refuses these from clients
+  const cat = tool ? PolicyCore.TOOL_CATEGORY[tool] : null;
+  if (cat === 'meta') return null;
+  if (!managedState.ok) throw new Error(`[POLICY_UNAVAILABLE] Managed policy could not be read (${managedState.error}).`);
+  if (!tool) {
+    if (policyActive()) throw new Error(`[UNKNOWN_ACTION] Unknown action ${action}.`);
+    return null;
+  }
+  if (!policyActive()) return null;
+  const urls = [];
+  let cookieDomains;
+  if (action === 'OPEN_TAB' || action === 'NAVIGATE') {
+    if (payload.url) urls.push(String(payload.url));
+  } else if (action === 'MANAGE_COOKIES') {
+    if (payload.url) urls.push(String(payload.url));
+    if (payload.domain) cookieDomains = [String(payload.domain)];
+  } else if (!POLICY_URL_EXEMPT.has(action)) {
+    let tab = null;
+    try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) {}
+    if (tab) {
+      urls.push(tab.url || tab.pendingUrl || 'about:blank');
+      if (tab.pendingUrl && tab.pendingUrl !== tab.url) urls.push(tab.pendingUrl);
+    }
+  }
+  const d = PolicyCore.decide(policyLayers, { tool, args: payload, urls, cookieDomains });
+  if (!d.allow) throw new Error(`[${d.code}] ${d.rule}: ${tool}`);
+  if (action === 'CLOSE_TAB' && payload.force) { // closing someone else's tab needs input rights (14.8 M6)
+    const f = PolicyCore.decide(policyLayers, { tool: 'click_element' });
+    if (!f.allow) throw new Error(`[${f.code}] ${f.rule}: close_tab force`);
+  }
+  return d;
+}
+
+// session.maxMinutes: counted from the first command after the last resume (6.2).
+async function checkSessionLimit(action) {
+  if (!PolicyCore || !policyActive()) return;
+  const tool = PolicyCore.ACTION_TOOL[action];
+  if (!tool || PolicyCore.TOOL_CATEGORY[tool] === 'meta' || tool === PolicyCore.INTERNAL) return;
+  const { maxMinutes } = PolicyCore.sessionSettings(policyLayers);
+  if (!maxMinutes) return;
+  const st = await new Promise((r) => { try { chrome.storage.session.get([SESSION_START_KEY], (x) => r(x || {})); } catch (e) { r({}); } });
+  let start = st[SESSION_START_KEY];
+  if (!start) { start = Date.now(); try { chrome.storage.session.set({ [SESSION_START_KEY]: start }); } catch (e) {} }
+  if (Date.now() - start > maxMinutes * 60000) {
+    setStopped('session_expired');
+    throw new Error(`[AUTOMATION_STOPPED] The session limit of ${maxMinutes} minutes set by policy was reached; the user can resume from the extension popup.`);
+  }
+}
+
+function agentCanResume() {
+  return !PolicyCore ? AGENT_CAN_RESUME : PolicyCore.sessionSettings(policyLayers).agentCanResume;
 }
 
 // 42820 is the fallback port of a second bridge. Only 127.0.0.1: "localhost" can resolve
@@ -383,6 +502,7 @@ const BRIDGE_URLS = ['ws://127.0.0.1:42819', 'ws://127.0.0.1:42820'];
 let bridgeUrlIndex = 0;
 
 let connectQueued = false;
+let helloRejected = false;
 function connectWebSocket() {
   // Every caller (startup, tab events, RECONNECT) waits for the persisted session id, so a
   // service-worker restart never registers as a new browser.
@@ -409,9 +529,12 @@ function connectWebSocket() {
     return;
   }
 
-  socket.onopen = () => {
+  socket.onopen = async () => {
     console.log(`[DevPilot] Connected to IDE Bridge at ${url}`);
+    await policyReady;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({
+      managedPolicy: managedPolicyDoc || {},
       role: 'extension',
       sessionId: BROWSER_SESSION_ID,
       protocol: PROTOCOL_VERSION,
@@ -435,17 +558,25 @@ function connectWebSocket() {
   socket.onmessage = async (event) => {
     try {
       const message = JSON.parse(event.data);
+      if ((message.type === 'HELLO_ACK' || message.type === 'POLICY_NODE_LAYERS') && Array.isArray(message.nodeLayers)) {
+        applyNodeLayers(message.nodeLayers);
+        return;
+      }
+      if (message.type === 'HELLO_REJECTED') { helloRejected = true; return; }
       if (!message.id || !message.action) return;
 
       const { id, action, ...payload } = message;
 
       try {
+        await policyReady;
         await stopReady;
         if (stopState.stopped && !STOP_EXEMPT.has(action)) {
-          throw new Error(`[AUTOMATION_STOPPED] Automation was stopped by the user${stopState.reason && stopState.reason !== 'user' ? ' (' + stopState.reason + ')' : ''}. Ask them to resume it from the extension popup${AGENT_CAN_RESUME ? ', or call resume_automation' : ''}.`);
+          throw new Error(`[AUTOMATION_STOPPED] Automation was stopped by the user${stopState.reason && stopState.reason !== 'user' ? ' (' + stopState.reason + ')' : ''}. Ask them to resume it from the extension popup${agentCanResume() ? ', or call resume_automation' : ''}.`);
         }
         await agentStateReady;
         await dndReady;
+        await checkSessionLimit(action);
+        await enforcePolicy(action, payload);
         const leasedTab = await checkLease(action, payload);
         await checkUserActive(action, payload);
         if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
@@ -461,10 +592,13 @@ function connectWebSocket() {
     }
   };
 
-  socket.onclose = () => {
-    console.log("[DevPilot] WebSocket disconnected. Reconnecting in 3s...");
+  socket.onclose = (ev) => {
+    // 4403 = refused by policy (one browser only): retry slowly (14.10 R14).
+    const slow = helloRejected || (ev && ev.code === 4403);
+    helloRejected = false;
+    console.log(`[DevPilot] WebSocket disconnected. Reconnecting in ${slow ? 60 : 3}s...`);
     if (heartbeatInterval) clearInterval(heartbeatInterval);
-    setTimeout(connectWebSocket, 3000);
+    setTimeout(connectWebSocket, slow ? 60000 : 3000);
   };
   
   socket.onerror = (error) => {
@@ -490,7 +624,9 @@ chrome.runtime.onInstalled.addListener(ensureConnected);
 async function getActiveTabLogs(logsObj, payload) {
   try {
     const tab = await resolveTargetTab(payload || {}, { updateSticky: false });
-    return logsObj[tab.id] || [];
+    const list = logsObj[tab.id] || [];
+    // Entries from origins the policy blocks are dropped at read time (6.2, 14.10 R13).
+    return policyActive() ? list.filter((e) => policyUrlAllowed(e && (e.url || e.origin))) : list;
   } catch (e) {
     return [];
   }
@@ -499,11 +635,12 @@ async function getActiveTabLogs(logsObj, payload) {
 async function handleAction(action, payload = {}) {
   switch (action) {
     case 'STOP_AUTOMATION':
-      setStopped(payload.reason || 'agent');
+      setStopped('agent'); // a caller-supplied reason could block resume (14.8 M4)
       return { stopped: true };
     case 'RESUME_AUTOMATION':
+      await policyReady;
       if (!stopState.stopped) return { resumed: false, stopped: false };
-      if (!AGENT_CAN_RESUME || stopState.reason !== 'user' && stopState.reason !== 'agent') {
+      if (!agentCanResume() || stopState.reason !== 'user' && stopState.reason !== 'agent') {
         throw new Error(`[AUTOMATION_STOPPED] Automation was stopped (${stopState.reason}); only the user can resume it from the extension popup.`);
       }
       clearStopped();
@@ -511,7 +648,8 @@ async function handleAction(action, payload = {}) {
     case 'GET_AUTOMATION_STATE': {
       let userScriptsPermission = false;
       try { userScriptsPermission = await chrome.permissions.contains({ permissions: ['userScripts'] }); } catch (e) {}
-      return { ...stopState, doNotDisturb, userScriptsPermission, userScriptsReady: userScriptsReady() };
+      return { ...stopState, doNotDisturb, userScriptsPermission, userScriptsReady: userScriptsReady(),
+        policy: { engine: !!PolicyCore, managed: !!managedState.layer, layers: Math.max(0, policyLayers.length - 1), error: managedState.ok ? null : managedState.error } };
     }
     case 'OPEN_TAB':
     case 'NAVIGATE': {
@@ -610,8 +748,8 @@ async function handleAction(action, payload = {}) {
             const lease = activeLease(t.id);
             return {
               id: t.id,
-              title: t.title,
-              url: t.url,
+              title: policyUrlAllowed(t.url || t.pendingUrl) ? t.title : '[blocked by policy]',
+              url: policyUrlAllowed(t.url || t.pendingUrl) ? t.url : '[blocked by policy]',
               active: t.active,
               working: t.id === mySticky,
               status: t.status,
@@ -764,8 +902,8 @@ async function handleAction(action, payload = {}) {
       const waitMs = Math.min(Math.max(payload.waitDurationMs || 1500, 200), 10000);
       await new Promise(r => setTimeout(r, waitMs));
 
-      const newHarEntries = (harDataByTab[tabId] || []).filter((r) => (r.startTime || 0) >= traceStart);
-      const newNetLogs = (networkLogsByTab[tabId] || []).filter((r) => (r.time || 0) >= traceStart);
+      const newHarEntries = (harDataByTab[tabId] || []).filter((r) => (r.startTime || 0) >= traceStart && policyUrlAllowed(r.url));
+      const newNetLogs = (networkLogsByTab[tabId] || []).filter((r) => (r.time || 0) >= traceStart && policyUrlAllowed(r.url));
 
       // The buffers hold raw webRequest records ({url, method, statusCode, ...}), not HAR
       // entries; reading e.request.url crashed with "Cannot read properties of undefined".
@@ -797,7 +935,8 @@ async function handleAction(action, payload = {}) {
     case 'EXPORT_HAR': {
       const targetTab = await resolveTargetTab(payload);
       const tabId = targetTab.id;
-      const entries = harDataByTab[tabId] || [];
+      const allEntries = harDataByTab[tabId] || [];
+      const entries = policyActive() ? allEntries.filter((e) => policyUrlAllowed(e && e.url)) : allEntries;
       const harLog = buildHarLog(tabId, targetTab.title, targetTab.url, entries);
 
       if (payload.clearAfterExport) {
@@ -810,6 +949,7 @@ async function handleAction(action, payload = {}) {
       const targetTab = await resolveTargetTab(payload);
       const tabId = targetTab.id;
 
+      const policyBlocked = [];
       const collected = await askContentScript('COLLECT_SOURCE_URLS', { ...payload, tabId });
       if (!collected) {
         throw new Error("Failed to collect source resources from page.");
@@ -905,10 +1045,13 @@ async function handleAction(action, payload = {}) {
 
       async function fetchResource(task) {
         try {
+          // Policy: never fetch a blocked URL, nor follow a redirect onto one (14.8 B5).
+          if (!policyUrlAllowed(task.url)) { policyBlocked.push(task.url); return null; }
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 6000);
           const res = await fetch(task.url, { credentials: 'include', signal: controller.signal });
           clearTimeout(timeoutId);
+          if (res.url && res.url !== task.url && !policyUrlAllowed(res.url)) { policyBlocked.push(task.url); return null; }
 
           if (!res.ok) return null;
           const contentType = res.headers.get('content-type') || '';
@@ -1009,6 +1152,7 @@ async function handleAction(action, payload = {}) {
       return {
         totalFiles: filesToDownload.length,
         files: filesToDownload,
+        ...(policyBlocked.length ? { blocked: policyBlocked } : {}),
         manifest
       };
     }
@@ -1022,7 +1166,8 @@ async function handleAction(action, payload = {}) {
           if (payload.url) filter.url = payload.url;
           chrome.cookies.getAll(filter, (cookies) => {
             if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-            resolve(cookies.map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly })));
+            const visible = policyActive() ? cookies.filter((c) => policyUrlAllowed(c.domain, { cookie: true })) : cookies;
+            resolve(visible.map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly })));
           });
         } else if (op === 'get') {
           chrome.cookies.get({ url: payload.url, name: payload.name }, (cookie) => {
@@ -2728,7 +2873,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message && message.type === 'XDP_GET_STATE') {
-    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb, userScripts: userScriptsReady() }));
+    Promise.all([stopReady, dndReady, policyReady]).then(() => sendResponse({ ...stopState, stopReason: stopState.reason, doNotDisturb, userScripts: userScriptsReady(),
+      agentCanResume: agentCanResume(), policy: { managed: !!managedState.layer, layers: Math.max(0, policyLayers.length - 1), error: managedState.ok ? null : managedState.error } }));
     return true;
   }
 
@@ -2791,7 +2937,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'CONSOLE_LOG' && sender.tab) {
     const tabId = sender.tab.id;
     if (!consoleLogsByTab[tabId]) consoleLogsByTab[tabId] = [];
-    consoleLogsByTab[tabId].push(message.data);
+    let origin = null;
+    try { origin = new URL(sender.url || sender.tab.url).origin; } catch (e) {}
+    consoleLogsByTab[tabId].push(message.data && typeof message.data === 'object' ? { ...message.data, origin } : message.data);
     if (consoleLogsByTab[tabId].length > 200) consoleLogsByTab[tabId].shift();
   }
 });

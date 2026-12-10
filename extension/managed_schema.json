@@ -1,0 +1,163 @@
+{
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "integer"
+    },
+    "userLabel": {
+      "type": "string"
+    },
+    "domains": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "block": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowCategories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "denyCategories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "properties": {
+        "cookies": {
+          "type": "string"
+        },
+        "storage": {
+          "type": "string"
+        },
+        "authHeaders": {
+          "type": "string"
+        },
+        "passwords": {
+          "type": "string"
+        },
+        "headerPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "confirm": {
+      "type": "object",
+      "properties": {
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "properties": {
+        "maxMinutes": {
+          "type": "integer"
+        },
+        "allowMultiBrowser": {
+          "type": "boolean"
+        }
+      }
+    },
+    "stopButton": {
+      "type": "object",
+      "properties": {
+        "agentCanResume": {
+          "type": "boolean"
+        }
+      }
+    },
+    "files": {
+      "type": "object",
+      "properties": {
+        "readRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "writeRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "includeArgs": {
+          "type": "string"
+        },
+        "retentionDays": {
+          "type": "integer"
+        },
+        "webhook": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "authEnv": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "bridge": {
+      "type": "object",
+      "properties": {
+        "extensionIdPin": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

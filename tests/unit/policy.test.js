@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const require = createRequire(import.meta.url);
-const P = require('../../extension/policy-core.cjs');
+const P = require('../../extension/policy-core.js');
 
 const layers = (...docs) => [P.defaultLayer(), ...docs.map((d, i) => P.compile(d.doc || d, d.source || `user${i || ''}`))];
 const verdict = (L, req) => { const r = P.decide(L, req); return r.allow ? 'allow' : r.rule; };

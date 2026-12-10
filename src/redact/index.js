@@ -5,7 +5,7 @@
 import { createRequire } from 'node:module';
 
 // Shared with the extension (14.10 R5): masking and audit-argument summaries.
-const core = createRequire(import.meta.url)('../../extension/redact-core.cjs');
+const core = createRequire(import.meta.url)('../../extension/redact-core.js');
 export const maskValue = core.maskValue;
 export const redactArgs = core.redactArgs;
 export const capEvent = core.capEvent;

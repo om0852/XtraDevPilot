@@ -1,13 +1,13 @@
 // Node side of the policy engine (design 6.2, 14.3, 14.10): loads the machine and user
 // policy files, keeps the managed layer each browser reports, and answers tool and path
 // decisions for the bridge and the CLI. The rules themselves live in
-// extension/policy-core.cjs, shared with the extension.
+// extension/policy-core.js, shared with the extension.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { xtradevpilotHome, machineDir, resolveWithin, PathPolicyError } from '../util/safe-path.js';
 
-export const core = createRequire(import.meta.url)('../../extension/policy-core.cjs');
+export const core = createRequire(import.meta.url)('../../extension/policy-core.js');
 
 export function policyFiles() {
   return {

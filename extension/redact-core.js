@@ -1,7 +1,7 @@
 // XtraDevPilot redaction core: pure, synchronous, shared by the extension service worker
-// (importScripts, after policy-core.cjs) and Node (require). Design 14.10 R5.
+// (importScripts, after policy-core.js) and Node (require). Design 14.10 R5.
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./policy-core.cjs'));
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./policy-core.js'));
   else root.XdpRedactCore = factory(root.XdpPolicyCore);
 })(typeof self !== 'undefined' ? self : this, function (core) {
   'use strict';

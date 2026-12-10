@@ -20,7 +20,8 @@ function makeChrome() {
   const created = { tabs: [], windows: [], windowUpdates: [] };
   const area = (name) => ({
     get: (keys, cb) => { const out = {}; for (const k of [].concat(keys)) if (k in store[name]) out[k] = store[name][k]; cb(out); },
-    set: (obj, cb) => { Object.assign(store[name], obj); cb && cb(); }
+    set: (obj, cb) => { Object.assign(store[name], obj); cb && cb(); },
+    remove: (keys, cb) => { for (const k of [].concat(keys)) delete store[name][k]; cb && cb(); }
   });
   const attached = new Set();
   const pageStates = new Map();
@@ -28,7 +29,11 @@ function makeChrome() {
   const log = { attach: [], detach: [] };
   const chrome = {
     runtime: { id: 'abcdefghijklmnopabcdefghijklmnop', lastError: undefined, getManifest: () => ({ version: 'test' }), onMessage: ev(), onStartup: ev(), onInstalled: ev(), getPlatformInfo: () => {} },
-    storage: { local: area('local'), session: area('session') },
+    storage: {
+      local: area('local'), session: area('session'),
+      managed: { get: (k, cb) => { if (store.managedError) { chrome.runtime.lastError = { message: store.managedError }; cb(undefined); chrome.runtime.lastError = undefined; return; } cb(store.managed || {}); } },
+      onChanged: ev()
+    },
     tabs: {
       onRemoved: ev(), onActivated: ev(), onUpdated: ev(),
       get: (id, cb) => { const t = tabs.get(id); chrome.runtime.lastError = t ? undefined : { message: 'No tab' }; cb(t); chrome.runtime.lastError = undefined; },
@@ -69,7 +74,8 @@ async function load(seed) {
     navigator: { userAgent: 'test', platform: 'test' },
     setTimeout: (f, ms) => { const t = setTimeout(f, Math.min(ms, 5)); t.unref?.(); timers.push(t); return t; },
     clearTimeout, setInterval: () => 0, clearInterval: () => {}, Promise, Date, Map, Set, JSON, Math, Error, URL, btoa, atob,
-    self: { navigator: { platform: 'test' } }
+    self: { navigator: { platform: 'test' } },
+    importScripts: (...files) => { for (const f of files) vm.runInContext(fs.readFileSync(new URL(`../../extension/${f}`, import.meta.url), 'utf8'), ctx, { filename: f }); }
   });
   vm.runInContext(SRC, ctx, { filename: 'background.js' });
   await new Promise((r) => setTimeout(r, 30));
@@ -356,4 +362,77 @@ test('content-script actions reach the page under their own name (no case fallth
   const actions = ['GET_DOM', 'GET_CLEAN_DOM', 'GET_AX_TREE', 'BATCH_EXECUTE', 'HIGHLIGHT_ELEMENT', 'BATCH_FILL_FORM', 'WAIT_FOR_ELEMENT', 'SMART_SELECT_COMBOBOX', 'SCROLL_PAGE'];
   for (const act of actions) await ctx.handleAction(act, { tabId: a.tabId, _agent: 'A', selector: '#x' });
   assert.deepEqual(seen, actions);
+});
+
+// ---------------------------------------------------------------- Phase 1 policy (design 14.3)
+test('policy: with no policy nothing is checked, as in 2.9', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://anything.example.org', _agent: 'A', background: true });
+  assert.equal(await ctx.enforcePolicy('EXECUTE_SCRIPT', { tabId: a.tabId, _agent: 'A' }), null);
+});
+
+test('policy: read-only layer from the bridge blocks input, allows reads', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://site.example.com', _agent: 'A', background: true });
+  ctx.applyNodeLayers([{ source: 'user', doc: { schemaVersion: 1, tools: { allowCategories: ['read', 'navigate'] } } }]);
+  await assert.rejects(ctx.enforcePolicy('CLICK_ELEMENT', { tabId: a.tabId, selector: '#x' }), /\[POLICY_DENIED\] user:tools.allowCategories:input/);
+  assert.ok((await ctx.enforcePolicy('GET_DOM', { tabId: a.tabId })).allow);
+  assert.equal(await ctx.enforcePolicy('PAGE_STATE', { tabId: a.tabId }), null, 'internal helpers are not policy-checked here');
+});
+
+test('policy: domain rules use the real tab URL, targets of navigation, and mask blocked tabs', async () => {
+  const { ctx, env } = await load();
+  const ok = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/', _agent: 'A', background: true });
+  const bad = await ctx.handleAction('OPEN_TAB', { url: 'https://evil.example.net/', _agent: 'A', background: true });
+  ctx.applyNodeLayers([{ source: 'machine', doc: { schemaVersion: 1, domains: { allow: ['*.example.com'] } } }]);
+  assert.ok((await ctx.enforcePolicy('GET_CLEAN_DOM', { tabId: ok.tabId })).allow);
+  await assert.rejects(ctx.enforcePolicy('GET_CLEAN_DOM', { tabId: bad.tabId }), /machine:domains.allow/);
+  await assert.rejects(ctx.enforcePolicy('NAVIGATE', { tabId: ok.tabId, url: 'https://evil.example.net/' }), /machine:domains.allow/);
+  assert.ok((await ctx.enforcePolicy('NAVIGATE', { tabId: bad.tabId, url: 'https://app.example.com/' })).allow, 'a blocked tab may navigate back to an allowed URL');
+  assert.ok((await ctx.enforcePolicy('CLOSE_TAB', { tabId: bad.tabId })).allow, 'a blocked tab may be closed');
+  env.tabs.get(ok.tabId).pendingUrl = 'https://evil.example.net/redirected';
+  await assert.rejects(ctx.enforcePolicy('GET_DOM', { tabId: ok.tabId }), /domains.allow/, 'a pending navigation to a blocked URL counts');
+  const tabs = await ctx.handleAction('LIST_TABS', { _agent: 'A' });
+  assert.equal(tabs.find((t) => t.id === bad.tabId).url, '[blocked by policy]');
+  assert.equal(tabs.find((t) => t.id === bad.tabId).title, '[blocked by policy]');
+});
+
+test('policy: Chrome managed policy is a layer; a failed read fails closed with POLICY_UNAVAILABLE', async () => {
+  const { ctx, env } = await load({ local: {}, session: {} });
+  env.store.managed = { domains: { block: ['evil.example.net'] } };
+  await ctx.loadManagedPolicy();
+  await assert.rejects(ctx.enforcePolicy('NAVIGATE', { url: 'https://evil.example.net/' }), /managed:.*domains.block:evil.example.net/);
+  env.store.managedError = 'storage broken';
+  await ctx.loadManagedPolicy();
+  await assert.rejects(ctx.enforcePolicy('GET_TAB_INFO', {}), /\[POLICY_UNAVAILABLE\]/);
+  assert.equal(await ctx.enforcePolicy('LIST_TAB_LEASES', {}), null, 'meta actions still work');
+  delete env.store.managedError; env.store.managed = {};
+  await ctx.loadManagedPolicy();
+  assert.equal(await ctx.enforcePolicy('NAVIGATE', { url: 'https://evil.example.net/' }), null, 'an empty managed policy is no policy');
+});
+
+test('policy: cookie get_all drops blocked domains; an explicit blocked domain is refused', async () => {
+  const { ctx, env } = await load();
+  env.chrome.cookies = { getAll: (f, cb) => cb([{ name: 'a', value: '1', domain: '.bank.example' }, { name: 'b', value: '2', domain: 'ok.example.com' }]) };
+  ctx.applyNodeLayers([{ source: 'user', doc: { schemaVersion: 1, domains: { block: ['*.bank.example'] } } }]);
+  const all = await ctx.handleAction('MANAGE_COOKIES', { operation: 'get_all' });
+  assert.deepEqual(all.map((c) => c.name), ['b']);
+  await assert.rejects(ctx.enforcePolicy('MANAGE_COOKIES', { operation: 'get_all', domain: '.bank.example' }), /domains.block/);
+});
+
+test('policy: session limit stops automation; resume needs the user when agentCanResume is false', async () => {
+  const { ctx, env } = await load();
+  ctx.applyNodeLayers([{ source: 'machine', doc: { schemaVersion: 1, session: { maxMinutes: 1 }, stopButton: { agentCanResume: false } } }]);
+  env.store.session['xdp.sessionStart'] = Date.now() - 2 * 60000;
+  await assert.rejects(ctx.checkSessionLimit('GET_DOM'), /session limit of 1 minutes/);
+  await assert.rejects(ctx.handleAction('RESUME_AUTOMATION', {}), /only the user can resume/);
+  ctx.clearStopped();
+  assert.equal(env.store.session['xdp.sessionStart'], undefined, 'resume resets the session clock');
+});
+
+test('policy: an agent cannot stop with a reason that blocks resume', async () => {
+  const { ctx } = await load();
+  await ctx.handleAction('STOP_AUTOMATION', { reason: 'session_expired' });
+  const r = await ctx.handleAction('RESUME_AUTOMATION', {});
+  assert.equal(r.resumed, true);
 });

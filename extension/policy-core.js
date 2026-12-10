@@ -465,7 +465,7 @@
   }
 
   return {
-    CATEGORIES, TOOL_CATEGORY, ACTION_TOOL, INTERNAL, DEFAULT_DOC, PolicyError,
+    CATEGORIES, TOOL_CATEGORY, ACTION_TOOL, INTERNAL, DEFAULT_DOC, PolicyError, SCHEMA_SPEC: S,
     compile, defaultLayer, decide, urlAllowed, writesFile, subToolsOf,
     redactionLevel, headerPatterns, confirmCategoriesOf, sessionSettings, auditSettings, pinAllows,
     rootsPerLayer, userLabelOf, effective, policyHash, sha256Hex, canonicalJson

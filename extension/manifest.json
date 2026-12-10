@@ -54,5 +54,8 @@
       "world": "ISOLATED",
       "run_at": "document_start"
     }
-  ]
+  ],
+  "storage": {
+    "managed_schema": "managed_schema.json"
+  }
 }
