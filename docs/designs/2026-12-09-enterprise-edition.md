@@ -848,3 +848,37 @@ Accepted as is, and stated here:
 - Synthetic (non-debugger) input is not queued per tab. Leases already stop two agents from sharing a tab, and one agent's calls run in order.
 - `focusTab:true` may still cover another agent's window.
 
+## 13. Editions: multi-agent mode is Enterprise-only (owner decision, 2026-12-10)
+
+**Decision.** The owner chose to sell multi-agent mode as an Enterprise feature. This is a deliberate exception to option A ("guardrails free"): multi-agent mode is coordination, not a safety feature. What stays in every edition:
+- multi-tab control: `tabId`, `list_tabs`, `open_tab` including `newWindow`;
+- multi-browser control: `list_browsers`, `switch_browser`, `browserId`;
+- per-tab debugger sessions and input queues;
+- all security fixes.
+
+**How.** The design in 6.5 was brought forward, in the MIT package for now.
+- **Verifier** (`src/license/index.js`):
+  - Ed25519 over canonical JSON; the vendor public key is embedded.
+  - Lookup order: `XTRADEVPILOT_LICENSE` (path or inline JSON), then `$XTRADEVPILOT_HOME/license.json`, then `<machine dir>/license.json`.
+  - Tiers: `enterprise` includes `multi-agent`; `team` includes it only if listed under `features`.
+  - Expiry turns the feature off after `graceDays`.
+- **Bridge** (`mcp-server/index.js`):
+  - With the `multi-agent` feature, commands carry `_agent` as in section 12.
+  - Without it, there is no `_agent` and the behaviour matches 2.8. `agentId` is ignored, with one log line.
+  - `claim_tab`, `release_tab` and `list_tab_leases` return `LICENSE_REQUIRED` and never reach the browser.
+  - New tool `license_status`; `AUTH_RESULT` adds `edition` and `multiAgent`.
+  - The license is re-read every 60 s, so installing one needs no restart.
+- **CLI:** `xtradevpilot license status [--json]` and `xtradevpilot license install <file>` (verifies, then copies to `$XTRADEVPILOT_HOME/license.json`).
+- **Issuing** (vendor only):
+  - `node scripts/issue-license.mjs --key <private.pem> --org … --tier enterprise --seats N --days N`.
+  - The signing key was generated on the owner's machine at `%USERPROFILE%\.xtradevpilot-license-signing\license-signing-key.pem`, outside the repo and restricted to the owner's account. It is never committed (`.gitignore` blocks `*.pem`, `*.key` and `*.license.json`).
+  - Losing the key means shipping a new public key in a release.
+
+**Honest limits.** The package is MIT and the check runs locally, so anyone can patch it out. The license gates convenience for paying customers, as planned in 5c; it is not DRM. Tests use a throwaway key through `XTRADEVPILOT_LICENSE_TEST_PUBKEY`, which is honoured only when `NODE_ENV=test`.
+
+**Open (owner):** move the verifier and the gated code into the private `@xtradevpilot/enterprise` package (section 6.1) before Team/Enterprise go on sale, so the MIT package stays free of commercial gating. Also decide whether `team` should include multi-agent.
+
+**Tests.**
+- `tests/unit/license.test.js` (7): canonical JSON, valid and tampered licenses, wrong key, unknown tier, grace period and expiry, lookup order.
+- Wire tests (81): a licensed bridge reports enterprise; an unlicensed bridge sends no `_agent`, refuses the lease tools with `LICENSE_REQUIRED`, and still runs multi-tab control.
+

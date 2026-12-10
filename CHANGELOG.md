@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased: multi-agent mode
+## Unreleased: multi-agent mode (Enterprise)
 
+- **Do not disturb**, on by default with a switch in the extension popup: automation never takes your focus or works in the tab you are using.
+  - `open_tab` opens in the background, and new windows open unfocused.
+  - `focusTab` is ignored.
+  - `navigate` with no working tab opens a background tab instead of loading into yours.
+  - A changing action in the focused tab you used in the last 3 s fails with `USER_ACTIVE`.
+  - `set_viewport_size` only resizes windows that agents opened.
+- **Per-agent cursors:** with multi-agent mode, each agent's on-page cursor has its own colour and a name tag.
+- **Fixed:** the screenshot fallback could capture whichever tab was visible in the window (possibly yours) instead of the requested tab.
+- **Live test runner:** `node tests/live/scenarios.mjs`, 64 scenarios against a real Chrome on a local test site, using background tabs only.
+- **Editions.**
+  - Multi-agent mode is part of **XtraDevPilot Enterprise**. It is unlocked by an offline-verified, signed license file: `xtradevpilot license install <file>`, `xtradevpilot license status`, the new `license_status` tool.
+  - Without a license, `agentId` is ignored, there are no leases, and `claim_tab` / `release_tab` / `list_tab_leases` return `LICENSE_REQUIRED`.
+  - Multi-tab and multi-browser control, per-tab input and `open_tab {newWindow}` stay in every edition.
 - **Parallel agents can share one Chrome.**
   - Every tool accepts an optional `agentId`.
   - Each agent (each Claude session, or each subagent passing its own `agentId`) gets its own working tab.

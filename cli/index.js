@@ -10,6 +10,7 @@ import { buildReaEvidenceBundle, exportReaEvidenceToFile } from '../src/bridge/r
 import { saveSources } from '../src/io/files.js';
 import { redactHarHeaders } from '../src/redact/index.js';
 import { resolveWithin } from '../src/util/safe-path.js';
+import { loadLicense, verifyLicense, userLicensePath } from '../src/license/index.js';
 
 const readPath = (p) => resolveWithin(undefined, p, { mode: 'read' });
 const writePath = (p) => resolveWithin(undefined, p, { mode: 'write' });
@@ -106,6 +107,7 @@ ${fmt.bold('COMMANDS:')}
   ${fmt.cyan('debug-layout')}                          Toggle red outline layout debug mode
   ${fmt.cyan('mcp')}                                   Launch stdio MCP server for IDEs
   ${fmt.cyan('init-skill')}                            Initialize AI agent skill for Antigravity, Cursor, and IDEs
+  ${fmt.cyan('license <status|install <file>>')}       Show or install a Team/Enterprise license (offline)
 
 ${fmt.bold('GLOBAL OPTIONS:')}
   --json                     Output strictly structured JSON for AI tools & automation
@@ -242,6 +244,52 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
       console.log(fmt.cyan("\nYour AI agent can now drive, inspect, automate, and test via Xtra DevPilot!"));
     }
     return 0;
+  }
+
+  // License: works without a browser or bridge.
+  if (command === 'license') {
+    const sub = (positional[1] || 'status').toLowerCase();
+    const isJsonOut = !!flags.json;
+    if (sub === 'status') {
+      const st = loadLicense();
+      const out = st.valid
+        ? { edition: st.tier, valid: true, org: st.org, seats: st.seats, features: st.features, expiresAt: st.expiresAt, inGracePeriod: !!st.inGrace, source: st.source }
+        : { edition: 'community', valid: false, reason: st.reason, tried: st.tried || [] };
+      if (isJsonOut) fmt.printJson(out);
+      else if (st.valid) {
+        console.log(fmt.success(`XtraDevPilot ${st.tier} edition: ${st.org}, ${st.seats} seat(s)`));
+        console.log(fmt.dim(`Features: ${st.features.join(', ') || '(none)'} | expires ${st.expiresAt}${st.inGrace ? ' (expired, in grace period)' : ''} | ${st.source}`));
+      } else {
+        console.log(fmt.info(`Community edition (${st.reason}).`));
+        console.log(fmt.dim('Multi-tab and multi-browser control are included. Multi-agent mode (agentId, tab leases) needs an Enterprise license: xtradevpilot license install <file>'));
+      }
+      return 0;
+    }
+    if (sub === 'install') {
+      const file = positional[2];
+      if (!file) {
+        console.error(fmt.error('Usage: xtradevpilot license install <license.json>'));
+        return 2;
+      }
+      let lic;
+      try { lic = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')); } catch (e) {
+        console.error(fmt.error(`Cannot read license: ${e.message}`));
+        return 1;
+      }
+      const st = verifyLicense(lic);
+      if (!st.valid) {
+        console.error(fmt.error(`Not installed: ${st.reason}.`));
+        return 1;
+      }
+      const target = userLicensePath();
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, JSON.stringify(lic, null, 2) + '\n', { mode: 0o600 });
+      if (isJsonOut) fmt.printJson({ installed: true, path: target, edition: st.tier, org: st.org, features: st.features, expiresAt: st.expiresAt });
+      else console.log(fmt.success(`Installed ${st.tier} license for ${st.org} to ${target}. Running bridges pick it up within a minute.`));
+      return 0;
+    }
+    console.error(fmt.error('Usage: xtradevpilot license <status|install <file>>'));
+    return 2;
   }
 
   // Standalone MCP runner

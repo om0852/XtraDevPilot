@@ -508,6 +508,51 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
 // (pointer-events:none) — it never intercepts real input.
 let virtualCursorTimer = null;
 
+// Do-not-disturb support: remember when the *user* last typed, clicked, scrolled or
+// touched this page, so agents can be kept out of a tab the user is working in.
+// Input that arrives while an agent command is running is not counted as the user's.
+let xdpLastUserInput = 0;
+let xdpAgentBusyUntil = 0;
+for (const evt of ['keydown', 'mousedown', 'wheel', 'touchstart', 'pointerdown']) {
+  window.addEventListener(evt, (e) => {
+    if (e.isTrusted && Date.now() > xdpAgentBusyUntil) xdpLastUserInput = Date.now();
+  }, { capture: true, passive: true });
+}
+
+// Multi-agent mode: each agent's cursor gets its own colour and a small name tag, so
+// you can see which agent is acting in which tab. No agent key = the classic black cursor.
+let cursorAgent = '';
+const CURSOR_COLORS = ['#2563eb', '#db2777', '#16a34a', '#ea580c', '#7c3aed', '#0891b2', '#ca8a04', '#dc2626'];
+function agentColor(agent) {
+  if (!agent) return '#111111';
+  let h = 0;
+  for (let i = 0; i < agent.length; i++) h = (h * 31 + agent.charCodeAt(i)) >>> 0;
+  return CURSOR_COLORS[h % CURSOR_COLORS.length];
+}
+function agentLabel(agent) {
+  if (!agent) return '';
+  // "mcp-1234:research-1" -> "research-1"; "mcp-1234" -> "Agent 1234"; "ws:xtraos/x" -> "xtraos/x"
+  const sub = agent.includes(':') && agent.startsWith('mcp-') ? agent.slice(agent.indexOf(':') + 1) : '';
+  if (sub) return sub.slice(0, 24);
+  if (/^mcp-\d+$/.test(agent)) return 'Agent ' + agent.slice(4);
+  return agent.replace(/^ws:/, '').slice(0, 24);
+}
+function setCursorAgent(agent) {
+  agent = typeof agent === 'string' ? agent : '';
+  if (agent === cursorAgent && document.getElementById('xtradevpilot-virtual-cursor')) return;
+  cursorAgent = agent;
+  const cursor = document.getElementById('xtradevpilot-virtual-cursor');
+  if (!cursor) return;
+  const color = agentColor(agent);
+  for (const path of cursor.querySelectorAll('svg path')) path.setAttribute('fill', color);
+  const tag = document.getElementById('xdp-cursor-tag');
+  if (tag) {
+    tag.textContent = agentLabel(agent);
+    tag.style.background = color;
+    tag.style.display = agent ? 'block' : 'none';
+  }
+}
+
 function ensureVirtualCursor() {
   let cursor = document.getElementById('xtradevpilot-virtual-cursor');
   if (cursor) return cursor;
@@ -538,8 +583,12 @@ function ensureVirtualCursor() {
     <svg id="xdp-cursor-hand" width="24" height="24" viewBox="0 0 24 24" style="position:absolute; left:0; top:0; display:none; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.5));">
       <path d="M8 11 V6 a1.5 1.5 0 0 1 3 0 v4 V5 a1.5 1.5 0 0 1 3 0 v5 V7 a1.5 1.5 0 0 1 3 0 v5 a1.5 1.5 0 0 1 3 0 v4 a6 6 0 0 1 -6 6 h-2.2 a5 5 0 0 1 -3.7 -1.6 L5.2 15.8 a1.6 1.6 0 0 1 2.3 -2.2 L8 14 Z" fill="#111111" stroke="#ffffff" stroke-width="1.1" stroke-linejoin="round"/>
     </svg>
+    <div id="xdp-cursor-tag" style="position:absolute; left:20px; top:20px; display:none; padding:1px 6px; border-radius:8px; font:600 11px/16px system-ui,sans-serif; color:#fff; white-space:nowrap; box-shadow:0 1px 3px rgba(0,0,0,0.35);"></div>
   `;
   (document.body || document.documentElement).appendChild(cursor);
+  const agentNow = cursorAgent;
+  cursorAgent = null; // force a repaint for the new element
+  setCursorAgent(agentNow);
   return cursor;
 }
 
@@ -896,6 +945,11 @@ async function simulateMouseAction(options = {}) {
 
 // Respond to IDE Bridge requests
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request && request.action && request.action !== 'PAGE_STATE') xdpAgentBusyUntil = Date.now() + 2000;
+  // Paint the overlay cursor in the colour of whichever agent is acting in this tab.
+  if (request && Object.prototype.hasOwnProperty.call(request, '_agent')) {
+    try { setCursorAgent(request._agent); } catch (e) {}
+  }
   if (request.action === 'STOP_AUTOMATION') {
     isAutomationStopped = true;
     window.__XTRADEVPILOT_STOPPED__ = true;
@@ -926,7 +980,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // Visibility probe: Chrome only delivers real (CDP) input to a visible tab.
   // v = content-script protocol version (4 = text/iframe selectors, drop, HUD)
   if (request.action === 'PAGE_STATE') {
-    sendResponse({ result: { v: 4, visible: document.visibilityState === 'visible', focused: document.hasFocus(), vw: window.innerWidth, vh: window.innerHeight } });
+    sendResponse({ result: { v: 4, visible: document.visibilityState === 'visible', focused: document.hasFocus(), vw: window.innerWidth, vh: window.innerHeight,
+      userIdleMs: xdpLastUserInput ? Date.now() - xdpLastUserInput : null } });
     return false;
   }
 

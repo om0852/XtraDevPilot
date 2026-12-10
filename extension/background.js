@@ -82,6 +82,53 @@ const LEASE_READ_ONLY = new Set([
 // Actions that must not have a default tab pinned (they treat tabId differently).
 const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE']);
 
+// ---------------------------------------------------------------------------
+// Do not disturb (default ON, popup toggle): automation never takes the user's focus
+// or works in the tab the user is busy in.
+//  * open_tab opens in the background and new windows open unfocused;
+//  * focusTab:true is ignored (input falls back to synthetic events / TAB_HIDDEN);
+//  * navigate without a target opens a new background tab instead of loading the URL
+//    into the tab the user is looking at;
+//  * a changing action on the active tab of the focused window fails with USER_ACTIVE
+//    while the user has typed/clicked/scrolled there in the last 3 seconds;
+//  * set_viewport_size only resizes windows that agents opened.
+// ---------------------------------------------------------------------------
+const DND_KEY = 'xdp.doNotDisturb';
+const USER_ACTIVE_MS = 3000;
+let doNotDisturb = true;
+const agentWindows = new Set();
+const dndReady = new Promise((resolve) => {
+  try {
+    chrome.storage.local.get([DND_KEY], (r) => { if (r && typeof r[DND_KEY] === 'boolean') doNotDisturb = r[DND_KEY]; resolve(); });
+  } catch (e) { resolve(); }
+});
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[DND_KEY]) doNotDisturb = changes[DND_KEY].newValue !== false;
+  });
+} catch (e) {}
+
+// Not checked for USER_ACTIVE: they don't touch the page the user is working in.
+const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
+  'CLAIM_TAB', 'RELEASE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
+
+function getWindow(id) {
+  return new Promise((r) => { try { chrome.windows.get(id, (w) => r(chrome.runtime.lastError ? null : w)); } catch (e) { r(null); } });
+}
+
+async function checkUserActive(action, payload) {
+  if (!doNotDisturb || DND_EXEMPT.has(action) || isReadOnly(action, payload)) return;
+  let tab;
+  try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) { return; }
+  if (!tab || !tab.active) return;
+  const win = await getWindow(tab.windowId);
+  if (!win || !win.focused || agentWindows.has(tab.windowId)) return;
+  const st = await pageState(tab.id);
+  if (st && st.userIdleMs != null && st.userIdleMs < USER_ACTIVE_MS) {
+    throw new Error(`[USER_ACTIVE] The user is working in this tab right now (last input ${Math.round(st.userIdleMs / 100) / 10}s ago), so Do-not-disturb keeps automation out of it. Retry in a few seconds, or open your own tab with open_tab.`);
+  }
+}
+
 function isReadOnly(action, payload) {
   if (action === 'EXPORT_HAR') return !payload.clearAfterExport; // clearing wipes the owner's capture
   if (action === 'NAVIGATE' && payload.newTab) return true;       // opens a new tab, changes none
@@ -131,6 +178,7 @@ function queryActiveTab() {
 // read-only callers pass { updateSticky:false } so meta queries (tab info, logs)
 // never change which tab automation is working on.
 async function resolveTargetTab(payload = {}, { updateSticky = true } = {}) {
+  if (payload && payload._noSticky) updateSticky = false; // internal probes never move a working tab
   const agent = agentKey(payload);
   if (payload && payload.tabId != null) {
     const t = await getTabById(payload.tabId);
@@ -167,6 +215,7 @@ function setStickyTab(id, agent = '') {
 chrome.tabs.onRemoved.addListener((tabId) => {
   dbgForget(tabId);
   inputChains.delete(tabId);
+  cursorAgentByTab.delete(tabId);
   // Wait for the saved state to load first, or a cold-starting worker would restore
   // the closed tab's lease right after we deleted it.
   agentStateReady.then(() => {
@@ -308,7 +357,9 @@ function connectWebSocket() {
           throw new Error(`[AUTOMATION_STOPPED] Automation was stopped by the user${stopState.reason && stopState.reason !== 'user' ? ' (' + stopState.reason + ')' : ''}. Ask them to resume it from the extension popup${AGENT_CAN_RESUME ? ', or call resume_automation' : ''}.`);
         }
         await agentStateReady;
+        await dndReady;
         const leasedTab = await checkLease(action, payload);
+        await checkUserActive(action, payload);
         if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
         let result = await handleAction(action, payload);
         socket.send(JSON.stringify({ id, result }));
@@ -370,7 +421,7 @@ async function handleAction(action, payload = {}) {
       clearStopped();
       return { resumed: true };
     case 'GET_AUTOMATION_STATE':
-      return { ...stopState };
+      return { ...stopState, doNotDisturb };
     case 'OPEN_TAB':
     case 'NAVIGATE':
       return new Promise((resolve, reject) => {
@@ -381,16 +432,18 @@ async function handleAction(action, payload = {}) {
         if ((action === 'OPEN_TAB' || payload.newTab) && payload.newWindow) {
           // Own window: its tab stays visible next to other agents' windows, so every
           // agent can use real (trusted) input at the same time.
-          chrome.windows.create({ url, focused: payload.background ? false : true, type: 'normal' }, (win) => {
+          chrome.windows.create({ url, focused: doNotDisturb ? false : !payload.background, type: 'normal' }, (win) => {
             if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
             const tab = win && win.tabs && win.tabs[0];
             if (!tab) return reject(new Error('Could not open a new window.'));
+            agentWindows.add(win.id);
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
           });
         } else if (action === 'OPEN_TAB' || payload.newTab) {
-          chrome.tabs.create({ url, active: payload.background ? false : true }, (tab) => {
+          // Do not disturb: never switch the user away from the tab they are using.
+          chrome.tabs.create({ url, active: doNotDisturb ? false : !payload.background }, (tab) => {
             if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
@@ -404,7 +457,16 @@ async function handleAction(action, payload = {}) {
           });
         } else {
           // No tabId: navigate the tab automation is working on (sticky), NOT
-          // whatever tab the user currently has focused.
+          // whatever tab the user currently has focused. With Do-not-disturb on and no
+          // working tab yet, open a new background tab instead of taking the user's.
+          const stickyId = getSticky(agent);
+          const openInstead = () => chrome.tabs.create({ url, active: false }, (tab) => {
+            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            setStickyTab(tab.id, agent);
+            leaseTab(tab.id, agent);
+            resolve({ tabId: tab.id, url: tab.url, status: tab.status, openedNewTab: true, note: 'Do-not-disturb: there was no working tab, so this opened a new background tab instead of navigating the tab you are using.' });
+          });
+          if (doNotDisturb && stickyId == null) return openInstead();
           resolveTargetTab(payload).then((target) => {
             chrome.tabs.update(target.id, { url }, (tab) => {
               if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
@@ -848,6 +910,9 @@ async function handleAction(action, payload = {}) {
         // tabs or focus the window here — if the target isn't visible this will
         // fail and we drop to the content-script canvas snapshot below.
         try {
+          // captureVisibleTab grabs whatever tab is showing in that window: only use it
+          // when that IS the target, never return a picture of the user's tab.
+          if (!target.active) throw new Error('target tab is not the visible tab');
           const dataUrl = await new Promise((resolve, reject) => {
             chrome.tabs.captureVisibleTab(target.windowId, { format: 'png' }, (d) => {
               if (chrome.runtime.lastError || !d) return reject(new Error(chrome.runtime.lastError ? chrome.runtime.lastError.message : 'captureVisibleTab failed'));
@@ -871,6 +936,9 @@ async function handleAction(action, payload = {}) {
       // one agent never resizes another agent's window.
       let targetWindowId = null;
       try { targetWindowId = (await resolveTargetTab(payload, { updateSticky: false })).windowId; } catch (e) {}
+      if (doNotDisturb && (targetWindowId == null || !agentWindows.has(targetWindowId))) {
+        throw new Error('[USER_ACTIVE] Do-not-disturb: set_viewport_size would resize a window you share with the user. Open your tab with open_tab newWindow:true, then resize that window.');
+      }
       return new Promise((resolve, reject) => {
         const withWindow = (cb) => targetWindowId != null ? cb({ id: targetWindowId }) : chrome.windows.getCurrent(cb);
         withWindow((win) => {
@@ -1115,9 +1183,13 @@ function serializeInput(tabId, fn) {
 }
 
 // Fire-and-forget: move the in-page overlay cursor (purely visual).
+// Which agent is driving input in each tab right now (for the cursor's colour/name).
+const cursorAgentByTab = new Map();
 function moveCursor(tabId, x, y, state) {
   try {
-    chrome.tabs.sendMessage(tabId, { action: 'CURSOR', x: Math.round(x), y: Math.round(y), state }, () => { void chrome.runtime.lastError; });
+    const msg = { action: 'CURSOR', x: Math.round(x), y: Math.round(y), state };
+    if (cursorAgentByTab.has(tabId)) msg._agent = cursorAgentByTab.get(tabId);
+    chrome.tabs.sendMessage(tabId, msg, () => { void chrome.runtime.lastError; });
   } catch (e) {}
 }
 
@@ -1808,7 +1880,7 @@ async function runInput(action, payload = {}) {
   const state = await pageState(tab.id);
   const visible = state ? state.visible : null;
   if (visible === false) {
-    if (payload.focusTab) {
+    if (payload.focusTab && !doNotDisturb) {
       await bringTabToFront(tab);
       const fresh = await pageState(tab.id);
       if (fresh) Object.assign(state, fresh);
@@ -1816,17 +1888,23 @@ async function runInput(action, payload = {}) {
       // Drags crawl in hidden tabs (timer throttling) and trusted-only gestures have
       // no synthetic twin, so fail fast instead of hanging until the bridge times out.
       if (trustedOnly || mouseKind === 'drag') {
-        throw new Error('Tab is hidden: Chrome only delivers real input to a visible tab. Bring the tab to front or pass focusTab:true.');
+        throw new Error(doNotDisturb
+          ? 'Tab is hidden: Chrome only delivers real input to a visible tab, and Do-not-disturb will not bring it to front. Open it with open_tab newWindow:true and keep that window visible.'
+          : 'Tab is hidden: Chrome only delivers real input to a visible tab. Bring the tab to front or pass focusTab:true.');
       }
       const res = await askContentScript(action, { ...synthPayload, tabId: tab.id });
-      return decorate(res, 'synthetic-hidden-tab',
-        'the tab is not visible, so real input cannot be delivered; used synthetic events (canvas apps may ignore them). Pass focusTab:true to bring it to front and use trusted input.');
+      return decorate(res, 'synthetic-hidden-tab', doNotDisturb
+        ? 'the tab is not visible and Do-not-disturb keeps it in the background, so synthetic events were used (canvas apps may ignore them). For real input, open the tab with open_tab newWindow:true and keep that window visible.'
+        : 'the tab is not visible, so real input cannot be delivered; used synthetic events (canvas apps may ignore them). Pass focusTab:true to bring it to front and use trusted input.');
     }
   }
 
   try {
     const viewport = state && state.vw ? { w: state.vw, h: state.vh } : null;
-    return await serializeInput(tab.id, () => TRUSTED_HANDLERS[action](tab, { ...payload, _viewport: viewport }));
+    return await serializeInput(tab.id, () => {
+      if (payload._agent !== undefined) cursorAgentByTab.set(tab.id, payload._agent); else cursorAgentByTab.delete(tab.id);
+      return TRUSTED_HANDLERS[action](tab, { ...payload, _viewport: viewport });
+    });
   } catch (err) {
     const msg = String((err && err.message) || err);
     // A stall mid-gesture almost always means another window covered Chrome, which
@@ -1856,8 +1934,8 @@ async function dropFiles(payload = {}) {
 
 async function pageState(tabId) {
   try {
-    const st = await askContentScript('PAGE_STATE', { tabId });
-    return st ? { visible: !!st.visible, focused: !!st.focused, vw: st.vw, vh: st.vh, v: st.v || 0 } : null;
+    const st = await askContentScript('PAGE_STATE', { tabId, _noSticky: true });
+    return st ? { visible: !!st.visible, focused: !!st.focused, vw: st.vw, vh: st.vh, v: st.v || 0, userIdleMs: st.userIdleMs == null ? null : st.userIdleMs } : null;
   } catch (e) {
     return null;                     // unknown (no content script): let trusted input try
   }
@@ -2243,8 +2321,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ resumed: true });
     return false;
   }
+  if (message && message.type === 'XDP_SET_DND') {
+    doNotDisturb = message.value !== false;
+    try { chrome.storage.local.set({ [DND_KEY]: doNotDisturb }); } catch (e) {}
+    sendResponse({ doNotDisturb });
+    return false;
+  }
   if (message && message.type === 'XDP_GET_STATE') {
-    stopReady.then(() => sendResponse({ ...stopState }));
+    Promise.all([stopReady, dndReady]).then(() => sendResponse({ ...stopState, doNotDisturb }));
     return true;
   }
 

@@ -113,7 +113,21 @@ document.addEventListener('DOMContentLoaded', () => {
       stopAllBtn.dataset.stopped = state && state.stopped ? '1' : '';
       if (label) label.textContent = state && state.stopped ? 'Resume Browser Automation' : 'Stop Browser Automation';
     };
-    chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => { void chrome.runtime.lastError; render(state); });
+    chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => {
+      void chrome.runtime.lastError;
+      render(state);
+      const dnd = document.getElementById('dndToggle');
+      if (dnd && state && typeof state.doNotDisturb === 'boolean') dnd.checked = state.doNotDisturb;
+    });
+    const dndToggle = document.getElementById('dndToggle');
+    if (dndToggle) {
+      dndToggle.addEventListener('change', () => {
+        chrome.runtime.sendMessage({ type: 'XDP_SET_DND', value: dndToggle.checked }, () => {
+          void chrome.runtime.lastError;
+          showToast(dndToggle.checked ? 'Do not disturb is on: agents stay out of your tab and never take focus.' : 'Do not disturb is off: agents may bring tabs to front (focusTab).');
+        });
+      });
+    }
     stopAllBtn.addEventListener('click', () => {
       const resume = stopAllBtn.dataset.stopped === '1';
       chrome.runtime.sendMessage({ type: resume ? 'XDP_RESUME' : 'XDP_STOP' }, (res) => {

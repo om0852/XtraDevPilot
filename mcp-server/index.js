@@ -21,6 +21,7 @@ import { scanEndpoints } from '../src/reconstruction/endpoint-scanner.js';
 import { buildReaEvidenceBundle, exportReaEvidenceToFile } from '../src/bridge/rea-exporter.js';
 import { resolveWithin } from '../src/util/safe-path.js';
 import { saveSources } from '../src/io/files.js';
+import { loadLicense, hasFeature } from '../src/license/index.js';
 import { redactHarHeaders } from '../src/redact/index.js';
 
 // Agent-supplied paths: no roots configured yet (Phase 1 adds policy roots), so only the
@@ -124,6 +125,30 @@ const RELAY_STRIP = new Set(['id', 'action', 'token', 'type', 'role', '_agent'])
 // per Claude session), refined by the optional agentId tool argument (one per
 // subagent). Raw WebSocket clients are keyed by their clientName.
 const AGENT_BASE = `mcp-${process.pid}`;
+
+// Multi-agent mode is an Enterprise feature (offline signed license, see
+// src/license). Without it, commands carry no agent key and behave exactly like 2.8:
+// one shared working tab, no leases. Multi-tab and multi-browser control stay in
+// every edition. The license is re-read every minute, so installing one needs no restart.
+const LICENSE_TTL_MS = 60000;
+let licenseCache = { at: 0, status: null };
+function licenseStatus() {
+  if (!licenseCache.status || Date.now() - licenseCache.at > LICENSE_TTL_MS) {
+    const opts = {};
+    // Tests sign throwaway licenses with their own key.
+    if (process.env.NODE_ENV === 'test' && process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY) opts.publicKey = process.env.XTRADEVPILOT_LICENSE_TEST_PUBKEY;
+    licenseCache = { at: Date.now(), status: loadLicense(opts) };
+  }
+  return licenseCache.status;
+}
+function multiAgentEnabled() {
+  return hasFeature(licenseStatus(), 'multi-agent');
+}
+function editionOf(st) {
+  return st && st.valid ? st.tier : 'community';
+}
+let warnedAgentIdUnlicensed = false;
+const MULTI_AGENT_LICENSE_MSG = '[LICENSE_REQUIRED] Multi-agent mode (agentId, tab leases, claim_tab / release_tab / list_tab_leases) is part of XtraDevPilot Enterprise. Multi-tab and multi-browser control work in every edition. See `xtradevpilot license status`.';
 function cleanAgentId(v, max = 64) {
   return String(v).replace(/[^A-Za-z0-9_.:@/-]/g, '_').slice(0, max);
 }
@@ -249,7 +274,7 @@ async function startWebSocketServer(retryCount = 0) {
           if (data.type === 'AUTH' && ws.clientName === undefined && typeof data.clientName === 'string') ws.clientName = data.clientName.slice(0, 80);
 
           if (data.type === 'AUTH') {
-            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION }));
+            ws.send(JSON.stringify({ type: 'AUTH_RESULT', ok: tokenAuthed, protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, edition: editionOf(licenseStatus()), multiAgent: multiAgentEnabled() }));
             if (!tokenAuthed) ws.close(4401, 'unauthorized');
             return;
           }
@@ -363,7 +388,7 @@ async function startWebSocketServer(retryCount = 0) {
                 // bogus subAction and leaked the pairing token to the extension).
                 const payload = {};
                 for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
-                payload._agent = wsAgent;
+                if (multiAgentEnabled()) payload._agent = wsAgent;
                 result = await askExtension(data.action, payload);
               }
               ws.send(JSON.stringify({ id: data.id, result }));
@@ -648,7 +673,7 @@ const server = new Server(
 
 // Every tool accepts an optional agentId. Parallel subagents that share one MCP
 // connection pass different agentIds to get separate working tabs and tab leases.
-const AGENT_PROP = { type: 'string', description: 'Optional id of the calling (sub)agent, e.g. "research-1". Parallel agents should each pass their own: each agent then has its own working tab, and tabs it opens are leased to it (other agents get TAB_LEASED instead of taking them over).' };
+const AGENT_PROP = { type: 'string', description: '[Enterprise multi-agent mode] Optional id of the calling (sub)agent, e.g. "research-1". Ignored without an Enterprise license. Parallel agents should each pass their own: each agent then has its own working tab, and tabs it opens are leased to it (other agents get TAB_LEASED instead of taking them over).' };
 
 function withAgentId(tools) {
   return tools.map((t) => {
@@ -1291,7 +1316,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'claim_tab',
-        description: 'Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
+        description: '[Enterprise] Lease a tab to the calling agent and make it that agent\'s working tab. Tabs an agent opens with open_tab are leased to it automatically; while leased, other agents can still read the tab but their clicks, typing, navigation and scripts fail with TAB_LEASED. Use force:true only when the user asked you to take over a tab another agent holds.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1303,7 +1328,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'release_tab',
-        description: 'Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
+        description: '[Enterprise] Release the calling agent\'s lease on a tab (default: its working tab) so other agents may drive it. Leases also lapse after 10 idle minutes and when the tab closes.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1313,8 +1338,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         }
       },
       {
+        name: 'license_status',
+        description: 'Show the XtraDevPilot edition and license (community, team or enterprise), its features and expiry. Licenses are verified offline.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
         name: 'list_tab_leases',
-        description: 'Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
+        description: '[Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
         inputSchema: { type: 'object', properties: {} }
       }
     ]),
@@ -1328,9 +1358,9 @@ const CODE_HINTS = {
   POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
   CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
-  LICENSE_REQUIRED: 'Needs an active Team/Enterprise license; see `xtradevpilot license status`.',
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
+  LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
   BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'
@@ -1364,9 +1394,14 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   const a = request.params.arguments || {};
   const name = request.params.name;
   const browserId = (a.browserId !== undefined && name !== 'switch_browser') ? parseInt(a.browserId, 10) : undefined;
-  const agent = a.agentId !== undefined && a.agentId !== null && String(a.agentId).trim()
-    ? `${AGENT_BASE}:${cleanAgentId(String(a.agentId).trim())}`
-    : AGENT_BASE;
+  const wantsAgentId = a.agentId !== undefined && a.agentId !== null && String(a.agentId).trim();
+  let agent;
+  if (multiAgentEnabled()) {
+    agent = wantsAgentId ? `${AGENT_BASE}:${cleanAgentId(String(a.agentId).trim())}` : AGENT_BASE;
+  } else if (wantsAgentId && !warnedAgentIdUnlicensed) {
+    warnedAgentIdUnlicensed = true;
+    console.error('[DevPilot Bridge] agentId ignored: multi-agent mode needs an Enterprise license (all agents share one working tab).');
+  }
   return callContext.run({ browserId: Number.isInteger(browserId) ? browserId : undefined, agent }, () => handleToolCall(request));
 });
 
@@ -1695,14 +1730,30 @@ async function handleToolCall(request) {
         result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow });
         break;
       case 'claim_tab':
-        result = await askExtension('CLAIM_TAB', { tabId: args.tabId, force: args.force });
-        break;
       case 'release_tab':
-        result = await askExtension('RELEASE_TAB', { tabId: args.tabId, force: args.force });
+      case 'list_tab_leases': {
+        if (!multiAgentEnabled()) throw new Error(MULTI_AGENT_LICENSE_MSG);
+        const action = { claim_tab: 'CLAIM_TAB', release_tab: 'RELEASE_TAB', list_tab_leases: 'LIST_TAB_LEASES' }[request.params.name];
+        result = await askExtension(action, request.params.name === 'list_tab_leases' ? {} : { tabId: args.tabId, force: args.force });
         break;
-      case 'list_tab_leases':
-        result = await askExtension('LIST_TAB_LEASES', {});
+      }
+      case 'license_status': {
+        const st = licenseStatus();
+        result = {
+          edition: editionOf(st),
+          valid: !!st.valid,
+          org: st.org,
+          tier: st.tier,
+          seats: st.seats,
+          features: st.features || [],
+          expiresAt: st.expiresAt,
+          inGracePeriod: !!st.inGrace,
+          source: st.source,
+          reason: st.valid ? undefined : st.reason,
+          multiAgent: multiAgentEnabled()
+        };
         break;
+      }
       case 'navigate':
         result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId });
         break;

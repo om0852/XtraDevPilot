@@ -17,11 +17,14 @@ function makeChrome() {
   let nextTab = 100;
   let activeId = null;
   const store = { local: {}, session: {} };
+  const created = { tabs: [], windows: [], windowUpdates: [] };
   const area = (name) => ({
     get: (keys, cb) => { const out = {}; for (const k of [].concat(keys)) if (k in store[name]) out[k] = store[name][k]; cb(out); },
     set: (obj, cb) => { Object.assign(store[name], obj); cb && cb(); }
   });
   const attached = new Set();
+  const pageStates = new Map();
+  const windowsInfo = new Map([[1, { id: 1, focused: true }], [2, { id: 2, focused: false }]]);
   const log = { attach: [], detach: [] };
   const chrome = {
     runtime: { id: 'abcdefghijklmnopabcdefghijklmnop', lastError: undefined, getManifest: () => ({ version: 'test' }), onMessage: ev(), onStartup: ev(), onInstalled: ev(), getPlatformInfo: () => {} },
@@ -30,11 +33,16 @@ function makeChrome() {
       onRemoved: ev(), onActivated: ev(), onUpdated: ev(),
       get: (id, cb) => { const t = tabs.get(id); chrome.runtime.lastError = t ? undefined : { message: 'No tab' }; cb(t); chrome.runtime.lastError = undefined; },
       query: (q, cb) => cb(q && q.active ? [tabs.get(activeId)].filter(Boolean) : [...tabs.values()]),
-      create: (o, cb) => { const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 1 }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
+      create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
       update: (id, o, cb) => { const t = tabs.get(id); Object.assign(t, o); cb(t); },
-      sendMessage: (id, m, cb) => cb && cb()
+      sendMessage: (id, m, cb) => { if (m && m.action === 'PAGE_STATE') return cb && cb({ result: pageStates.get(id) || { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: null } }); return cb && cb(); }
     },
-    windows: { create: (o, cb) => { const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 2 }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); } },
+    windows: {
+      create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
+      get: (id, cb) => cb(windowsInfo.get(id)),
+      update: (id, o, cb) => { created.windowUpdates.push([id, o]); cb && cb(); },
+      getCurrent: (cb) => cb(windowsInfo.get(1))
+    },
     debugger: {
       onDetach: ev(), onEvent: ev(),
       attach: (target, v, cb) => { attached.add(target.tabId); log.attach.push(target.tabId); cb(); },
@@ -44,12 +52,13 @@ function makeChrome() {
     action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
     scripting: { executeScript: () => Promise.resolve([]) }
   };
-  return { chrome, tabs, store, attached, log, setActive: (id) => { activeId = id; } };
+  const userTab = (url = 'https://mine.example') => { const t = { id: nextTab++, url, status: 'complete', windowId: 1, active: true }; tabs.set(t.id, t); activeId = t.id; return t; };
+  return { chrome, tabs, store, attached, log, created, pageStates, windowsInfo, userTab, setActive: (id) => { activeId = id; } };
 }
 
 async function load(seed) {
   const env = makeChrome();
-  if (seed) { Object.assign(env.store.session, seed.session || {}); for (const t of seed.tabs || []) env.tabs.set(t.id, t); }
+  if (seed) { Object.assign(env.store.session, seed.session || {}); Object.assign(env.store.local, seed.local || {}); for (const t of seed.tabs || []) env.tabs.set(t.id, t); }
   class FakeWS { constructor() { this.readyState = 0; } send() {} close() {} }
   FakeWS.OPEN = 1; FakeWS.CONNECTING = 0;
   const timers = [];
@@ -207,4 +216,59 @@ test('closing a tab while the worker is still loading saved state does not resur
   env.chrome.tabs.onRemoved._fire(900);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal((await ctx.handleAction('LIST_TAB_LEASES', {})).leases.length, 0);
+});
+
+
+// ------------------------------------------------------------ Do not disturb
+test('do-not-disturb: open_tab never activates the new tab, new windows open unfocused', async () => {
+  const { ctx, env } = await load();
+  await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', background: false, _agent: 'A' });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  assert.ok(env.created.tabs.every((o) => o.active === false), JSON.stringify(env.created.tabs));
+  assert.equal(env.created.windows[0].focused, false);
+});
+
+test('do-not-disturb: navigate without a working tab opens a background tab, never the user tab', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  const r = await ctx.handleAction('NAVIGATE', { url: 'https://agent.example', _agent: 'N' });
+  assert.equal(r.openedNewTab, true);
+  assert.notEqual(r.tabId, mine.id);
+  assert.equal(env.tabs.get(mine.id).url, 'https://mine.example');
+});
+
+test('do-not-disturb: USER_ACTIVE while the user is typing in the focused tab; fine once idle', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: 500 });
+  await assert.rejects(ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id }), /USER_ACTIVE/);
+  await ctx.checkUserActive('GET_DOM', { tabId: mine.id });            // reads are fine
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: 9000 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id });      // user idle: allowed
+});
+
+test('do-not-disturb: background tabs and unfocused windows are never blocked', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' }); // background tab
+  env.pageStates.set(a.tabId, { v: 4, visible: false, focused: false, userIdleMs: 10 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: a.tabId, _agent: 'A' });
+});
+
+test('do-not-disturb: set_viewport_size refuses the user window, allows an agent window', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  await assert.rejects(ctx.handleAction('SET_VIEWPORT_SIZE', { tabId: mine.id, width: 800, height: 600 }), /USER_ACTIVE/);
+  const w = await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  await ctx.handleAction('SET_VIEWPORT_SIZE', { tabId: w.tabId, width: 800, height: 600, _agent: 'A' });
+  assert.deepEqual(env.created.windowUpdates.map((u) => u[0]), [2]);
+});
+
+test('do-not-disturb off (popup toggle): old behaviour comes back', async () => {
+  const { ctx, env } = await load({ local: { 'xdp.doNotDisturb': false } });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  assert.equal(env.created.tabs[0].active, true);
+  const mine = env.userTab();
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, userIdleMs: 100 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id });
 });

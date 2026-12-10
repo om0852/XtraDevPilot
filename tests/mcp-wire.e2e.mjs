@@ -3,6 +3,7 @@
 // WebSocket, drives the server over MCP stdio, and asserts on what the extension
 // actually receives. The real extension never dials this port, so it's isolated.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
@@ -23,7 +24,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TOKEN = 'wire-test-token-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 // A throwaway XTRADEVPILOT_HOME too (token file, protected-path checks).
 const XDP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-wire-'));
-const SERVER_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME };
+// Multi-agent mode is an Enterprise feature: the main test bridge gets a throwaway
+// license signed with a throwaway key (never the vendor key). A second, unlicensed
+// bridge later checks the Community behaviour.
+const { publicKey: LIC_PUB, privateKey: LIC_PRIV } = crypto.generateKeyPairSync('ed25519');
+const canonical = (v) => Array.isArray(v) ? '[' + v.map(canonical).join(',') + ']'
+  : (v && typeof v === 'object') ? '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}' : JSON.stringify(v);
+const licBody = { licenseId: 'lic_wire', org: 'Wire Test', tier: 'enterprise', seats: 1, features: [], issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString(), graceDays: 0 };
+const TEST_LICENSE = JSON.stringify({ ...licBody, sig: crypto.sign(null, Buffer.from(canonical(licBody)), LIC_PRIV).toString('base64') });
+const XDP_MACHINE = path.join(XDP_HOME, 'machine');
+const BASE_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME, XTRADEVPILOT_MACHINE_DIR: XDP_MACHINE };
+delete BASE_ENV.XTRADEVPILOT_LICENSE;
+const SERVER_ENV = { ...BASE_ENV, NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
   cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe']
 });
@@ -392,6 +404,48 @@ try {
   await nextMsg(wsA);
   check('raw WS client without its own agent gets ws:<clientName>', lastOf('CLICK_ELEMENT')._agent === 'ws:xtraos', lastOf('CLICK_ELEMENT')._agent);
   wsA.close();
+
+  // 16. Editions. The licensed bridge reports enterprise; an unlicensed bridge runs
+  //     the Community edition: no agent keys, Enterprise tools refuse with LICENSE_REQUIRED,
+  //     plain multi-tab control still works.
+  const lic = JSON.parse(textOf(await callTool('license_status', {})));
+  check('licensed bridge reports enterprise + multiAgent', lic.edition === 'enterprise' && lic.multiAgent === true && lic.org === 'Wire Test', lic);
+
+  const PORT4 = PORT + 3;
+  const srv4 = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: { ...BASE_ENV, XTRADEVPILOT_PORT: String(PORT4) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf4 = ''; let err4 = '';
+  const waiters4 = new Map();
+  srv4.stderr.on('data', (d) => { err4 += d; });
+  srv4.stdout.on('data', (d) => {
+    buf4 += d; let i;
+    while ((i = buf4.indexOf('\n')) >= 0) {
+      const line = buf4.slice(0, i).trim(); buf4 = buf4.slice(i + 1);
+      try { const m = JSON.parse(line); if (m.id != null && waiters4.has(m.id)) { waiters4.get(m.id)(m); waiters4.delete(m.id); } } catch (e) {}
+    }
+  });
+  const rpc4 = (method, params, id) => new Promise((res, rej) => { waiters4.set(id, res); srv4.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); setTimeout(() => rej(new Error('rpc4 timeout ' + method)), 8000); });
+  for (let t = 0; t < 60 && !/listening on 127\.0\.0\.1:/.test(err4); t++) await sleep(100);
+  const received4 = [];
+  const ext4 = new WebSocket(`ws://127.0.0.1:${PORT4}`);
+  await new Promise((res, rej) => { ext4.once('open', res); ext4.once('error', rej); });
+  ext4.send(JSON.stringify({ role: 'extension', token: TOKEN, sessionId: 'wire-ce', meta: {} }));
+  ext4.on('message', (raw) => { const m = JSON.parse(raw); if (m.id && m.action) { received4.push(m); ext4.send(JSON.stringify({ id: m.id, result: { ok: true } })); } });
+  await sleep(150);
+  await rpc4('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire-ce', version: '1' } }, 1);
+  const ce = JSON.parse(textOf(await rpc4('tools/call', { name: 'license_status', arguments: {} }, 2)));
+  check('unlicensed bridge is the community edition', ce.edition === 'community' && ce.multiAgent === false, ce);
+  await rpc4('tools/call', { name: 'click_element', arguments: { selector: '#ce', agentId: 'sub-1', tabId: 3 } }, 3);
+  const ceMsg = received4.find((m) => m.action === 'CLICK_ELEMENT');
+  check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);
+  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs an Enterprise license/.test(err4), err4.slice(-300));
+  const ceClaim = textOf(await rpc4('tools/call', { name: 'claim_tab', arguments: { tabId: 3 } }, 4));
+  check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code": "LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
+  const ceLeases = textOf(await rpc4('tools/call', { name: 'list_tab_leases', arguments: {} }, 5));
+  check('community: list_tab_leases -> LICENSE_REQUIRED', /LICENSE_REQUIRED/.test(ceLeases), ceLeases.slice(0, 160));
+  await rpc4('tools/call', { name: 'open_tab', arguments: { url: 'https://example.com', newWindow: true } }, 6);
+  check('community: multi-tab control still works (open_tab newWindow)', received4.some((m) => m.action === 'OPEN_TAB' && m.newWindow === true && !('_agent' in m)), received4.map((m) => m.action));
+  ext4.close();
+  srv4.kill();
 
   authed.close(); badAuth.close();
   ws.close();
