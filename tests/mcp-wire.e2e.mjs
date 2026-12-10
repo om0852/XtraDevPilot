@@ -448,6 +448,41 @@ try {
   ext4.close();
   srv4.kill();
 
+  // ---- Phase 1 policy (design 14): a user policy file in XTRADEVPILOT_HOME is read live.
+  const polFile = path.join(XDP_HOME, 'policy.json');
+  const polRead = JSON.parse(textOf(await callTool('get_policy', {})));
+  check('get_policy with no policy: only the built-in defaults', Array.isArray(polRead.layers) && polRead.layers.length === 0 && polRead.effective && polRead.effective.node.redaction.passwords === 'drop', polRead);
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, tools: { allowCategories: ['read', 'navigate'] }, files: { writeRoots: [path.join(os.tmpdir(), 'xdp-wire-out-only')] } }));
+  let beforeP = received.length;
+  const roClick = textOf(await callTool('click_element', { selector: '#x' }));
+  check('read-only policy: click_element -> POLICY_DENIED, never reaches the browser', /"code":"POLICY_DENIED"/.test(roClick) && /tools\.allowCategories:input/.test(roClick) && !received.slice(beforeP).some((m) => m.action === 'CLICK_ELEMENT'), roClick.slice(0, 220));
+  await callTool('get_dom_snapshot', {});
+  check('read-only policy: get_dom_snapshot still reaches the browser', received.slice(beforeP).some((m) => m.action === 'GET_DOM'), received.slice(beforeP).map((m) => m.action));
+  const shot = textOf(await callTool('capture_screenshot', { outputPath: path.join(os.tmpdir(), 'xdp-wire-not-allowed.png') }));
+  check('write roots: a screenshot outside files.writeRoots -> POLICY_DENIED', /POLICY_DENIED/.test(shot) && /outside the allowed folders/.test(shot), shot.slice(0, 220));
+  authed.send(JSON.stringify({ id: 9101, action: 'TYPE_TEXT', selector: '#q', text: 'x' }));
+  const relayDenied = await nextMsg(authed);
+  check('read-only policy: a relayed TYPE_TEXT -> POLICY_DENIED', relayDenied && relayDenied.errorCode === 'POLICY_DENIED', relayDenied);
+  authed.send(JSON.stringify({ id: 9102, action: 'PAGE_STATE' }));
+  const internal = await nextMsg(authed);
+  check('with a policy, internal actions from clients -> UNKNOWN_ACTION', internal && internal.errorCode === 'UNKNOWN_ACTION', internal);
+  authed.send(JSON.stringify({ id: 9103, action: 'GET_POLICY' }));
+  const relayPol = await nextMsg(authed);
+  check('GET_POLICY over WS is answered by the bridge with the user layer', relayPol && relayPol.result && relayPol.result.layers.some((l) => l.source === 'user'), relayPol);
+  const status = JSON.parse(textOf(await callTool('get_bridge_status', {})));
+  check('get_bridge_status reports version, browsers and the policy hash', status.serverVersion && Array.isArray(status.browsers) && /^[0-9a-f]{16}$/.test(status.policyHash), status);
+  fs.writeFileSync(polFile, '{not json');
+  const invalid = textOf(await callTool('get_tab_info', {}));
+  const polWhileInvalid = JSON.parse(textOf(await callTool('get_policy', {})));
+  check('an invalid policy file fails closed (POLICY_INVALID), meta tools still work', /"code":"POLICY_INVALID"/.test(invalid) && !/\[POLICY_INVALID\] \[POLICY_INVALID\]/.test(invalid) && !polWhileInvalid.error && polWhileInvalid.errors.length === 1, invalid.slice(0, 200));
+  fs.rmSync(polFile);
+  beforeP = received.length;
+  await callTool('click_element', { selector: '#back' });
+  check('removing the policy file restores normal behaviour at once', received.slice(beforeP).some((m) => m.action === 'CLICK_ELEMENT'), received.slice(beforeP).map((m) => m.action));
+  authed.send(JSON.stringify({ id: 9104, action: 'PAGE_STATE' }));
+  const internalNoPol = await nextMsg(authed);
+  check('without a policy, internal actions relay as in 2.9 (XtraOS compatibility)', internalNoPol && internalNoPol.errorCode !== 'UNKNOWN_ACTION', internalNoPol);
+
   authed.close(); badAuth.close();
   ws.close();
 } catch (e) {

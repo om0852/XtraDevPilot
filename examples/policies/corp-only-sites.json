@@ -1,0 +1,1 @@
+{"schemaVersion":1,"domains":{"allow":["example.com","*.example.com"],"block":["admin.example.com"]}}

@@ -2,14 +2,15 @@
 // later, for audit records. Levels: 'off' (raw), 'mask' (first 4 chars + '…'),
 // 'drop' (value removed).
 
-const DEFAULT_SECRET_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'x-auth-token', 'x-csrf-token', 'x-xsrf-token'];
+import { createRequire } from 'node:module';
 
-export function maskValue(v) {
-  if (v === undefined || v === null) return v;
-  const s = String(v);
-  if (s.length < 8) return '…';
-  return s.slice(0, 4) + '…';
-}
+// Shared with the extension (14.10 R5): masking and audit-argument summaries.
+const core = createRequire(import.meta.url)('../../extension/redact-core.cjs');
+export const maskValue = core.maskValue;
+export const redactArgs = core.redactArgs;
+export const capEvent = core.capEvent;
+
+const DEFAULT_SECRET_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'x-auth-token', 'x-csrf-token', 'x-xsrf-token'];
 
 function redactOne(value, level) {
   if (level === 'off') return value;
@@ -17,9 +18,10 @@ function redactOne(value, level) {
   return maskValue(value);
 }
 
-/** Redact an array of cookies ({name, value, ...}). */
+/** Redact an array of cookies ({name, value, ...}), or a single cookie object. */
 export function redactCookies(list, level = 'mask') {
-  if (!Array.isArray(list) || level === 'off') return list;
+  if (level === 'off' || !list || typeof list !== 'object') return list;
+  if (!Array.isArray(list)) return redactCookies([list], level)[0];
   return list.map((c) => {
     if (!c || typeof c !== 'object') return c;
     const out = { ...c };
@@ -32,6 +34,13 @@ export function redactCookies(list, level = 'mask') {
 /** Redact every value of a key/value object, or of {localStorage, sessionStorage, cookies}. */
 export function redactStorage(obj, level = 'mask') {
   if (!obj || typeof obj !== 'object' || level === 'off') return obj;
+  // A single entry from MANAGE_STORAGE get: {key, value} - mask the value only.
+  const keys = Object.keys(obj);
+  if (keys.length <= 3 && 'key' in obj && 'value' in obj && typeof obj.key === 'string') {
+    const out = { ...obj };
+    if (level === 'drop') delete out.value; else out.value = maskValue(out.value);
+    return out;
+  }
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = redactStorage(v, level);
