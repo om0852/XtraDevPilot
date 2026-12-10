@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Live benchmarks: tool latency, parallel-agent throughput and token usage of the
 // page-reading tools, against the user's real Chrome (background tabs only).
-//   node tests/live/bench.mjs [--iterations 20] [--server <path>] [--no-public]
+//   node tests/live/bench.mjs [--iterations 20] [--server <path>] [--no-public] [--out <dir>]
 // Writes a Markdown + JSON report to docs/benchmarks/. Only sizes and timings are
 // recorded, never page content.
 import fs from 'node:fs';
@@ -143,7 +143,8 @@ for (const [label, url] of pages) {
 
 // ---------------------------------------------------------------- report
 await h.close();
-const dir = path.join(ROOT, 'docs', 'benchmarks');
+// --out <dir>: CI writes its report to a scratch folder instead of docs/.
+const dir = argValue('--out') ? path.resolve(argValue('--out')) : path.join(ROOT, 'docs', 'benchmarks');
 fs.mkdirSync(dir, { recursive: true });
 const day = report.date.slice(0, 10);
 fs.writeFileSync(path.join(dir, `${day}-live.json`), JSON.stringify(report, null, 2) + '\n');

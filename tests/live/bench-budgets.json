@@ -1,0 +1,13 @@
+{
+  "_comment": "Regression budgets for tests/live/bench.mjs, checked by scripts/bench-check.mjs in CI. Sizes are deterministic (about 20% headroom over 2026-12-10). Times are generous because CI runners are slower and noisier than a laptop.",
+  "toolListBytes": 50000,
+  "latency": { "p50Ms": 150, "p50MsOverrides": { "capture_screenshot (to file)": 2500 }, "maxFails": 0 },
+  "bigPage": { "p50Ms": 1500, "bytes": { "get_clean_dom_snapshot": 320000, "get_ax_tree": 140000 } },
+  "tokens": {
+    "local: form": { "cleanDom": 900, "axTree": 1600 },
+    "local: cards": { "cleanDom": 1300, "axTree": 3600 },
+    "local: 200-row table": { "cleanDom": 12000, "axTree": 40000 },
+    "local: big page": { "cleanDom": 320000, "axTree": 140000 }
+  },
+  "throughput": { "maxFails": 0 }
+}

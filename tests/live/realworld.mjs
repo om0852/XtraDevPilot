@@ -77,10 +77,15 @@ scenario('Hacker News: top stories as structured data', async () => {
   return `${titles} stories, structured ${r.bytes} bytes`;
 });
 scenario('MDN: search the docs and read results', async () => {
+  // MDN renders search results only while the tab is visible: wait_for_element moves the
+  // hidden tab to its own unfocused window and retries.
   const t = await openBg('https://developer.mozilla.org/en-US/search?q=fetch');
-  const n = await until(t, "document.querySelectorAll('.search-results a, .result-list a, main a[href*=\"/docs/\"]').length", 12000);
+  const sel = '.search-results a, .result-list a, main a[href*="/docs/"]';
+  const w = await tool('wait_for_element', { selector: sel, timeoutMs: 6000, tabId: t });
+  expect(w.ok, w.text.slice(0, 200));
+  const n = await js(t, `document.querySelectorAll(${JSON.stringify(sel)}).length`);
   expect(n > 3, `results=${n}`);
-  return `${n} result links`;
+  return `${n} result links${/own unfocused window/.test(w.text) ? ' (moved to its own window)' : ''}`;
 });
 scenario('GitHub: read a public repo (README headings, files)', async () => {
   const t = await openBg('https://github.com/om0852/XtraDevPilot');

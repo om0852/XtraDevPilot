@@ -19,6 +19,11 @@ let harPendingRequests = {};
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
 const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
+// Tabs this extension opened for an agent (open_tab, navigate that opened a tab). Only
+// these may be moved into their own window; a user's tab never is. In memory only: after a
+// worker restart nothing is moved, which is the safe side.
+const agentOpenedTabs = new Set();
+const movingTabs = new Set();
 // Agent tabs opened with emulateVisible:true. Some sites only render when visible
 // (e.g. Google Translate's output), so these tabs are told they are visible and get
 // animation frames while hidden. Opt-in: it changes how a page behaves (it broke
@@ -301,6 +306,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 // Forget sticky tabs and leases of a closed tab, so agents cleanly fall back next time.
 chrome.tabs.onRemoved.addListener((tabId) => {
   visibleEmulationTabs.delete(tabId);
+  agentOpenedTabs.delete(tabId);
+  movingTabs.delete(tabId);
   dbgForget(tabId);
   inputChains.delete(tabId);
   cursorAgentByTab.delete(tabId);
@@ -537,6 +544,7 @@ async function handleAction(action, payload = {}) {
             const tab = win && win.tabs && win.tabs[0];
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
+            agentOpenedTabs.add(tab.id);
             saveAgentState(true);
             if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
@@ -546,6 +554,7 @@ async function handleAction(action, payload = {}) {
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
           createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
+            agentOpenedTabs.add(tab.id);
             if (!tab.active && payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
@@ -562,6 +571,7 @@ async function handleAction(action, payload = {}) {
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
           const openInstead = () => createTab({ url, active: false }).then((tab) => {
+            agentOpenedTabs.add(tab.id);
             if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
@@ -707,6 +717,8 @@ async function handleAction(action, payload = {}) {
       return await getActiveTabLogs(networkLogsByTab, payload);
     case 'GET_CONSOLE_LOGS':
       return await getActiveTabLogs(consoleLogsByTab, payload);
+    case 'WAIT_FOR_ELEMENT':
+      return await waitForElementVisibleRetry(payload);
     case 'GET_DOM':
     case 'GET_CLEAN_DOM':
     case 'GET_AX_TREE':
@@ -715,7 +727,6 @@ async function handleAction(action, payload = {}) {
     case 'WAIT_FOR_CLICK':
     case 'UPLOAD_FILE':
     case 'BATCH_FILL_FORM':
-    case 'WAIT_FOR_ELEMENT':
     case 'SMART_SELECT_COMBOBOX':
     case 'EXTRACT_JOB_DETAILS':
     case 'SCROLL_PAGE':
@@ -2408,6 +2419,50 @@ async function askContentScript(action, payload = {}) {
     await waitForTabComplete(tab.id, budget);
     await sleep(150);
     return await askContentScriptOnce(action, { ...payload, tabId: tab.id });
+  }
+}
+
+// Some sites (MDN search, many single-page apps) only render while their tab is visible.
+// When a wait times out in a hidden tab that this agent owns, move the tab into its own
+// unfocused window (visible, but never in front of the user) and wait once more.
+// moveIfHidden:false turns this off. The user's tabs and other agents' tabs never move.
+async function waitForElementVisibleRetry(payload) {
+  // Resolve the tab once, so the retry and the move act on the tab that timed out even if
+  // the working tab or the active tab changes during the wait.
+  const tab = await resolveTargetTab(payload, { updateSticky: false }).catch(() => null);
+  const p = tab ? { ...payload, tabId: tab.id } : payload;
+  try {
+    return await askContentScript('WAIT_FOR_ELEMENT', p);
+  } catch (e) {
+    if (!tab || !/^Timeout \(/.test(e.message || '') || payload.moveIfHidden === false) throw e;
+    const agent = agentKey(payload);
+    const lease = activeLease(tab.id);
+    // Only a tab this extension opened for this agent (or that the agent holds a lease on).
+    const mine = agentOpenedTabs.has(tab.id) && (lease ? lease.agent === agent : true);
+    if (!mine || movingTabs.has(tab.id)) throw e;
+    const now = await getTabById(tab.id);
+    if (!now || agentWindows.has(now.windowId)) throw e;
+    const st = await pageState(tab.id);
+    if (!st || st.visible !== false) throw e; // it was visible: the element really is missing
+    movingTabs.add(tab.id);
+    let win;
+    try {
+      const again = await getTabById(tab.id); // re-check after the awaits above
+      if (!again || again.active || agentWindows.has(again.windowId)) throw e;
+      win = await new Promise((resolve, reject) => {
+        chrome.windows.create({ tabId: tab.id, focused: false, type: 'normal' }, (w) => {
+          if (chrome.runtime.lastError || !w) return reject(e);
+          resolve(w);
+        });
+      });
+      agentWindows.add(win.id);
+      saveAgentState(true);
+    } finally {
+      movingTabs.delete(tab.id);
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    const result = await askContentScript('WAIT_FOR_ELEMENT', p);
+    return `${result} The page only renders while visible, so its tab was moved to its own unfocused window (${win.id}).`;
   }
 }
 

@@ -110,7 +110,9 @@ export async function startHarness({ fixturePort = 42910 } = {}) {
   const fx = await startFixtureServer(fixturePort);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xdp-live', version: '1' } });
   for (let t = 0; t < 50 && !/listening on|client mode/.test(stderr); t++) await sleep(100);
-  for (let t = 0; t < 40; t++) { const r = await tool('list_browsers'); if (Array.isArray(r.data) && r.data.length) break; await sleep(250); }
+  // Wait for a browser to connect (CI starts Chrome just before: XDP_WAIT_BROWSER_MS=60000).
+  const waitUntil = Date.now() + (Number(process.env.XDP_WAIT_BROWSER_MS) || 10000);
+  while (Date.now() < waitUntil) { const r = await tool('list_browsers'); if (Array.isArray(r.data) && r.data.length) break; await sleep(250); }
 
   const h = {
     BASE: fx.base, srv, rpc, tool, opened, init,
