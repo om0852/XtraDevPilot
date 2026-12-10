@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **New extension popup.** Dark and light themes that follow the system, in the website's purple.
+  - A status card shows whether agents can run, with Stop/Resume, the stop reason and log counts.
+  - Two tabs: Control (Do not disturb switch, script fallback, audit export with policy status) and Tools (record test, scrape table, autofill, edit profile, layout debugger, inspect element).
+  - Output opens in a sheet with Copy and Save.
+  - The popup refreshes stop and Do not disturb state every 2 s, and shows "State unknown" when the background can't be reached.
+- **Confirm window restyled to match the popup.** Same buttons and behavior as before.
+
 ## 2.12.0 (2026-12-10): enterprise trust pack (free in every edition)
 
 Design: `docs/designs/2026-12-10-enterprise-trust-pack.md`. With no `pii` or `credentials` policy, results are the same as in 2.11.0, except that `fill_credential` (new) is refused until a policy allows a secret.

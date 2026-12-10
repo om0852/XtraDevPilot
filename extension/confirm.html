@@ -4,26 +4,48 @@
   <meta charset="utf-8">
   <title>XtraDevPilot: confirm an agent action</title>
   <style>
-    :root { color-scheme: light dark; }
-    body { font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 18px 20px; background: #fafafa; color: #18181b; }
-    @media (prefers-color-scheme: dark) { body { background: #18181b; color: #f4f4f5; } .card { background: #27272a !important; border-color: #3f3f46 !important; } .muted { color: #a1a1aa !important; } }
-    h1 { font-size: 16px; font-weight: 600; margin: 0 0 6px; }
-    .muted { color: #71717a; font-size: 12px; }
-    .card { background: #fff; border: 1px solid #e4e4e7; border-radius: 8px; padding: 10px 12px; margin: 12px 0; }
-    .row { display: flex; gap: 8px; margin: 3px 0; }
-    .row b { min-width: 72px; font-weight: 500; }
-    code { font: 12px ui-monospace, Consolas, monospace; word-break: break-all; }
-    pre { font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; max-height: 140px; overflow: auto; margin: 6px 0 0; }
-    .buttons { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
-    button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid #d4d4d8; background: #fff; cursor: pointer; }
-    button.allow { background: #6247d9; border-color: #6247d9; color: #fff; }
-    button.deny { background: #fff; color: #b91c1c; border-color: #fca5a5; }
-    #timer { margin-left: auto; align-self: center; }
+    :root {
+      color-scheme: light dark;
+      --bg: #fdf7ff; --surface: #ffffff; --surface-2: #f3edf7; --border: #e6e0e9; --border-strong: #cac4d0;
+      --text: #1d1b20; --muted: #625b71; --primary: #6750a4; --on-primary: #ffffff;
+      --primary-soft: rgba(103, 80, 164, 0.1); --danger: #b3261e; --danger-soft: rgba(179, 38, 30, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141218; --surface: #1d1b20; --surface-2: #2b292f; --border: #36343a; --border-strong: #494551;
+        --text: #e6e0e9; --muted: #a8a1b0; --primary: #cfbcff; --on-primary: #381e72;
+        --primary-soft: rgba(207, 188, 255, 0.12); --danger: #ffb4ab; --danger-soft: rgba(255, 180, 171, 0.12);
+      }
+    }
+    body { font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; margin: 0; padding: 20px; background: var(--bg); color: var(--text); }
+    .head { display: flex; align-items: center; gap: 12px; }
+    .head img { width: 32px; height: 32px; border-radius: 8px; }
+    h1 { font-size: 16px; font-weight: 650; margin: 0; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 14px 0; }
+    #items > div + div { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+    .row { display: flex; gap: 8px; margin: 3px 0; align-items: baseline; }
+    .row b { min-width: 76px; font-weight: 600; font-size: 12px; color: var(--muted); }
+    code { font: 12.5px ui-monospace, "Cascadia Code", Consolas, monospace; word-break: break-all; }
+    pre { font: 12px ui-monospace, "Cascadia Code", Consolas, monospace; white-space: pre-wrap; word-break: break-all; max-height: 140px; overflow: auto; margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--surface-2); }
+    .buttons { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; align-items: center; }
+    button { font: inherit; font-weight: 600; font-size: 13px; padding: 8px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text); cursor: pointer; }
+    button:hover { border-color: var(--primary); }
+    button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+    button.allow { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+    button.allow:hover { filter: brightness(1.08); }
+    button.deny { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
+    #timer { margin-left: auto; padding: 3px 10px; border-radius: 999px; background: var(--primary-soft); color: var(--primary); font-weight: 600; font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
-  <h1>An AI agent wants to do this</h1>
-  <div class="muted">Your organization's XtraDevPilot policy asks you to confirm these actions.</div>
+  <div class="head">
+    <img src="icon-128.png" alt="">
+    <div>
+      <h1>An AI agent wants to do this</h1>
+      <div class="muted">Your organization's XtraDevPilot policy asks you to confirm these actions.</div>
+    </div>
+  </div>
   <div class="card" id="items"></div>
   <div class="card"><div class="muted">Details (secrets are summarized, never shown)</div><pre id="args"></pre></div>
   <div class="buttons">
