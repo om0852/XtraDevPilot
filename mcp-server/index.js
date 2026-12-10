@@ -553,8 +553,6 @@ function computeTimeout(action, payload) {
   if (action === 'WAIT_FOR_CLICK') timeoutMs = 60000;
   else if (action === 'DOWNLOAD_SOURCES') timeoutMs = 90000;
   else if (action === 'EXPORT_HAR') timeoutMs = 30000;
-  // wait_for_element may wait twice: once hidden, once after moving to its own window.
-  else if (action === 'WAIT_FOR_ELEMENT') timeoutMs = 2 * (Number(payload.timeoutMs) || 5000) + 6000;
   else if (payload.timeoutMs) timeoutMs = payload.timeoutMs + 5000;
   else if (action === 'BATCH_FILL_FORM') timeoutMs = 30000;
   else if (action === 'UPLOAD_FILE') timeoutMs = 20000;
@@ -864,7 +862,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             selector: { type: 'string', description: 'CSS selector of the element' },
             timeoutMs: { type: 'number', description: 'Maximum time to wait in ms (default: 5000)' },
             state: { type: 'string', enum: ['visible', 'attached', 'detached'], description: 'State to wait for (default: visible)' },
-            moveIfHidden: { type: 'boolean', description: 'If the wait times out in your hidden background tab, move that tab to its own unfocused window and wait once more, for sites that only render while visible (default true).' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           },
           required: ['selector']
@@ -1662,7 +1659,6 @@ async function handleToolCall(request) {
           selector: args.selector,
           timeoutMs: args.timeoutMs,
           state: args.state,
-          moveIfHidden: args.moveIfHidden,
           tabId: args.tabId
         });
         break;

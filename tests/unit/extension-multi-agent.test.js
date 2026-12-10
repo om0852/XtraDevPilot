@@ -344,44 +344,6 @@ test('open_tab with every Chrome window closed opens an unfocused agent window',
   assert.equal(env.created.windows[0].focused, false);
 });
 
-test('wait_for_element in a hidden agent tab moves it to its own unfocused window and retries once', async () => {
-  const { ctx, env } = await load();
-  env.userTab();
-  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://mdn.example', _agent: 'A', background: true });
-  env.pageStates.set(a.tabId, { v: 4, visible: false, focused: false, vw: 800, vh: 600, userIdleMs: null });
-  let calls = 0;
-  const orig = env.chrome.tabs.sendMessage;
-  env.chrome.tabs.sendMessage = (id, m, cb) => {
-    if (m && m.action === 'WAIT_FOR_ELEMENT') { calls++; return cb(calls === 1 ? { error: "Timeout (100ms) waiting for '#r' to become 'visible'." } : { result: "Element '#r' reached state 'visible' successfully." }); }
-    return orig(id, m, cb);
-  };
-  const r = await ctx.handleAction('WAIT_FOR_ELEMENT', { selector: '#r', timeoutMs: 100, tabId: a.tabId, _agent: 'A' });
-  assert.match(r, /own unfocused window/);
-  assert.equal(calls, 2);
-  assert.equal(env.created.windows.at(-1).tabId, a.tabId);
-  assert.equal(env.created.windows.at(-1).focused, false);
-});
-
-test('wait_for_element never moves a user tab, another agent tab, or a visible tab', async () => {
-  const { ctx, env } = await load();
-  const user = env.userTab();
-  env.tabs.get(user.id).active = false; // a hidden user tab in the background
-  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
-  const b = await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', _agent: 'A', background: true });
-  env.chrome.tabs.sendMessage = (id, m, cb) => {
-    if (m && m.action === 'PAGE_STATE') return cb({ result: { v: 4, visible: id === b.tabId, focused: false } });
-    if (m && m.action === 'WAIT_FOR_ELEMENT') return cb({ error: "Timeout (100ms) waiting for '#r' to become 'visible'." });
-    return cb && cb();
-  };
-  const before = env.created.windows.length;
-  const wait = (extra) => ctx.handleAction('WAIT_FOR_ELEMENT', { selector: '#r', timeoutMs: 100, ...extra });
-  await assert.rejects(wait({ tabId: user.id, _agent: 'A' }), /Timeout/);                    // user's tab, even passed explicitly
-  await assert.rejects(wait({ tabId: a.tabId, _agent: 'B' }), /Timeout/);                    // another agent's tab
-  await assert.rejects(wait({ tabId: a.tabId, _agent: 'A', moveIfHidden: false }), /Timeout/); // opted out
-  await assert.rejects(wait({ tabId: b.tabId, _agent: 'A' }), /Timeout/);                    // visible: element really missing
-  assert.equal(env.created.windows.length, before);
-});
-
 test('content-script actions reach the page under their own name (no case fallthrough)', async () => {
   const { ctx, env } = await load();
   const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
