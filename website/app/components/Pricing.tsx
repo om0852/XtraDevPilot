@@ -28,7 +28,7 @@ const PLANS: Plan[] = [
     annual: "",
     blurb: "Everything one developer needs.",
     features: [
-      "All 59 MCP browser tools, CLI and SDK",
+      "All 60 MCP browser tools, CLI and SDK",
       "Multi-tab and multi-browser control",
       "Admin policy, audit log, confirmations",
       "Do not disturb, Stop button",

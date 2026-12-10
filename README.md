@@ -8,7 +8,7 @@
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome_Extension-Manifest_V3-34d399.svg)](https://developer.chrome.com/docs/extensions/)
-[![MCP Tools](https://img.shields.io/badge/MCP_Tools-59-brightgreen.svg)](#-master-tools-catalog-59-mcp-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP_Tools-60-brightgreen.svg)](#-master-tools-catalog-60-mcp-tools)
 [![Local First](https://img.shields.io/badge/Architecture-Local--First_ws%3A%2F%2F127.0.0.1%3A42819-orange.svg)](#%EF%B8%8F-system-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -18,7 +18,7 @@
 
 Traditional headless automation tools (Puppeteer, Selenium, raw Playwright) fail when dealing with modern authentication, Cloudflare bot challenges, CAPTCHAs, SSO sessions, and complex React/Vue state.
 
-**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 59 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
+**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 60 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
 
 ---
 
@@ -68,9 +68,9 @@ flowchart TD
 
 ---
 
-## 🧰 Master Tools Catalog (59 MCP Tools)
+## 🧰 Master Tools Catalog (60 MCP Tools)
 
-The main tools by area (all 59 are listed by your MCP client):
+The main tools by area (all 60 are listed by your MCP client):
 
 ### 1. 🗂️ Tabs & Window Management
 | Tool Name | Description | Key Arguments |
@@ -213,7 +213,7 @@ xtradevpilot audit verify                                         # exit 3 if an
 | | Community | Team | Enterprise |
 |---|---|---|---|
 | Price | free (MIT) | $10 per user / month, or $100 per year | $30 per user / month, or $300 per year (5 seats minimum) |
-| 59 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
+| 60 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
 | Admin policy, audit log, confirmations, Stop, Do not disturb | ✓ | ✓ | ✓ |
 | Multi-agent mode (parallel subagents, tab leases) | - | ✓ | ✓ |
 | `audit export` (CSV / JSONL with manifest), `policy apply` | - | ✓ | ✓ |
@@ -545,7 +545,7 @@ xtradevpilot/
 │   ├── popup.js               # Cockpit action handlers
 │   └── icons/                 # Brand assets
 ├── mcp-server/                # MCP Server Bridge (Node.js)
-│   ├── index.js               # the 59 MCP tool handlers
+│   ├── index.js               # the 60 MCP tool handlers
 │   └── package.json           # Dual bin aliases: xtradevpilot-mcp, xtra-devpilot
 ├── sdk/                       # TypeScript / Node.js Automation SDK
 │   ├── src/                   # Typed client implementation

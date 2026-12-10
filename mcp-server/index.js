@@ -23,10 +23,13 @@ import { resolveWithin } from '../src/util/safe-path.js';
 import { saveSources } from '../src/io/files.js';
 import { loadLicense, hasFeature } from '../src/license/index.js';
 import { redactHarHeaders } from '../src/redact/index.js';
+import { createRequire } from 'node:module';
 import * as policy from '../src/policy/index.js';
 import { createAuditLog } from '../src/audit/index.js';
 import { createWebhookForwarder } from '../src/audit/webhook.js';
 import { redactArgs } from '../src/redact/index.js';
+import * as vault from '../src/vault/index.js';
+const PII = createRequire(import.meta.url)('../extension/pii-core.js');
 
 // Agent-supplied paths: the built-in deny list (bridge token/policy, ~/.ssh, machine policy
 // folder) plus every policy layer's files.readRoots / files.writeRoots (design 6.2, A.5).
@@ -428,7 +431,7 @@ async function startWebSocketServer(retryCount = 0) {
             }
             const relayT0 = Date.now();
             const relayCtx = { relay: true };
-            const relayAudit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null };
+            const relayAudit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null, pii: null, scrubbed: 0 };
             try {
               let result;
               // The relaying client's own agent key is namespaced under this socket's
@@ -443,7 +446,7 @@ async function startWebSocketServer(retryCount = 0) {
                 ? relayed
                 : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
               const relayManagedKey = managedKeyFor(data.browserId);
-              try { relayPolicyGate(data, relayManagedKey, ws.clientName === 'xtradevpilot-mcp(client-mode)'); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
+              try { await relayPolicyGate(data, relayManagedKey, ws.clientName === 'xtradevpilot-mcp(client-mode)'); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
               if (data.action === 'GET_POLICY') {
                 result = policyReport();
               } else if (data.action === 'GET_BRIDGE_STATUS') {
@@ -468,11 +471,21 @@ async function startWebSocketServer(retryCount = 0) {
                 if (multiAgentEnabled()) payload._agent = wsAgent;
                 result = await callContext.run(relayCtx, () => askExtension(data.action, payload));
               }
+              {
+                const relayTool = policy.core.ACTION_TOOL[data.action];
+                const cfg = PII_EXEMPT_TOOLS.has(relayTool) ? null : piiConfig(['LIST_TABS', 'LIST_BROWSERS'].includes(data.action) ? 'all' : relayManagedKey);
+                if (!PII_EXEMPT_TOOLS.has(relayTool) || vault.hasSecrets()) {
+                  try { const o = outboundValue(result, cfg); result = o.value; relayAudit.pii = o.pii; relayAudit.scrubbed = o.scrubbed; }
+                  catch (e) { relayAudit.decision = 'deny'; throw e; }
+                }
+              }
               ws.send(JSON.stringify({ id: data.id, result }));
             } catch (err) {
               const { code } = classifyError(err.message);
-              const msg = /^\[[A-Z_]+\]/.test(err.message) ? err.message : `[${code}] ${err.message}`;
+              const safeMsg = outboundText(err.message, piiConfig(managedKeyFor(data.browserId)));
+              const msg = /^\[[A-Z_]+\]/.test(safeMsg) ? safeMsg : `[${code}] ${safeMsg}`;
               relayAudit.outcome = 'error'; relayAudit.errorCode = code;
+              if (code === 'CREDENTIAL_DENIED' || code === 'PII_BLOCKED') relayAudit.decision = 'deny';
               ws.send(JSON.stringify({ id: data.id, error: msg, errorCode: code }));
             } finally {
               const fromClientMode = ws.clientName === 'xtradevpilot-mcp(client-mode)';
@@ -483,7 +496,8 @@ async function startWebSocketServer(retryCount = 0) {
               auditCall({ client: relayedClient, relayedBy: fromClientMode ? ws.clientName : undefined, browserId: data.browserId ?? currentBrowserId ?? null,
                 agent: typeof data._agent === 'string' ? data._agent : null, tool: tool === policy.core.INTERNAL ? null : tool, action: data.action,
                 args: Object.fromEntries(Object.entries(data).filter(([k]) => !RELAY_STRIP.has(k))), decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
-                durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId) });
+                durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId),
+                extra: { ...(relayAudit.pii && PII.total(relayAudit.pii) ? { pii: relayAudit.pii } : {}), ...(relayAudit.scrubbed ? { scrubbed: relayAudit.scrubbed } : {}) } });
             }
             return;
           }
@@ -644,13 +658,61 @@ function exportRedaction(requested) {
   return best;
 }
 
+// ------------------------------------------------------------------ trust pack: outbound filter
+// PII masking (policy pii) and secret scrubbing (always, once a secret was filled) for every
+// result, error, audit text and written file (design 2026-12-10-enterprise-trust-pack 6.5/6.6).
+function piiConfig(managedKey) {
+  try { return PII.compilePii(managedKey === 'all' ? policy.layersFor(undefined).layers : policy.layersFor(managedKey).layers); } catch (e) { return null; }
+}
+const PII_EXEMPT_TOOLS = new Set(['get_policy', 'get_bridge_status', 'license_status', 'list_tab_leases', 'resume_automation', 'capture_screenshot']);
+function piiBlocked(counts) {
+  const types = Object.keys(counts);
+  return new Error(`[PII_BLOCKED] ${PII.total(counts)} item(s) of personal data (${types.join(', ')}) in the result; policy pii.mode is block.`);
+}
+/** Filter a result value. Returns {value, pii, scrubbed}; throws PII_BLOCKED in block mode. */
+function outboundValue(value, cfg) {
+  const s = vault.scrubValue(value);
+  if (!cfg) return { value: s.value, pii: {}, scrubbed: s.count };
+  const r = PII.scanValue(s.value, cfg);
+  if (cfg.mode === 'block' && PII.total(r.counts)) throw piiBlocked(r.counts);
+  return { value: cfg.mode === 'block' ? s.value : r.value, pii: r.counts, scrubbed: s.count };
+}
+/** Filter text that must never throw (errors, audit rules): block mode withholds it. */
+function outboundText(text, cfg) {
+  const s = vault.scrub(String(text));
+  if (!cfg) return s.text;
+  const r = PII.scanText(s.text, cfg);
+  if (cfg.mode === 'block' && PII.total(r.counts)) return '[PII_BLOCKED] error text withheld';
+  return r.text;
+}
+/** File content written by a tool: masked, scrubbed; block mode refuses file tools outright. */
+function fileText(text, cfg) {
+  const s = vault.scrub(String(text));
+  if (!cfg) return s.text;
+  return PII.scanText(s.text, cfg).text;
+}
+function refuseFileToolsUnderBlock(cfg, tool) {
+  if (cfg && cfg.mode === 'block') throw new Error(`[PII_BLOCKED] ${tool} writes raw page data to disk, which the policy blocks (pii.mode block).`);
+}
+function addCounts(into, from) { for (const [k, v] of Object.entries(from || {})) into[k] = (into[k] || 0) + v; return into; }
+
 function policyError(d, tool) {
   return new Error(`[${d.code || 'POLICY_DENIED'}] ${d.rule || 'blocked by policy'}: ${tool}`);
 }
 
 // Gate for raw WS commands (14.3, 14.10 R1/R8). With no policy at all, behaviour stays as in 2.9.
-function relayPolicyGate(data, managedKey, fromClientMode = false) {
+async function relayPolicyGate(data, managedKey, fromClientMode = false) {
   const tool = policy.core.ACTION_TOOL[data.action];
+  if (data.action === 'FILL_SECRET') {
+    // Only a client-mode xtradevpilot server may relay a secret fill (6.6 item 8).
+    if (!fromClientMode) throw new Error('[CREDENTIAL_DENIED] FILL_SECRET can only come from an xtradevpilot MCP server.');
+    const tab = await askExtension('GET_TAB_INFO', { tabId: data.tabId, browserId: data.browserId });
+    let origin = null; try { origin = new URL(tab.url).origin; } catch (e) {}
+    const c = policy.core.credentialAllowed(policy.layersFor(managedKey).layers, data.ref, origin);
+    if (!c.allow) throw new Error(`[CREDENTIAL_DENIED] ${c.rule}`);
+    if (typeof data.value === 'string') vault.registerSecret(data.value);
+    return;
+  }
   const strict = policy.hasPolicy();
   if (tool === policy.core.INTERNAL) {
     // A client-mode server asks the primary's browser to confirm its Node-side work (R2).
@@ -764,7 +826,7 @@ function auditCall(c) {
       client: c.client, browserId: c.browserId ?? null, agent: c.agent || null, userLabel: policy.core.userLabelOf(layers),
       tabOrigin: c.tabUrl ? originOf(c.tabUrl) : null, tool: c.tool || null, action: c.action || null,
       category: c.tool ? (policy.core.TOOL_CATEGORY[c.tool] || null) : null,
-      args: redactArgs(c.tool, c.args || {}, st.includeArgs), decision: c.decision || 'allow', rule: c.rule || null,
+      args: redactArgs(c.tool, c.args || {}, st.includeArgs), decision: c.decision || 'allow', rule: c.rule ? outboundText(c.rule, piiConfig(c.managedKey)) : null,
       outcome: c.outcome, errorCode: c.errorCode || null, durationMs: c.durationMs, policyHash: policy.policyHashFor(c.managedKey),
       ...(c.relayedBy ? { relayedBy: c.relayedBy } : {}), ...(c.extra || {})
     };
@@ -1660,6 +1722,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         }
       },
       {
+        name: 'fill_credential',
+        description: 'Fill a login field with a secret from the company vault (1Password op://, Bitwarden bw://, Azure Key Vault akv://, env://) without ever seeing it. Only on sites the admin policy allows for that secret. The field reads back as dots afterwards.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string', description: 'The input or textarea to fill' },
+            ref: { type: 'string', description: 'Secret reference, e.g. op://Engineering/staging-admin/password' },
+            submit: { type: 'boolean', description: 'Submit the form afterwards (default false)' },
+            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+          },
+          required: ['selector', 'ref']
+        }
+      },
+      {
         name: 'get_policy',
         description: 'Show the admin policy in force: each layer (machine, user, the browser\'s managed policy) and the effective rules. Call it after a POLICY_DENIED error.',
         inputSchema: { type: 'object', properties: {} }
@@ -1689,6 +1765,9 @@ const CODE_HINTS = {
   POLICY_DENIED: 'Blocked by policy rule shown in the message; call get_policy to see the rules (for files: the bridge folder, ~/.ssh and the machine policy folder are always protected).',
   POLICY_INVALID: 'A policy file is invalid, so automation is blocked until it is fixed; run `xtradevpilot policy validate <file>`.',
   CONFIRMATION_BUSY: 'Another confirmation is open; retry in a few seconds.',
+  PII_BLOCKED: 'The policy blocks results that contain personal data (pii.mode block). Read less (a selector, get_ax_tree) or ask your admin.',
+  CREDENTIAL_DENIED: 'No policy rule lets this credential be used on this site; ask your admin (credentials.allow), or check the ref.',
+  CREDENTIAL_UNAVAILABLE: 'The vault CLI is missing, locked or failed; run `xtradevpilot vault test <ref>` on this machine.',
   POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
   CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
@@ -1745,7 +1824,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
 async function handleToolCall(request) {
   const __t0 = Date.now();
   const __ctx = callContext.getStore() || {};
-  const __audit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null };
+  const __audit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null, pii: {}, scrubbed: 0 };
   try {
     return await handleToolCallInner(request, __t0, __audit);
   } finally {
@@ -1756,7 +1835,8 @@ async function handleToolCall(request) {
     if (!relayedToPrimary || isPrimaryBridge()) {
       auditCall({ client: mcpClientInfo(), browserId: __ctx.browserId ?? null, agent: __ctx.agent || null, tool: name, action: null,
         args: request.params.arguments || {}, decision: __audit.decision, rule: __audit.rule, outcome: __audit.outcome, errorCode: __audit.errorCode,
-        durationMs: Date.now() - __t0, tabUrl: __ctx.tabUrl || null, managedKey: managedKeyFor(__ctx.browserId), sendToPrimary: true });
+        durationMs: Date.now() - __t0, tabUrl: __ctx.tabUrl || null, managedKey: managedKeyFor(__ctx.browserId), sendToPrimary: true,
+        extra: { ...(PII.total(__audit.pii) ? { pii: __audit.pii } : {}), ...(__audit.scrubbed ? { scrubbed: __audit.scrubbed } : {}), ...(__audit.piiMode ? { piiMode: __audit.piiMode } : {}) } });
     }
   }
 }
@@ -2117,6 +2197,26 @@ async function handleToolCallInner(request, __t0, __audit) {
       case 'get_tab_info':
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
+      case 'fill_credential': {
+        // Policy first (ref rule + the tab's real origin), then the vault, then the browser (6.2, 6.5, 6.7).
+        const ref = String(args.ref || '');
+        vault.parseRef(ref);
+        const mk = managedKeyFor(callContext.getStore()?.browserId);
+        const tab = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
+        let origin = null;
+        try { origin = new URL(tab.url).origin; } catch (e) {}
+        if (tab.pendingUrl) {
+          let pend = null; try { pend = new URL(tab.pendingUrl).origin; } catch (e) {}
+          if (pend !== origin) throw new Error('[CREDENTIAL_DENIED] the tab is navigating to another site; try again once it has loaded');
+        }
+        const allowed = policy.core.credentialAllowed(policy.layersFor(mk).layers, ref, origin);
+        if (!allowed.allow) throw new Error(`[CREDENTIAL_DENIED] ${allowed.rule}: ${ref} on ${origin || 'this page'}`);
+        const forbiddenEnv = policy.core.auditSettings(policy.layersFor(undefined).layers).webhooks.map((w) => w.authEnv).filter(Boolean);
+        const value = await vault.resolveSecret(ref, { forbiddenEnv });
+        vault.registerSecret(value);
+        result = await askExtension('FILL_SECRET', { selector: args.selector, value, ref, submit: !!args.submit, tabId: args.tabId });
+        break;
+      }
       case 'close_tab':
         if (args.tabId == null && !(Array.isArray(args.tabIds) && args.tabIds.length)) throw new Error('close_tab needs tabId or tabIds.');
         result = await askExtension('CLOSE_TAB', { tabId: args.tabId, tabIds: args.tabIds, force: args.force });
@@ -2222,6 +2322,7 @@ async function handleToolCallInner(request, __t0, __audit) {
         result = await askExtension('RELOAD_EXTENSION');
         break;
       case 'download_page_html': {
+        refuseFileToolsUnderBlock(piiConfig(managedKeyFor(args.browserId)), 'download_page_html');
         const htmlTarget = writePath(args.outputPath ? String(args.outputPath) : (args.selector ? 'downloaded-feature.html' : 'downloaded-page.html'));
         const data = await askExtension('DOWNLOAD_PAGE_HTML', {
           selector: args.selector,
@@ -2234,7 +2335,7 @@ async function handleToolCallInner(request, __t0, __audit) {
         if (!fs.existsSync(dir)) {
           fs.mkdirSync(dir, { recursive: true });
         }
-        fs.writeFileSync(targetPath, data.html, 'utf8');
+        fs.writeFileSync(targetPath, fileText(data.html, piiConfig(managedKeyFor(args.browserId))), 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
           status: 'success',
@@ -2258,8 +2359,9 @@ async function handleToolCallInner(request, __t0, __audit) {
           fs.mkdirSync(dir, { recursive: true });
         }
         // Auth headers and cookies are masked on disk; pass redact:'off' to keep them raw.
+        refuseFileToolsUnderBlock(piiConfig(managedKeyFor(args.browserId)), 'export_har');
         const jsonContent = JSON.stringify(redactHarHeaders(har, exportRedaction(args.redact === 'off' ? 'off' : 'mask'), policy.core.headerPatterns(policy.layersFor(undefined).layers)), null, 2);
-        fs.writeFileSync(targetPath, jsonContent, 'utf8');
+        fs.writeFileSync(targetPath, fileText(jsonContent, piiConfig(managedKeyFor(args.browserId))), 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
           status: 'success',
@@ -2278,13 +2380,25 @@ async function handleToolCallInner(request, __t0, __audit) {
           includeSourceMaps: args.includeSourceMaps,
           tabId: args.tabId
         });
+        {
+          const cfg = piiConfig(managedKeyFor(args.browserId));
+          refuseFileToolsUnderBlock(cfg, 'download_sources');
+          if (cfg || vault.hasSecrets()) {
+            if (data && Array.isArray(data.files)) data.files = data.files.map((f) => (f && f.content !== undefined ? { ...f, content: fileText(f.content, cfg) } : f));
+            if (data && data.manifest) data.manifest = outboundValue(data.manifest, cfg && { ...cfg, mode: 'mask' }).value;
+          }
+        }
         result = saveSources(targetDir, data);
         break;
       }
       case 'reconstruct_source_tree': {
         const inputDir = readPath(String(args.inputDir || './downloaded-sources'));
         const outputDir = writePath(String(args.outputDir || './reconstructed-codebase'));
-        result = reconstructCodebaseFromDirectory(inputDir, outputDir);
+        {
+          const cfg = piiConfig(undefined);
+          refuseFileToolsUnderBlock(cfg, 'reconstruct_source_tree');
+          result = reconstructCodebaseFromDirectory(inputDir, outputDir, { transform: (t) => fileText(t, cfg) });
+        }
         break;
       }
       case 'trace_action_network': {
@@ -2309,8 +2423,10 @@ async function handleToolCallInner(request, __t0, __audit) {
         try {
           const dir = path.dirname(outPath);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-          fs.writeFileSync(outPath, JSON.stringify(scanRes.openApiSpec, null, 2), 'utf8');
-          fs.writeFileSync(catalogPath, JSON.stringify(scanRes.endpoints, null, 2), 'utf8');
+          const epCfg = piiConfig(undefined);
+          refuseFileToolsUnderBlock(epCfg, 'extract_api_endpoints');
+          fs.writeFileSync(outPath, fileText(JSON.stringify(scanRes.openApiSpec, null, 2), epCfg), 'utf8');
+          fs.writeFileSync(catalogPath, fileText(JSON.stringify(scanRes.endpoints, null, 2), epCfg), 'utf8');
         } catch (e) {
           saveError = e.message;
         }
@@ -2348,7 +2464,9 @@ async function handleToolCallInner(request, __t0, __audit) {
           headerPatterns: policy.core.headerPatterns(policy.layersFor(undefined).layers)
         });
 
-        const saveRes = exportReaEvidenceToFile(evidence, outputPath);
+        const reaCfg = piiConfig(managedKeyFor(args.browserId));
+        refuseFileToolsUnderBlock(reaCfg, 'export_rea_evidence');
+        const saveRes = exportReaEvidenceToFile(JSON.parse(fileText(JSON.stringify(evidence), reaCfg)), outputPath);
         result = {
           status: 'success',
           evidenceId: evidence.evidence_id,
@@ -2362,6 +2480,15 @@ async function handleToolCallInner(request, __t0, __audit) {
     }
 
     const durationMs = Date.now() - __t0;
+    {
+      const toolName = request.params.name;
+      const cfg = PII_EXEMPT_TOOLS.has(toolName) ? null : piiConfig(['list_tabs', 'list_browsers'].includes(toolName) ? 'all' : managedKeyFor(callContext.getStore()?.browserId));
+      if (cfg) __audit.piiMode = cfg.mode;
+      if (!PII_EXEMPT_TOOLS.has(toolName) || vault.hasSecrets()) {
+        const o = outboundValue(result, cfg);
+        result = o.value; addCounts(__audit.pii, o.pii); __audit.scrubbed += o.scrubbed;
+      }
+    }
     if (result && typeof result === 'object' && !Array.isArray(result)) {
       result = { ...result, durationMs };
     }
@@ -2373,6 +2500,8 @@ async function handleToolCallInner(request, __t0, __audit) {
     const durationMs = Date.now() - __t0;
     const { code, hint } = classifyError(error.message);
     __audit.outcome = 'error'; __audit.errorCode = code;
+    error.message = outboundText(error.message, piiConfig(managedKeyFor(callContext.getStore()?.browserId)));
+    if (code === 'PII_BLOCKED' || code === 'CREDENTIAL_DENIED') __audit.decision = 'deny';
     if (code === 'POLICY_DENIED' || code === 'POLICY_INVALID' || code === 'CONFIRMATION_DENIED') { __audit.decision = 'deny'; if (!__audit.rule) __audit.rule = String(error.message).slice(0, 300); }
     return {
       content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, PRETTY_JSON ? 2 : 0) }],

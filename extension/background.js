@@ -386,7 +386,7 @@ function clearStopped() {
 // Admin policy (Phase 1, design 14.3): Chrome managed policy (chrome.storage.managed) plus
 // the machine/user layers the bridge sends. Every decision uses the real tab URL.
 // ---------------------------------------------------------------------------
-try { importScripts('policy-core.js', 'redact-core.js'); } catch (e) { console.error('[DevPilot] policy core failed to load', e); }
+try { importScripts('policy-core.js', 'redact-core.js', 'pii-core.js'); } catch (e) { console.error('[DevPilot] policy core failed to load', e); }
 const PolicyCore = self.XdpPolicyCore;
 let managedPolicyDoc = null;
 let managedState = { ok: true, layer: null, error: null };
@@ -464,7 +464,12 @@ async function enforcePolicy(action, payload) {
     if (policyActive()) throw new Error(`[UNKNOWN_ACTION] Unknown action ${action}.`);
     return null;
   }
-  if (!policyActive()) return null;
+  if (action === 'FILL_SECRET') return enforceCredentialFill(payload);
+  if (!policyActive()) {
+    if (SCRIPT_LOCKED.has(action)) await enforceScriptLock(payload);
+    return null;
+  }
+  if (SCRIPT_LOCKED.has(action)) await enforceScriptLock(payload);
   const urls = [];
   let cookieDomains;
   let tab = null;
@@ -663,6 +668,93 @@ async function confirmIfNeeded(decision, action, payload) {
   await requestConfirmation(cats.map((category) => ({ tool, category, origin })), summary);
 }
 
+// ---------------------------------------------------------------------------
+// fill_credential (trust pack 6.2, 6.5, 6.7): the extension checks the credential rule against
+// its own policy layers and the tab's real (and pending) origin, never trusting the payload.
+// ---------------------------------------------------------------------------
+const secretTabs = new Set();   // tabs holding a filled secret: scripts locked until the page is replaced
+const SCRIPT_LOCKED = new Set(['EXECUTE_SCRIPT', 'INJECT_CSS', 'TOGGLE_LAYOUT_DEBUG']);
+try {
+  chrome.tabs.onUpdated.addListener((tabId, info) => { if (info.status === 'loading' && info.url) secretTabs.delete(tabId); });
+  chrome.tabs.onRemoved.addListener((tabId) => secretTabs.delete(tabId));
+} catch (e) {}
+async function enforceScriptLock(payload) {
+  let tab = null;
+  try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) {}
+  if (tab && secretTabs.has(tab.id)) throw new Error('[POLICY_DENIED] scripts are disabled on a page holding a filled credential (until it navigates)');
+}
+function originOf(u) { try { const x = new URL(u); return x.origin === 'null' ? null : x.origin; } catch (e) { return null; } }
+async function enforceCredentialFill(payload) {
+  if (!PolicyCore) throw new Error('[CREDENTIAL_DENIED] the policy engine is not loaded');
+  const tab = await resolveTargetTab(payload, { updateSticky: false });
+  const fresh = await getTabById(tab.id);
+  const origin = originOf(fresh && fresh.url);
+  if (fresh && fresh.pendingUrl && originOf(fresh.pendingUrl) !== origin) throw new Error('[CREDENTIAL_DENIED] the tab is navigating to another site');
+  const c = PolicyCore.credentialAllowed(policyLayers, payload.ref, origin);
+  if (!c.allow) throw new Error(`[CREDENTIAL_DENIED] ${c.rule}: ${payload.ref} on ${origin || 'this page'}`);
+  const d = PolicyCore.decide(policyLayers, { tool: 'fill_credential', args: { ref: payload.ref }, credentialOrigin: origin });
+  if (!d.allow) throw new Error(`[${d.code}] ${d.rule}: fill_credential`);
+  payload.tabId = tab.id;
+  payload.origins = [origin];
+  return d;
+}
+
+async function captureScreenshotRaw(payload, allowCanvas) {
+      const target = await resolveTargetTab(payload);
+      const tabId = target.id;
+      // Primary: CDP Page.captureScreenshot. Grabs the target tab WITHOUT
+      // activating it or focusing its window (so it never interrupts the user),
+      // and works even when the tab is backgrounded (no more blank captures).
+      try {
+        return await captureViaDebugger(tabId, payload);
+      } catch (cdpErr) {
+        // Fallback: capture the visible tab as-is. We deliberately do NOT switch
+        // tabs or focus the window here — if the target isn't visible this will
+        // fail and we drop to the content-script canvas snapshot below.
+        try {
+          // captureVisibleTab grabs whatever tab is showing in that window: only use it
+          // when that IS the target, never return a picture of the user's tab.
+          if (!target.active) throw new Error('target tab is not the visible tab');
+          const dataUrl = await new Promise((resolve, reject) => {
+            chrome.tabs.captureVisibleTab(target.windowId, { format: 'png' }, (d) => {
+              if (chrome.runtime.lastError || !d) return reject(new Error(chrome.runtime.lastError ? chrome.runtime.lastError.message : 'captureVisibleTab failed'));
+              resolve(d);
+            });
+          });
+          return dataUrl;
+        } catch (visErr) {
+          // A page that is itself a canvas can still be read; otherwise say why it
+          // failed instead of returning a drawn placeholder that looks like a screenshot.
+          const snap = allowCanvas ? await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId, realCanvasOnly: true }).catch(() => null) : null;
+          if (!allowCanvas) throw new Error('[PII_BLOCKED] this tab can only be captured as a raw canvas, which cannot be masked (pii.screenshots mask)');
+          if (snap) return snap;
+          if (/different extension/i.test(cdpErr.message)) {
+            const ids = await foreignExtensionFrames(tabId);
+            throw new Error(`[EXTENSION_CONFLICT] Chrome blocks screenshots of this tab because another extension${ids.length ? ' (' + ids.join(', ') + ')' : ''} has its own frame in the page. In chrome://extensions set that extension's "Site access" to "On click" (or turn it off for this site), then retry.`);
+          }
+          throw new Error(`Could not capture tab ${tabId}: ${cdpErr.message}. It is in the background, so Chrome's visible-tab capture cannot be used either.`);
+        }
+      }
+    }
+
+// Screenshots under a PII policy, or of a tab holding a filled credential, get opaque boxes over
+// fields (and PII text) for the duration of the capture (trust pack 6.5 item 5, 6.7 item 6).
+async function captureWithMasking(payload) {
+  const target = await resolveTargetTab(payload);
+  let cfg = null;
+  try { cfg = self.XdpPiiCore ? self.XdpPiiCore.compilePii(policyLayers) : null; } catch (e) { cfg = null; }
+  const maskPii = !!(cfg && cfg.screenshots === 'mask');
+  const masking = maskPii || secretTabs.has(target.id);
+  if (!masking) return captureScreenshotRaw({ ...payload, tabId: target.id }, true);
+  const rawCustom = policyLayers.flatMap((l) => (l.doc && l.doc.pii && l.doc.pii.custom) || []);
+  await askContentScript('PII_MASK', { on: true, fieldsOnly: !maskPii, cfg: maskPii ? { detectors: [...cfg.detectors], custom: rawCustom, allowDomains: cfg.allowDomains } : null, tabId: target.id });
+  try {
+    return await captureScreenshotRaw({ ...payload, tabId: target.id }, false);
+  } finally {
+    askContentScript('PII_MASK', { on: false, tabId: target.id }).catch(() => {});
+  }
+}
+
 // session.maxMinutes: counted from the first command after the last resume (6.2).
 async function checkSessionLimit(action) {
   if (!PolicyCore || !policyActive()) return;
@@ -729,7 +821,8 @@ function connectWebSocket() {
       meta: {
         userAgent: navigator.userAgent,
         platform: navigator.platform || (navigator.userAgentData ? navigator.userAgentData.platform : 'unknown'),
-        extensionId: chrome.runtime ? chrome.runtime.id : undefined
+        extensionId: chrome.runtime ? chrome.runtime.id : undefined,
+        browser: (() => { try { const b = (navigator.userAgentData && navigator.userAgentData.brands || []).map((x) => x.brand).join(' '); return /Edge/i.test(b) ? 'edge' : /Chrome/i.test(b) ? 'chrome' : 'chromium'; } catch (e) { return 'chromium'; } })()
       }
     }));
     
@@ -843,6 +936,16 @@ async function getActiveTabLogs(logsObj, payload) {
 
 async function handleAction(action, payload = {}) {
   switch (action) {
+    case 'FILL_SECRET': {
+      // Re-read the tab right before messaging the page (no timing gap, 6.5 item 11).
+      const t = await getTabById(payload.tabId);
+      if (!t || originOf(t.url) !== (payload.origins || [])[0] || (t.pendingUrl && originOf(t.pendingUrl) !== originOf(t.url))) {
+        throw new Error('[CREDENTIAL_DENIED] the tab changed site before the fill');
+      }
+      const r = await askContentScript('FILL_SECRET', { selector: payload.selector, value: payload.value, origins: payload.origins, submit: payload.submit, tabId: payload.tabId });
+      secretTabs.add(payload.tabId);
+      return r;
+    }
     case 'CONFIRM_REQUEST': {
       const items = (Array.isArray(payload.items) ? payload.items : []).slice(0, 10).map((it) => ({ tool: String(it.tool || ''), category: String(it.category || ''), origin: it.origin ? String(it.origin) : null }));
       if (!items.length) throw new Error('[CONFIRMATION_DENIED] Nothing to confirm.');
@@ -1411,42 +1514,8 @@ async function handleAction(action, payload = {}) {
           reject(new Error(`Unknown cookie operation: ${op}`));
         }
       });
-    case 'CAPTURE_SCREENSHOT': {
-      const target = await resolveTargetTab(payload);
-      const tabId = target.id;
-      // Primary: CDP Page.captureScreenshot. Grabs the target tab WITHOUT
-      // activating it or focusing its window (so it never interrupts the user),
-      // and works even when the tab is backgrounded (no more blank captures).
-      try {
-        return await captureViaDebugger(tabId, payload);
-      } catch (cdpErr) {
-        // Fallback: capture the visible tab as-is. We deliberately do NOT switch
-        // tabs or focus the window here — if the target isn't visible this will
-        // fail and we drop to the content-script canvas snapshot below.
-        try {
-          // captureVisibleTab grabs whatever tab is showing in that window: only use it
-          // when that IS the target, never return a picture of the user's tab.
-          if (!target.active) throw new Error('target tab is not the visible tab');
-          const dataUrl = await new Promise((resolve, reject) => {
-            chrome.tabs.captureVisibleTab(target.windowId, { format: 'png' }, (d) => {
-              if (chrome.runtime.lastError || !d) return reject(new Error(chrome.runtime.lastError ? chrome.runtime.lastError.message : 'captureVisibleTab failed'));
-              resolve(d);
-            });
-          });
-          return dataUrl;
-        } catch (visErr) {
-          // A page that is itself a canvas can still be read; otherwise say why it
-          // failed instead of returning a drawn placeholder that looks like a screenshot.
-          const snap = await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId, realCanvasOnly: true }).catch(() => null);
-          if (snap) return snap;
-          if (/different extension/i.test(cdpErr.message)) {
-            const ids = await foreignExtensionFrames(tabId);
-            throw new Error(`[EXTENSION_CONFLICT] Chrome blocks screenshots of this tab because another extension${ids.length ? ' (' + ids.join(', ') + ')' : ''} has its own frame in the page. In chrome://extensions set that extension's "Site access" to "On click" (or turn it off for this site), then retry.`);
-          }
-          throw new Error(`Could not capture tab ${tabId}: ${cdpErr.message}. It is in the background, so Chrome's visible-tab capture cannot be used either.`);
-        }
-      }
-    }
+    case 'CAPTURE_SCREENSHOT':
+      return await captureWithMasking(payload);
     case 'RELOAD_EXTENSION':
       saveAgentState(true);
       setTimeout(() => {
@@ -2789,7 +2858,7 @@ async function askContentScriptOnce(action, payload = {}) {
             chrome.scripting.executeScript({ target: { tabId }, files: ['injected.js'], world: 'MAIN' }, () => void chrome.runtime.lastError);
             chrome.scripting.executeScript({
               target: { tabId },
-              files: ['content.js']
+              files: ['pii-core.js', 'content.js']
             }, () => {
               if (chrome.runtime.lastError) {
                 return reject(new Error(`Failed to inject content script: ${chrome.runtime.lastError.message}`));

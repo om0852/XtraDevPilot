@@ -34,7 +34,7 @@ test('the manifest declares the managed schema', () => {
 });
 
 test('managed_schema.json has exactly the keys of the policy document', () => {
-  const keysOf = (spec) => Object.fromEntries(Object.entries(spec).map(([k, v]) => [k, v && typeof v === 'object' ? keysOf(v) : true]));
-  const schemaKeys = (node) => Object.fromEntries(Object.entries(node.properties).map(([k, v]) => [k, v.type === 'object' ? schemaKeys(v) : true]));
+  const keysOf = (spec) => Object.fromEntries(Object.entries(spec).map(([k, v]) => [k, v && typeof v === 'object' ? (v.__listOf ? { '[]': keysOf(v.__listOf) } : keysOf(v)) : true]));
+  const schemaKeys = (node) => Object.fromEntries(Object.entries(node.properties).map(([k, v]) => [k, v.type === 'object' ? schemaKeys(v) : (v.type === 'array' && v.items.type === 'object' ? { '[]': schemaKeys(v.items) } : true)]));
   assert.deepEqual(schemaKeys(schema), keysOf(P.SCHEMA_SPEC));
 });

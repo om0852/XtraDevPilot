@@ -143,6 +143,34 @@
             },
             "authEnv": {
               "type": "string"
+            },
+            "authFile": {
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "sentinel": {
+              "type": "object",
+              "properties": {
+                "dcrImmutableId": {
+                  "type": "string"
+                },
+                "streamName": {
+                  "type": "string"
+                }
+              }
+            },
+            "datadog": {
+              "type": "object",
+              "properties": {
+                "site": {
+                  "type": "string"
+                },
+                "service": {
+                  "type": "string"
+                }
+              }
             }
           }
         }
@@ -155,6 +183,65 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        }
+      }
+    },
+    "pii": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "detectors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "custom": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "allowDomains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "screenshots": {
+          "type": "string"
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "type": "string"
+              },
+              "origins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

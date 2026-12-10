@@ -33,7 +33,11 @@ test('every MCP tool has a category, and every extension action maps to a tool',
 
 test('no policy: everything is allowed, as in 2.9', () => {
   const L = [P.defaultLayer()];
-  for (const tool of Object.keys(P.TOOL_CATEGORY)) assert.equal(verdict(L, { tool, urls: ['https://anything.example.org/'] }), 'allow', tool);
+  for (const tool of Object.keys(P.TOOL_CATEGORY)) {
+    if (tool === 'fill_credential') continue; // never allowed without a credentials rule (trust pack 6.7)
+    assert.equal(verdict(L, { tool, urls: ['https://anything.example.org/'] }), 'allow', tool);
+  }
+  assert.equal(P.decide(L, { tool: 'fill_credential', args: { ref: 'env://X' }, urls: ['https://example.org/'] }).code, 'CREDENTIAL_DENIED');
   assert.equal(verdict(L, { tool: 'some_future_tool' }), 'allow');
 });
 
@@ -197,4 +201,42 @@ test('review fixes: a trailing dot does not escape host rules; secrets never rea
   const R = require('../../extension/redact-core.js');
   const out = R.redactArgs('get_tab_info', { token: 'abc123secret', password: 'p', tabId: 4 });
   assert.equal(out.token, '[redacted]'); assert.equal(out.password, '[redacted]'); assert.equal(out.tabId, 4);
+});
+
+// ---- trust pack (6.5, 6.6, 6.7)
+test('credentials: exact origins, ref wildcards, refs validated, no rule = no fill', () => {
+  const L = layers({ schemaVersion: 1, credentials: { allow: [
+    { ref: 'op://Engineering/staging-admin/*', origins: ['https://staging.example.com'] },
+    { ref: 'env://CI_LOGIN', origins: ['http://localhost:3000'] } ] } });
+  const ok = (ref, origin) => P.credentialAllowed(L, ref, origin).allow;
+  assert.equal(ok('op://Engineering/staging-admin/password', 'https://staging.example.com'), true);
+  assert.equal(ok('op://Engineering/staging-admin/password', 'https://staging.example.com:443'), true);
+  assert.equal(ok('op://Engineering/staging-admin/password', 'https://evil.example.com'), false);
+  assert.equal(ok('op://Engineering/other/password', 'https://staging.example.com'), false);
+  assert.equal(ok('op://Engineering/staging-admin/sec/password', 'https://staging.example.com'), false, 'wildcard is one segment');
+  assert.equal(ok('env://CI_LOGIN', 'http://localhost:3000'), true);
+  assert.equal(P.decide(L, { tool: 'fill_credential', args: { ref: 'env://CI_LOGIN' }, credentialOrigin: 'http://localhost:3000' }).allow, true);
+  for (const bad of ['op://a/../b', 'op://a/b', 'bw://item/attachment', 'env://XTRADEVPILOT_TOKEN', 'env://BW_SESSION', 'env://*', 'ftp://x', 'op://a/b%2Fc/d']) {
+    assert.throws(() => P.parseCredentialRef(bad), Error, bad);
+  }
+  assert.throws(() => P.compile({ schemaVersion: 1, credentials: { allow: [{ ref: 'env://X', origins: ['https://example.com/path'] }] } }, 'user'), /exact origin/);
+  assert.throws(() => P.compile({ schemaVersion: 1, credentials: { allow: [{ ref: 'env://X', origins: [] }] } }, 'user'), /at least one origin/);
+});
+
+test('pii and webhook policy fields validate', () => {
+  P.compile({ schemaVersion: 1, pii: { mode: 'mask', detectors: ['email', 'ipv4'], custom: [{ name: 'employeeId', pattern: 'EMP-\\d{6}' }], allowDomains: ['example.com'], screenshots: 'mask' } }, 'user');
+  for (const [doc, re] of [
+    [{ pii: { mode: 'hide' } }, /off, mask or block/],
+    [{ pii: { detectors: ['dna'] } }, /unknown detector/],
+    [{ pii: { custom: [{ name: 'email', pattern: 'x' }] } }, /built-in/],
+    [{ pii: { custom: [{ name: 'x', pattern: '(a+)+' }] } }, /nested/],
+    [{ audit: { webhook: { format: 'sentinel', url: 'https://x.ingest.monitor.azure.com' } } }, /dcr-/],
+    [{ audit: { webhook: { format: 'datadog', datadog: { site: 'evil.com' } } } }, /must be one of/],
+    [{ audit: { webhook: { format: 'splunk-hec' } } }, /url/],
+    [{ audit: { webhook: { url: 'http://siem.example.com/x' } } }, /http only for localhost/]
+  ]) assert.throws(() => P.compile({ schemaVersion: 1, ...doc }, 'user'), re, JSON.stringify(doc));
+  P.compile({ schemaVersion: 1, audit: { webhook: { format: 'datadog', authEnv: 'DD_KEY' } } }, 'user');
+  P.compile({ schemaVersion: 1, audit: { webhook: { url: 'http://127.0.0.1:9000/hook' } } }, 'user');
+  const w = P.auditSettings([P.compile({ schemaVersion: 1, audit: { webhook: { format: 'datadog', authEnv: 'DD_KEY', datadog: { site: 'datadoghq.eu' } } } }, 'user')]).webhooks;
+  assert.equal(w.length, 1); assert.equal(w[0].format, 'datadog'); assert.ok(w[0].key);
 });

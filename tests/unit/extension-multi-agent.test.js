@@ -536,3 +536,60 @@ test('confirm: only our own confirm page can answer', async () => {
   await new Promise((r) => setTimeout(r, 20));
   assert.match(String(settled), /CONFIRMATION_DENIED/);
 });
+
+// ---------------------------------------------------------------- trust pack: fill_credential, script lock, masking
+const CRED_RULE = [{ source: 'machine', doc: { schemaVersion: 1, credentials: { allow: [{ ref: 'env://APP_PASS', origins: ['https://app.example.com'] }] } } }];
+
+test('fill: refused without a credentials rule, even with no policy at all', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/login', _agent: 'A', background: true });
+  await assert.rejects(ctx.enforcePolicy('FILL_SECRET', { tabId: a.tabId, ref: 'env://APP_PASS', selector: '#p', value: 'x' }), /CREDENTIAL_DENIED.*no-rule/);
+});
+
+test('fill: allowed on the bound origin; payload origins come from the extension; wrong or moving origin refused', async () => {
+  const { ctx, env } = await load();
+  const ok = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/login', _agent: 'A', background: true });
+  const evil = await ctx.handleAction('OPEN_TAB', { url: 'https://evil.example.net/login', _agent: 'A', background: true });
+  ctx.applyNodeLayers(CRED_RULE);
+  const p = { tabId: ok.tabId, ref: 'env://APP_PASS', selector: '#p', value: 's3cret', origins: ['https://evil.example.net'] };
+  assert.ok((await ctx.enforcePolicy('FILL_SECRET', p)).allow);
+  assert.equal(JSON.stringify(p.origins), '["https://app.example.com"]', 'payload origins are replaced, never trusted');
+  await assert.rejects(ctx.enforcePolicy('FILL_SECRET', { tabId: evil.tabId, ref: 'env://APP_PASS', selector: '#p' }), /CREDENTIAL_DENIED/);
+  env.tabs.get(ok.tabId).pendingUrl = 'https://evil.example.net/phish';
+  await assert.rejects(ctx.enforcePolicy('FILL_SECRET', { tabId: ok.tabId, ref: 'env://APP_PASS', selector: '#p' }), /navigating to another site/);
+});
+
+test('fill: scripts are locked on the tab until it navigates to another document', async () => {
+  const { ctx, env } = await load();
+  const t = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/login', _agent: 'A', background: true });
+  ctx.applyNodeLayers(CRED_RULE);
+  const sent = [];
+  env.chrome.tabs.sendMessage = (id, m, cb) => { if (m && m.action === 'FILL_SECRET') { sent.push(m); return cb({ result: { filled: true, field: 'input#p', masked: '••••••••' } }); } return cb && cb({ result: {} }); };
+  const p = { tabId: t.tabId, ref: 'env://APP_PASS', selector: '#p', value: 's3cret' };
+  await ctx.enforcePolicy('FILL_SECRET', p);
+  const r = await ctx.handleAction('FILL_SECRET', p);
+  assert.equal(r.filled, true); assert.equal(sent[0].value, 's3cret'); assert.equal(JSON.stringify(sent[0].origins), '["https://app.example.com"]');
+  await assert.rejects(ctx.enforcePolicy('EXECUTE_SCRIPT', { tabId: t.tabId, script: 'document.querySelector("#p").value' }), /scripts are disabled/);
+  env.chrome.tabs.onUpdated._fire(t.tabId, { status: 'loading', url: 'https://app.example.com/home' }, env.tabs.get(t.tabId));
+  assert.equal((await ctx.enforcePolicy('EXECUTE_SCRIPT', { tabId: t.tabId, script: '1' })).allow, true, 'lock released after navigation');
+});
+
+test('fill: the extension audit never records the secret', () => {
+  return load().then(({ ctx }) => {
+    const a = ctx.self.XdpRedactCore.redactArgs('fill_credential', { selector: '#p', ref: 'env://APP_PASS', value: 'hunter22', submit: true }, 'full', { extension: true });
+    assert.equal(JSON.stringify(a), '{"selector":"#p","ref":"env://APP_PASS","submit":true}');
+  });
+});
+
+test('screenshots: PII masking turns on before the capture and off after; canvas fallback refused while masking', async () => {
+  const { ctx, env } = await load();
+  const t = await ctx.handleAction('OPEN_TAB', { url: 'https://app.example.com/', _agent: 'A', background: true });
+  ctx.applyNodeLayers([{ source: 'user', doc: { schemaVersion: 1, pii: { mode: 'mask' } } }]);
+  const order = [];
+  env.chrome.tabs.sendMessage = (id, m, cb) => { if (m && m.action === 'PII_MASK') order.push(m.on ? 'on' : 'off'); return cb && cb({ result: { masked: 1 } }); };
+  env.chrome.debugger.sendCommand = (target, method, params, cb) => { if (method === 'Page.captureScreenshot') order.push('capture'); cb(method === 'Page.captureScreenshot' ? { data: 'AAAA' } : {}); };
+  await ctx.handleAction('CAPTURE_SCREENSHOT', { tabId: t.tabId }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(order[0], 'on');
+  assert.equal(order[order.length - 1], 'off');
+});

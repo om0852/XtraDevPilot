@@ -8,7 +8,7 @@
   'use strict';
 
   // ------------------------------------------------------------------ categories
-  const CATEGORIES = ['read', 'navigate', 'input', 'script', 'network', 'cookies', 'file_write', 'admin', 'meta'];
+  const CATEGORIES = ['read', 'navigate', 'input', 'script', 'network', 'cookies', 'file_write', 'credential', 'admin', 'meta'];
   const TOOL_CATEGORY = {
     // read (wait_for_element is read: it changes nothing, and read-only agents need it)
     get_tab_info: 'read', list_tabs: 'read', get_dom_snapshot: 'read', get_clean_dom_snapshot: 'read',
@@ -37,6 +37,8 @@
     extract_api_endpoints: 'file_write', export_rea_evidence: 'file_write',
     // admin
     reload_extension: 'admin', record_user_flow: 'admin',
+    // credential: fill_credential has its own primary category (trust pack 6.5 item 6)
+    fill_credential: 'credential',
     // meta: always allowed
     resume_automation: 'meta', license_status: 'meta', list_tab_leases: 'meta', get_policy: 'meta',
     get_bridge_status: 'meta'
@@ -70,6 +72,7 @@
     RELOAD_EXTENSION: 'reload_extension', RECORD_FLOW: 'record_user_flow', RECORD_USER_FLOW: 'record_user_flow',
     RESUME_AUTOMATION: 'resume_automation', LIST_TAB_LEASES: 'list_tab_leases', GET_POLICY: 'get_policy',
     GET_BRIDGE_STATUS: 'get_bridge_status', GET_AUTOMATION_STATE: 'get_bridge_status', STOP_AUTOMATION: 'resume_automation',
+    FILL_SECRET: 'fill_credential',
     // internal helpers (R8)
     PAGE_STATE: INTERNAL, CURSOR: INTERNAL, KEYS_HUD: INTERNAL, RESOLVE_POINT: INTERNAL, FOCUS_ELEMENT: INTERNAL,
     GET_DND: INTERNAL, CONFIRM_REQUEST: INTERNAL
@@ -184,11 +187,27 @@
     session: { maxMinutes: 'number', allowMultiBrowser: 'boolean' },
     stopButton: { agentCanResume: 'boolean' },
     files: { readRoots: 'strings', writeRoots: 'strings' },
-    audit: { enabled: 'boolean', includeArgs: 'includeArgs', retentionDays: 'number', webhook: { url: 'url', authEnv: 'string' } },
-    bridge: { extensionIdPin: 'strings' }
+    audit: {
+      enabled: 'boolean', includeArgs: 'includeArgs', retentionDays: 'number',
+      webhook: {
+        url: 'url', authEnv: 'string', authFile: 'string', format: 'webhookFormat',
+        sentinel: { dcrImmutableId: 'string', streamName: 'string' }, datadog: { site: 'string', service: 'string' }
+      }
+    },
+    bridge: { extensionIdPin: 'strings' },
+    // trust pack 6.6 item 2
+    pii: { mode: 'piiMode', detectors: 'detectors', custom: { __listOf: { name: 'string', pattern: 'string' } }, allowDomains: 'strings', screenshots: 'piiShots' },
+    credentials: { allow: { __listOf: { ref: 'string', origins: 'strings' } } }
   };
+  const PII_DETECTORS = ['email', 'phone', 'card', 'aadhaar', 'pan', 'ssn', 'iban', 'ipv4', 'jwt', 'apiKey'];
+  const WEBHOOK_FORMATS = ['generic', 'splunk-hec', 'sentinel', 'datadog'];
   function fail(path, why) { throw new PolicyError(`[POLICY_INVALID] ${path}: ${why}`); }
   function checkValue(path, spec, v) {
+    if (spec && typeof spec === 'object' && spec.__listOf) {
+      if (!Array.isArray(v)) fail(path, 'must be a list');
+      v.forEach((item, i) => checkValue(`${path}[${i}]`, spec.__listOf, item));
+      return;
+    }
     if (spec && typeof spec === 'object') {
       if (!v || typeof v !== 'object' || Array.isArray(v)) fail(path, 'must be an object');
       for (const k of Object.keys(v)) {
@@ -201,7 +220,14 @@
       case 'number': if (typeof v !== 'number' || !isFinite(v) || v < 0) fail(path, 'must be a non-negative number'); return;
       case 'string': if (typeof v !== 'string') fail(path, 'must be a string'); return;
       case 'boolean': if (typeof v !== 'boolean') fail(path, 'must be true or false'); return;
-      case 'url': if (typeof v !== 'string' || !/^https:\/\//i.test(v)) fail(path, 'must be an https:// URL'); return;
+      case 'url': if (typeof v !== 'string' || !(/^https:\/\//i.test(v) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(v + '/'))) fail(path, 'must be an https:// URL (http only for localhost)'); return;
+      case 'webhookFormat': if (!WEBHOOK_FORMATS.includes(v)) fail(path, `must be one of ${WEBHOOK_FORMATS.join(', ')}`); return;
+      case 'piiMode': if (!['off', 'mask', 'block'].includes(v)) fail(path, 'must be off, mask or block'); return;
+      case 'piiShots': if (!['off', 'mask'].includes(v)) fail(path, 'must be off or mask'); return;
+      case 'detectors':
+        if (!Array.isArray(v)) fail(path, 'must be a list');
+        for (const d of v) if (!PII_DETECTORS.includes(d)) fail(path, `unknown detector "${d}"`);
+        return;
       case 'level': if (!LEVELS.includes(v)) fail(path, `must be one of ${LEVELS.join(', ')}`); return;
       case 'includeArgs': if (!INCLUDE_ARGS.includes(v)) fail(path, `must be one of ${INCLUDE_ARGS.join(', ')}`); return;
       case 'strings': if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) fail(path, 'must be a list of strings'); return;
@@ -215,6 +241,81 @@
         return;
       default: fail(path, 'unsupported');
     }
+  }
+
+  // ---------------------------------------------------------------- trust pack checks
+  const CUSTOM_NAME = /^[a-z][a-zA-Z0-9]{0,31}$/;
+  const NESTED_QUANT = /\([^)]*[+*}][^)]*\)[+*{]/;
+  const REF_SEGMENT = /^[A-Za-z0-9 _.@-]{1,128}$/;
+  const BW_FIELDS = ['password', 'username', 'totp', 'notes', 'uri'];
+  /** Parse a credential ref: {scheme, parts} or throws with a reason (trust pack 6.5 item 13). */
+  function parseCredentialRef(ref) {
+    const m = /^(op|bw|akv|env):\/\/(.+)$/.exec(String(ref || ''));
+    if (!m) throw new Error('ref must start with op://, bw://, akv:// or env://');
+    const scheme = m[1];
+    const parts = m[2].split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (seg === '*' && i === parts.length - 1) continue;
+      if (!REF_SEGMENT.test(seg) || seg === '..' || seg === '.') throw new Error(`bad ref segment "${seg}"`);
+    }
+    const n = parts.length;
+    if (scheme === 'op' && (n < 3 || n > 4)) throw new Error('op:// refs are op://vault/item/[section/]field');
+    if (scheme === 'bw' && (n !== 2 || (parts[1] !== '*' && !BW_FIELDS.includes(parts[1])))) throw new Error(`bw:// refs are bw://item/field, field one of ${BW_FIELDS.join(', ')}`);
+    if (scheme === 'akv' && n !== 2) throw new Error('akv:// refs are akv://vault/secret');
+    if (scheme === 'env') {
+      if (n !== 1 || !/^[A-Z_][A-Z0-9_]*$/.test(parts[0])) throw new Error('env:// refs are env://NAME (no wildcard)');
+      if (/^XTRADEVPILOT_|^BW_SESSION$|^OP_SESSION_/.test(parts[0])) throw new Error(`env://${parts[0]} is reserved`);
+    }
+    return { scheme, parts };
+  }
+  function canonicalOrigin(o) {
+    let u;
+    try { u = new URL(o); } catch (e) { return null; }
+    if (u.origin === 'null' || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash) return null;
+    return u.origin;
+  }
+  function checkTrustPack(source, d) {
+    for (const [i, c] of ((d.pii && d.pii.custom) || []).entries()) {
+      if (!CUSTOM_NAME.test(c.name || '') || PII_DETECTORS.includes(c.name)) fail(`${source}.pii.custom[${i}].name`, 'must be a short camelCase name, not a built-in detector');
+      if (c.pattern.length > 200) fail(`${source}.pii.custom[${i}].pattern`, 'at most 200 characters');
+      if (NESTED_QUANT.test(c.pattern) || /\\[1-9]/.test(c.pattern)) fail(`${source}.pii.custom[${i}].pattern`, 'nested quantifiers and backreferences are not allowed');
+      try { new RegExp(c.pattern, 'gi'); } catch (e) { fail(`${source}.pii.custom[${i}].pattern`, e.message); }
+    }
+    for (const [i, r] of ((d.credentials && d.credentials.allow) || []).entries()) {
+      try { parseCredentialRef(r.ref); } catch (e) { fail(`${source}.credentials.allow[${i}].ref`, e.message); }
+      if (!Array.isArray(r.origins) || !r.origins.length) fail(`${source}.credentials.allow[${i}].origins`, 'needs at least one origin');
+      for (const o of r.origins) if (canonicalOrigin(o) !== String(o).replace(/\/$/, '')) fail(`${source}.credentials.allow[${i}].origins`, `"${o}" must be an exact origin like https://example.com`);
+    }
+    const w = d.audit && d.audit.webhook;
+    if (w) {
+      const fmt = w.format || 'generic';
+      if (fmt !== 'datadog' && !w.url) fail(`${source}.audit.webhook.url`, 'is required for this format');
+      if (fmt === 'sentinel') {
+        if (!w.sentinel || !/^dcr-[0-9a-f]{32}$/.test(w.sentinel.dcrImmutableId || '')) fail(`${source}.audit.webhook.sentinel.dcrImmutableId`, 'must look like dcr-<32 hex>');
+        if (!/^Custom-[A-Za-z0-9_]{1,100}$/.test(w.sentinel.streamName || '')) fail(`${source}.audit.webhook.sentinel.streamName`, 'must look like Custom-<name>');
+      }
+      if (fmt === 'datadog' && !DATADOG_SITES.includes((w.datadog && w.datadog.site) || 'datadoghq.com')) fail(`${source}.audit.webhook.datadog.site`, `must be one of ${DATADOG_SITES.join(', ')}`);
+    }
+  }
+  const DATADOG_SITES = ['datadoghq.com', 'datadoghq.eu', 'us3.datadoghq.com', 'us5.datadoghq.com', 'ap1.datadoghq.com', 'ddog-gov.com'];
+
+  /** Is filling `ref` on `origin` allowed by some layer's credentials rule? (6.5 item 6, 6.7 item 3) */
+  function credentialAllowed(layers, ref, origin) {
+    try { parseCredentialRef(ref); } catch (e) { return { allow: false, rule: `credentials:bad-ref:${e.message}` }; }
+    const o = canonicalOrigin(origin);
+    if (!o) return { allow: false, rule: 'credentials:unknown-origin' };
+    const refParts = String(ref).split('/');
+    for (const l of layers || []) {
+      for (const r of ((l.doc && l.doc.credentials && l.doc.credentials.allow) || [])) {
+        const pat = String(r.ref).split('/');
+        const wild = pat[pat.length - 1] === '*';
+        const match = wild ? refParts.length === pat.length && pat.slice(0, -1).every((p, i) => p === refParts[i])
+          : pat.length === refParts.length && pat.every((p, i) => p === refParts[i]);
+        if (match && r.origins.some((x) => canonicalOrigin(x) === o)) return { allow: true, rule: `${l.source}:credentials.allow:${r.ref}` };
+      }
+    }
+    return { allow: false, rule: 'credentials:no-rule' };
   }
 
   // Host and scheme patterns (6.2, 14.7 (6)).
@@ -250,6 +351,7 @@
     if (d.schemaVersion === undefined && (managed || source === 'default')) d.schemaVersion = 1;
     if (d.schemaVersion !== 1) fail(`${source}.schemaVersion`, 'must be 1');
     checkValue(source, S, d);
+    checkTrustPack(source, d);
     const pats = (list, path) => (Array.isArray(list) ? list.map((p, i) => compilePattern(p, `${path}[${i}]`)) : null);
     const dom = d.domains || {};
     const tools = d.tools || {};
@@ -374,6 +476,12 @@
         if (r) return Object.assign(base, { allow: false, code: 'POLICY_DENIED', rule: r });
       }
     }
+    if (tool === 'fill_credential') {
+      const ref = request.args && request.args.ref;
+      const origin = request.credentialOrigin || (request.urls && request.urls[0]) || null;
+      const c = credentialAllowed(layers, ref, origin);
+      if (!c.allow) return Object.assign(base, { allow: false, code: 'CREDENTIAL_DENIED', rule: c.rule });
+    }
     const confirmSet = new Set();
     for (const l of layers) for (const c of l.confirm) confirmSet.add(c);
     const confirmCategories = base.categories.filter((c) => confirmSet.has(c));
@@ -423,7 +531,12 @@
       if (a.enabled === false) anyFalse = true;
       if (a.includeArgs && (includeArgs == null || INCLUDE_RANK[a.includeArgs] < INCLUDE_RANK[includeArgs])) includeArgs = a.includeArgs;
       if (typeof a.retentionDays === 'number') { retentionDays = retentionSet ? Math.max(retentionDays, a.retentionDays) : a.retentionDays; retentionSet = true; }
-      if (a.webhook && a.webhook.url) webhooks.push({ url: a.webhook.url, authEnv: a.webhook.authEnv || null, source: l.source });
+      if (a.webhook && (a.webhook.url || a.webhook.format === 'datadog')) {
+        const w = a.webhook;
+        const cfg = { url: w.url || null, format: w.format || 'generic', authEnv: w.authEnv || null, authFile: w.authFile || null,
+          sentinel: w.sentinel || null, datadog: w.datadog || null };
+        webhooks.push({ ...cfg, source: l.source, key: canonicalJson(cfg) });
+      }
     }
     return { enabled: anyTrue || !anyFalse, includeArgs: includeArgs || 'redacted', retentionDays, webhooks };
   }
@@ -456,7 +569,18 @@
       confirm: confirmCategoriesOf(layers),
       session: { maxMinutes: sess.maxMinutes, allowMultiBrowser: sess.allowMultiBrowser },
       stopButton: { agentCanResume: sess.agentCanResume },
-      audit: { enabled: audit.enabled, includeArgs: audit.includeArgs, retentionDays: audit.retentionDays, webhookOrigins: audit.webhooks.map((w) => { const u = parseUrl(w.url); return u ? u.origin : null; }).filter(Boolean) }
+      audit: { enabled: audit.enabled, includeArgs: audit.includeArgs, retentionDays: audit.retentionDays, webhookOrigins: audit.webhooks.map((w) => { const u = parseUrl(w.url || ''); return u ? u.origin : (w.format === 'datadog' ? 'datadog' : null); }).filter(Boolean) },
+      pii: (() => {
+        const ps = layers.map((l) => l.doc && l.doc.pii).filter(Boolean);
+        if (!ps.length) return { mode: 'off' };
+        const rank = { off: 0, mask: 1, block: 2 };
+        const mode = ps.reduce((m, p) => (rank[p.mode || 'off'] > rank[m] ? p.mode : m), 'off');
+        return { mode, detectors: [...new Set(ps.flatMap((p) => p.detectors || []))], custom: ps.flatMap((p) => (p.custom || []).map((c) => c.name)), allowDomains: ps.flatMap((p) => p.allowDomains || []), screenshots: ps.some((p) => p.screenshots === 'mask') || (mode !== 'off' && !ps.some((p) => p.screenshots === 'off')) ? 'mask' : 'off' };
+      })(),
+      credentials: (() => {
+        const rules = layers.flatMap((l) => (l.doc && l.doc.credentials && l.doc.credentials.allow) || []);
+        return { rules: rules.length, refs: rules.map((r) => r.ref) };
+      })()
     };
   }
   // R4: first 16 hex chars of sha256 over the canonical layer docs, sorted by source.
@@ -467,6 +591,7 @@
 
   return {
     CATEGORIES, TOOL_CATEGORY, ACTION_TOOL, INTERNAL, DEFAULT_DOC, PolicyError, SCHEMA_SPEC: S,
+    credentialAllowed, parseCredentialRef, canonicalOrigin, DATADOG_SITES, PII_DETECTORS,
     compile, defaultLayer, decide, urlAllowed, writesFile, subToolsOf,
     redactionLevel, headerPatterns, confirmCategoriesOf, sessionSettings, auditSettings, pinAllows,
     rootsPerLayer, userLabelOf, effective, policyHash, sha256Hex, canonicalJson

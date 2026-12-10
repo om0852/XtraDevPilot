@@ -300,6 +300,11 @@ function queryOpenShadowRoots(root, selector, depth = 0) {
   return null;
 }
 
+// Fields filled by fill_credential (trust pack 6.2/6.5): their values never come back out.
+const filledSecrets = new WeakSet();
+const SECRET_MASK = '••••••••';
+const isFilledSecret = (el) => !!el && filledSecrets.has(el);
+
 function setNativeValue(element, value) {
   if (!element) return;
   const isTextArea = element instanceof HTMLTextAreaElement;
@@ -557,7 +562,7 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
     node: `${tag}${id}`,
     role,
     label: label || undefined,
-    value: element.value || undefined,
+    value: isFilledSecret(element) ? SECRET_MASK : (element.value || undefined),
     children: children.length > 0 ? children : undefined
   };
 }
@@ -1022,6 +1027,91 @@ async function simulateMouseAction(options = {}) {
 
 // Respond to IDE Bridge requests
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  // ---- fill_credential (trust pack 6.2, 6.5 items 8/11/12, 6.6 item 10, 6.7 item 6)
+  if (request.action === 'FILL_SECRET') {
+    try {
+      const origins = Array.isArray(request.origins) ? request.origins : [];
+      if (!origins.includes(location.origin)) throw new Error(`[CREDENTIAL_DENIED] this page (${location.origin}) is not allowed for this credential`);
+      const el = findElement(request.selector);
+      if (!el) throw new Error(`Element with selector '${request.selector}' not found.`);
+      const doc = el.ownerDocument;
+      const elOrigin = doc && doc.defaultView ? doc.defaultView.location.origin : null;
+      if (!origins.includes(elOrigin)) throw new Error('[CREDENTIAL_DENIED] the field is in a frame from another site');
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (!(tag === 'textarea' || (tag === 'input' && ['password', 'text', 'email', 'tel'].includes(type)))) throw new Error('[CREDENTIAL_DENIED] credentials can only go into a text, email, tel or password input or a textarea');
+      let form = null;
+      if (request.submit) {
+        form = el.form;
+        if (!form) throw new Error('[CREDENTIAL_DENIED] submit needs a form');
+        const btn = form.querySelector('button[type=submit],input[type=submit],button:not([type])');
+        const actionAttr = (btn && btn.getAttribute('formaction')) || form.getAttribute('action') || location.href;
+        let target;
+        try { target = new URL(actionAttr, location.href); } catch (e) { throw new Error('[CREDENTIAL_DENIED] the form action is not a valid URL'); }
+        const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(target.hostname);
+        if (target.origin !== location.origin || (target.protocol !== 'https:' && !local)) throw new Error(`[CREDENTIAL_DENIED] the form posts to ${target.origin}, not to this site over HTTPS`);
+      }
+      el.focus();
+      setNativeValue(el, String(request.value || ''));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      filledSecrets.add(el);
+      if (form) {
+        if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+      }
+      const field = `${tag}${el.id ? '#' + el.id : ''}${el.name ? `[name="${el.name}"]` : ''}`;
+      sendResponse({ result: { filled: true, field, masked: SECRET_MASK, submitted: !!form } });
+    } catch (e) {
+      sendResponse({ error: e.message });
+    }
+    return true;
+  }
+  // ---- screenshot masking (trust pack 6.5 item 5): opaque boxes over fields and PII text
+  if (request.action === 'PII_MASK') {
+    try {
+      document.querySelectorAll('[data-xdp-pii-mask]').forEach((n) => n.remove());
+      if (request.on) {
+        const core = self.XdpPiiCore;
+        const cfg = request.cfg && core ? { mode: 'mask', detectors: new Set(request.cfg.detectors || core.DEFAULT_DETECTORS), custom: core.compileCustom(request.cfg.custom || []), allowDomains: request.cfg.allowDomains || [] } : null;
+        const boxes = [];
+        const add = (rect, win) => {
+          if (!rect || rect.width < 1 || rect.height < 1) return;
+          const off = win && win.frameElement ? win.frameElement.getBoundingClientRect() : { left: 0, top: 0 };
+          boxes.push({ left: rect.left + off.left, top: rect.top + off.top, width: rect.width, height: rect.height });
+        };
+        const visit = (root, win) => {
+          root.querySelectorAll('input,textarea,select,[contenteditable=""],[contenteditable="true"]').forEach((el) => {
+            if (!request.fieldsOnly || isFilledSecret(el)) add(el.getBoundingClientRect(), win);
+          });
+          if (cfg && !request.fieldsOnly) {
+            const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+              if (!n.nodeValue || n.nodeValue.length < 6) continue;
+              if (core.total(core.scanText(n.nodeValue, cfg).counts)) {
+                const r = document.createRange(); r.selectNodeContents(n); add(r.getBoundingClientRect(), win);
+              }
+            }
+          }
+          root.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) visit(el.shadowRoot, win); });
+          root.querySelectorAll('iframe').forEach((f) => { try { if (f.contentDocument) visit(f.contentDocument, f.contentWindow); } catch (e) {} });
+        };
+        visit(document, window);
+        for (const b of boxes) {
+          const d = document.createElement('div');
+          d.setAttribute('data-xdp-pii-mask', '');
+          d.style.cssText = `position:fixed;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:#3f3f46;z-index:2147483647;pointer-events:none;border-radius:2px`;
+          document.documentElement.appendChild(d);
+        }
+        void getComputedStyle(document.documentElement).opacity; // force layout before the capture
+        sendResponse({ result: { masked: boxes.length } });
+      } else {
+        sendResponse({ result: { masked: 0 } });
+      }
+    } catch (e) {
+      sendResponse({ error: e.message });
+    }
+    return true;
+  }
   if (request && request.action && request.action !== 'PAGE_STATE') xdpAgentBusyUntil = Date.now() + 2000;
   // Paint the overlay cursor in the colour of whichever agent is acting in this tab.
   if (request && Object.prototype.hasOwnProperty.call(request, '_agent')) {
@@ -2612,6 +2702,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case 'has_value':
           actual = isAttached ? el.value : null;
           passed = isAttached && String(actual) === String(request.expected);
+          if (isFilledSecret(el)) actual = SECRET_MASK; // compared, never returned
           break;
         case 'has_attribute':
           actual = isAttached ? el.getAttribute(request.expected) : null;
@@ -2673,7 +2764,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           } else if (e.type === 'change' || (e.type === 'input' && target.tagName.toLowerCase() === 'textarea')) {
             // Never store what is typed into a password field: the generated test
             // reads it from an environment variable instead.
-            const isSecret = (target.type || '').toLowerCase() === 'password';
+            const isSecret = (target.type || '').toLowerCase() === 'password' || isFilledSecret(target);
             window.__DEVPILOT_RECORDING__.events.push({
               type: 'type',
               selector,

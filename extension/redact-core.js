@@ -41,6 +41,10 @@
     includeArgs = includeArgs || 'redacted';
     opts = opts || {};
     if (includeArgs === 'none' || !args || typeof args !== 'object') return {};
+    if (tool === 'fill_credential' || tool === 'FILL_SECRET') {
+      // A filled secret never enters any record, not even its length or hash (trust pack 6.5 item 7).
+      return { selector: args.selector, ref: args.ref, submit: !!args.submit };
+    }
     const full = includeArgs === 'full' && !opts.extension;
     const out = {};
     for (const [k, v] of Object.entries(args)) {

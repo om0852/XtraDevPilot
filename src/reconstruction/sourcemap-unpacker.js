@@ -85,6 +85,10 @@ export function detectTopPackages(filePaths, limit = 15) {
 /**
  * Unpacks a single SourceMap V3 object or JSON string into the target output directory.
  */
+// Optional transform for every text file written (PII masking / secret scrubbing by the bridge).
+let TEXT_TRANSFORM = null;
+const tx = (text, rel) => (TEXT_TRANSFORM ? TEXT_TRANSFORM(String(text), rel) : text);
+
 export function unpackSourceMap(mapData, outputDir, sourceLabel = 'sourcemap') {
   let map;
   try {
@@ -153,7 +157,7 @@ export function unpackSourceMap(mapData, outputDir, sourceLabel = 'sourcemap') {
       fs.mkdirSync(targetFolder, { recursive: true });
     }
 
-    fs.writeFileSync(fullTargetPath, content, 'utf8');
+    fs.writeFileSync(fullTargetPath, tx(content, fullTargetPath), 'utf8');
     const bytes = Buffer.byteLength(content, 'utf8');
     totalBytes += bytes;
 
@@ -238,7 +242,7 @@ export function extractBundleModules(jsContent, outputDir, chunkName = 'bundle')
       if (!fs.existsSync(modulesDir)) fs.mkdirSync(modulesDir, { recursive: true });
 
       const header = `// [Extracted Module] Original identifier: ${modIdentifier}\n// Discovered in chunk: ${chunkName}\n\n`;
-      fs.writeFileSync(targetPath, header + codeSlice, 'utf8');
+      fs.writeFileSync(targetPath, tx(header + codeSlice, targetPath), 'utf8');
 
       written.push({
         identifier: modIdentifier,
@@ -255,7 +259,12 @@ export function extractBundleModules(jsContent, outputDir, chunkName = 'bundle')
 /**
  * Scans an entire directory (e.g. downloaded sources directory) and reconstructs the codebase.
  */
-export function reconstructCodebaseFromDirectory(inputDir, outputDir) {
+export function reconstructCodebaseFromDirectory(inputDir, outputDir, opts = {}) {
+  TEXT_TRANSFORM = typeof opts.transform === 'function' ? opts.transform : null;
+  try { return reconstructInner(inputDir, outputDir); } finally { TEXT_TRANSFORM = null; }
+}
+
+function reconstructInner(inputDir, outputDir) {
   const resolvedInput = path.resolve(process.cwd(), inputDir);
   const resolvedOutput = path.resolve(process.cwd(), outputDir);
 
@@ -385,7 +394,7 @@ export function reconstructCodebaseFromDirectory(inputDir, outputDir) {
   };
 
   const manifestPath = path.resolve(resolvedOutput, 'reconstruction-manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(manifestPath, tx(JSON.stringify(manifest, null, 2), manifestPath), 'utf8');
 
   return {
     success: true,

@@ -530,7 +530,7 @@ export default function LandingPage() {
                       </div>
                       <div>
                         <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          59 Browser Tools
+                          60 Browser Tools
                           <span className="text-[9px] font-label-mono px-1.5 py-0.2 rounded bg-[#cfbcff]/20 text-[#cfbcff] font-semibold">Atomic</span>
                         </div>
                         <div className="text-[11px] text-[#cbc4d2] leading-tight mt-0.5">
@@ -1092,7 +1092,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* 6. Interactive 59 MCP Tools Section */}
+      {/* 6. Interactive 60 MCP Tools Section */}
       <section className="py-20 px-4 sm:px-8 max-w-7xl mx-auto border-t border-white/10" id="tools">
         <div className="flex flex-col md:flex-row md:items-end justify-between mb-10 gap-6">
           <div>
@@ -1100,7 +1100,7 @@ export default function LandingPage() {
               TOOL MATRIX
             </div>
             <h2 className="text-3xl sm:text-4xl font-extrabold text-white">
-              59 Granular Browser Bridge Tools
+              60 Granular Browser Bridge Tools
             </h2>
             <p className="text-xs sm:text-sm text-[#cbc4d2] mt-2 max-w-xl">
               Every capability is exposed as an atomic MCP Tool. Agentic LLMs invoke commands via JSON-RPC over local WebSocket with deterministic typings.
@@ -1117,7 +1117,7 @@ export default function LandingPage() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search 59 MCP tools..."
+                placeholder="Search 60 MCP tools..."
                 className="w-full bg-black/40 border border-white/10 rounded-xl pl-9 pr-4 py-2 text-xs font-label-mono text-white placeholder-white/40 focus:outline-none focus:border-[#cfbcff] transition-colors"
               />
             </div>
