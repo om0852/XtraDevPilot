@@ -720,6 +720,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
             background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
+            waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
             emulateVisible: { type: 'boolean', description: 'Tell the background tab it is visible (and keep animation frames running) for sites that only render when visible, e.g. Google Translate. Default false: it changes page behaviour and can break interactive apps.' },
             newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
           },
@@ -733,6 +734,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           type: 'object',
           properties: {
             url: { type: 'string', description: 'Target URL to navigate to' },
+            waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID. When set, it becomes the working tab.' }
           },
           required: ['url']
@@ -1744,7 +1746,7 @@ async function handleToolCall(request) {
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
       case 'open_tab':
-        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible });
+        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
         break;
       case 'claim_tab':
       case 'release_tab':
@@ -1772,7 +1774,7 @@ async function handleToolCall(request) {
         break;
       }
       case 'navigate':
-        result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId });
+        result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId, waitUntil: args.waitUntil });
         break;
       case 'get_storage':
         result = await askExtension('GET_STORAGE', { tabId: args.tabId });

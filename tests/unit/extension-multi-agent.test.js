@@ -33,12 +33,12 @@ function makeChrome() {
       onRemoved: ev(), onActivated: ev(), onUpdated: ev(),
       get: (id, cb) => { const t = tabs.get(id); chrome.runtime.lastError = t ? undefined : { message: 'No tab' }; cb(t); chrome.runtime.lastError = undefined; },
       query: (q, cb) => cb(q && q.active ? [tabs.get(activeId)].filter(Boolean) : [...tabs.values()]),
-      create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
-      update: (id, o, cb) => { const t = tabs.get(id); Object.assign(t, o); cb(t); },
+      create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
+      update: (id, o, cb) => { const t = tabs.get(id); Object.assign(t, o, { status: 'complete' }); cb(t); },
       sendMessage: (id, m, cb) => { if (m && m.action === 'PAGE_STATE') return cb && cb({ result: pageStates.get(id) || { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: null } }); return cb && cb(); }
     },
     windows: {
-      create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
+      create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
       get: (id, cb) => cb(windowsInfo.get(id)),
       update: (id, o, cb) => { created.windowUpdates.push([id, o]); cb && cb(); },
       getCurrent: (cb) => cb(windowsInfo.get(1))

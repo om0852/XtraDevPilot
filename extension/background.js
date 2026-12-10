@@ -498,8 +498,17 @@ async function handleAction(action, payload = {}) {
       return { ...stopState, doNotDisturb, userScriptsPermission, userScriptsReady: userScriptsReady() };
     }
     case 'OPEN_TAB':
-    case 'NAVIGATE':
-      return new Promise((resolve, reject) => {
+    case 'NAVIGATE': {
+      // Wait for the page to finish loading before answering (waitUntil:'none' answers
+      // at once): agents read right after navigating, and used to see the old or a
+      // half-loaded page.
+      const settle = async (res) => {
+        if (payload.waitUntil === 'none' || !res || res.tabId == null) return res;
+        const done = await waitForTabComplete(res.tabId, Math.min(Number(payload.timeoutMs) || 12000, 25000));
+        const t = await getTabById(res.tabId);
+        return { ...res, url: (t && t.url) || res.url, status: done ? 'complete' : ((t && t.status) || res.status), ...(done ? {} : { note: 'still loading after the wait; call wait_for_element before reading' }) };
+      };
+      return settle(await new Promise((resolve, reject) => {
         const url = payload.url || 'about:blank';
         // open_tab may open in the background (active:false) so it never steals
         // focus from what the user is doing; it still becomes the sticky target.
@@ -550,7 +559,8 @@ async function handleAction(action, payload = {}) {
             }).catch(reject);
           }).catch(reject);
         }
-      });
+      }));
+    }
     case 'GET_TAB_INFO':
       return new Promise((resolve, reject) => {
         const parseTab = (tab) => ({
@@ -1282,6 +1292,7 @@ async function dbgEnsure(tabId) {
   const attachOnce = async () => {
     try {
       debuggeeByTab.delete(tabId);
+      if (preferTargetAttach.has(tabId)) throw new Error('different extension (known for this tab)');
       await attachTo({ tabId });
     } catch (e) {
       if (!/different extension|chrome-extension:\/\//i.test(e.message)) throw e;
@@ -1337,6 +1348,7 @@ async function dbgEnsure(tabId) {
   }
 }
 
+const preferTargetAttach = new Set(); // tabs where a tab-level session got refused mid-use
 async function dbgSend(tabId, method, params) {
   await dbgEnsure(tabId);
   try {
@@ -1345,6 +1357,14 @@ async function dbgSend(tabId, method, params) {
     // Session went stale (navigation, DevTools took over): reattach once.
     if (/not attached|detached|no target/i.test(e.message)) {
       dbgForget(tabId);
+      await dbgEnsure(tabId);
+      return await dbgRaw(tabId, method, params);
+    }
+    // Another extension's frame appeared after we attached at tab level: switch this
+    // tab to a page-target session and retry once.
+    if (/different extension/i.test(e.message) && !debuggeeByTab.has(tabId)) {
+      preferTargetAttach.add(tabId);
+      await dbgDetach(tabId);
       await dbgEnsure(tabId);
       return await dbgRaw(tabId, method, params);
     }
