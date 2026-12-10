@@ -101,3 +101,12 @@ test('100 KB result p95 under 5 ms is not required per call; 100 KB median stays
   times.sort((a, b) => a - b);
   assert.ok(times[10] < 50, `median ${times[10]} ms`);
 });
+
+test('review fixes: nested or alternated quantified groups are refused; custom patterns never re-mask placeholders', async () => {
+  const { createRequire } = await import('node:module');
+  const core = createRequire(import.meta.url)('../../extension/pii-core.js');
+  for (const p of ['((a+))+', '(a|a)+', '(\\w+\\s?)*', '(?<x>a)\\k<x>']) assert.throws(() => core.compileCustom([{ name: 'x', pattern: p }]), /POLICY_INVALID/, p);
+  const cfg = core.compilePii([{ source: 'user', doc: { pii: { mode: 'mask', detectors: ['email'], custom: [{ name: 'tag', pattern: 'PII:\\w+|secret' }] } } }]);
+  const r = core.scanText('mail a@example.org secret', cfg);
+  assert.equal(r.text, 'mail [PII:email] [PII:tag]');
+});

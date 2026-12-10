@@ -49,23 +49,30 @@ export function createWebhookForwarder({ config, url, authEnv, onDrop, fetchImpl
     const batch = queue.slice(0, n);
     let requests;
     try { requests = formatBatch(batch, cfg); } catch (e) {
+      if (e.retry) { ok = false; scheduleRetry(); return false; }
       queue.splice(0, n); ok = false; drop(n, 'format'); return true;
     }
+    // A batch split into several requests (Sentinel): records already delivered leave the queue
+    // at once, so a later failure never re-sends or drops them.
+    let sent = 0;
+    const settle = () => { if (sent) { queue.splice(0, sent); } };
     for (const req of requests) {
       let res;
-      try { res = await post(req); } catch (e) { ok = false; scheduleRetry(); return false; }
-      if (res.status >= 200 && res.status < 300) continue;
+      try { res = await post(req); } catch (e) { settle(); ok = false; scheduleRetry(); return false; }
+      if (res.status >= 200 && res.status < 300) { sent += req.count; continue; }
+      settle();
+      const left = n - sent;
       if (res.status === 401) {
         unauthorized++;
-        if (unauthorized >= 3) { queue.splice(0, n); unauthorized = 0; ok = false; drop(n, 'auth'); return true; }
+        if (unauthorized >= 3) { queue.splice(0, left); unauthorized = 0; ok = false; drop(left, 'auth'); return true; }
         ok = false; scheduleRetry(); return false;
       }
       if (res.status === 413) {
-        if (n === 1) { queue.splice(0, 1); drop(1, 'too large'); take = batchSize; return true; }
-        take = Math.max(1, Math.floor(n / 2)); return true;
+        if (left === 1) { queue.splice(0, 1); drop(1, 'too large'); take = batchSize; return true; }
+        take = Math.max(1, Math.floor(left / 2)); return true;
       }
       if (res.status === 408 || res.status === 429 || res.status >= 500) { ok = false; scheduleRetry(); return false; }
-      queue.splice(0, n); ok = false; drop(n, `http ${res.status}`); return true;
+      queue.splice(0, left); ok = false; drop(left, `http ${res.status}`); return true;
     }
     queue.splice(0, n);
     ok = true; backoffS = 0; unauthorized = 0;

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Xtra DevPilot",
-  "version": "2.11.0",
+  "version": "2.12.0",
   "description": "Bridges live browser data to your IDE via MCP.",
   "permissions": [
     "storage",

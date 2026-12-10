@@ -3,7 +3,7 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.11.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.12.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
@@ -186,12 +186,13 @@ Files are picked up within seconds; nothing needs a restart. Ready-made examples
 
 **What a policy can contain:**
 - site allow and block lists;
-- tool and category rules: `read`, `navigate`, `input`, `script`, `network`, `cookies`, `file_write`, `admin`;
+- tool and category rules: `read`, `navigate`, `input`, `script`, `network`, `cookies`, `file_write`, `admin`, `credential`;
 - `confirm.categories`: a person must approve these actions in a pop-up the web page cannot see or click, with no answer in 60 s counting as Deny;
 - a session time limit, and whether agents may resume after Stop;
 - folders that agents may read from or write to (`files.readRoots`, `files.writeRoots`);
 - the extension IDs the bridge accepts;
-- audit settings and a webhook.
+- audit settings and a webhook (generic, Splunk HEC, Sentinel or Datadog);
+- a personal-data filter (`pii`) and vault credential rules (`credentials`), below.
 
 A refused action returns `POLICY_DENIED` with the rule that refused it, and agents can call `get_policy` to see the rules.
 
@@ -207,6 +208,32 @@ xtradevpilot policy show                                          # layers in fo
 xtradevpilot audit tail -n 50                                     # newest records
 xtradevpilot audit verify                                         # exit 3 if any chain was tampered with
 ```
+
+### Personal-data filter, vault credentials and SIEM (free in every edition)
+
+**Personal-data filter (`pii`).** Masks or blocks personal data before any tool result, error, audit record or written file leaves the bridge. Built-in detectors: email, phone, payment card (Luhn), Aadhaar (Verhoeff), PAN, US SSN, IBAN (mod-97), JWTs and API keys; IPv4 is opt-in, and you can add your own patterns. Screenshots get opaque boxes over fields and personal data.
+
+```jsonc
+{ "schemaVersion": 1, "pii": { "mode": "mask", "detectors": ["email", "phone", "card"], "allowDomains": ["example.com"], "screenshots": "mask" } }
+```
+
+`mask` replaces each match with `[PII:<type>]`; `block` refuses the result with `PII_BLOCKED`. The audit log records how many items were masked, never the values.
+
+**Vault credentials (`fill_credential`).** Agents can log in without ever seeing a password. The bridge reads the secret from your own vault CLI at fill time: 1Password (`op://vault/item/field`), Bitwarden (`bw://item/password`, needs `BW_SESSION`), Azure Key Vault (`akv://vault/secret`) or an environment variable (`env://NAME`). A fill only happens where the policy allows that secret on that exact origin:
+
+```jsonc
+{ "schemaVersion": 1, "credentials": { "allow": [{ "ref": "op://Engineering/staging-admin/password", "origins": ["https://staging.example.com"] }] } }
+```
+
+After a fill, the field reads back as dots, scripts are disabled on that page until it navigates, and the secret is scrubbed from every result and log. `xtradevpilot vault test <ref>` checks a ref resolves on this machine without printing it (exit 0 ok, 1 unavailable, 2 denied).
+
+**SIEM formats.** The audit webhook speaks `generic`, `splunk-hec`, `sentinel` (Azure Monitor Logs Ingestion: a DCE URL plus `sentinel.dcrImmutableId` and `sentinel.streamName`) and `datadog` (`datadog.site`). The token comes from `authEnv` or `authFile` (re-read before each send, so rotating it needs no restart).
+
+```jsonc
+{ "schemaVersion": 1, "audit": { "webhook": { "url": "https://splunk.example.com:8088/services/collector/event", "format": "splunk-hec", "authEnv": "SPLUNK_HEC_TOKEN" } } }
+```
+
+**Microsoft Edge.** The extension runs in Edge as is, and the fleet kit (`deploy/`) writes Chrome and Edge policies (`--browser chrome|edge|both`).
 
 ## 💳 Pricing
 

@@ -35,7 +35,7 @@ const TEST_LICENSE = JSON.stringify({ ...licBody, sig: crypto.sign(null, Buffer.
 const XDP_MACHINE = path.join(XDP_HOME, 'machine');
 const BASE_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME, XTRADEVPILOT_MACHINE_DIR: XDP_MACHINE };
 delete BASE_ENV.XTRADEVPILOT_LICENSE;
-const SERVER_ENV = { ...BASE_ENV, NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
+const SERVER_ENV = { ...BASE_ENV, XDP_WIRE_SECRET: 'wire-s3cret-Value9', NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
   cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe']
 });
@@ -552,6 +552,45 @@ try {
   const relayedTabInfo = received.slice(beforeC).find((m) => m.action === 'GET_TAB_INFO');
   check('confirm: a client cannot forge _confirmedCategories (stripped on relay)', relayedTabInfo && !('_confirmedCategories' in relayedTabInfo), relayedTabInfo);
   fs.rmSync(polFile);
+
+  // ---- trust pack (design 2026-12-10-enterprise-trust-pack): PII filter and vault fill through the real bridge.
+  const PAGE = 'mail a.person@example.org card 4111 1111 1111 1111 ok';
+  const replyWith = (result) => { holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result })); };
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, pii: { mode: 'mask' } }));
+  replyWith(PAGE);
+  const masked = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii mask: emails and cards are masked in a result', /\[PII:email\]/.test(masked) && /\[PII:card\]/.test(masked) && !/a\.person@example\.org|4111 1111/.test(masked) && /ok/.test(masked), masked.slice(0, 200));
+  replyError = 'lookup failed for a.person@example.org';
+  const maskedErr = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii mask: error messages are masked too', /\[PII:email\]/.test(maskedErr) && !/a\.person@example\.org/.test(maskedErr), maskedErr.slice(0, 200));
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, pii: { mode: 'block' } }));
+  replyWith(PAGE);
+  const blocked = textOf(await callTool('get_dom_snapshot', {}));
+  check('pii block: a result with personal data -> PII_BLOCKED, no data returned', /PII_BLOCKED/.test(blocked) && !/a\.person@example\.org/.test(blocked), blocked.slice(0, 200));
+  fs.rmSync(polFile);
+  replyWith(PAGE);
+  check('no pii policy: results are unchanged', textOf(await callTool('get_dom_snapshot', {})).includes('a.person@example.org'));
+
+  let beforeF = received.length;
+  replyWith({ id: 7, url: 'https://app.example.com/login' });
+  const noRule = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  check('fill_credential with no credentials rule -> CREDENTIAL_DENIED, no FILL_SECRET sent', /CREDENTIAL_DENIED/.test(noRule) && !received.slice(beforeF).some((m) => m.action === 'FILL_SECRET'), noRule.slice(0, 200));
+  fs.writeFileSync(polFile, JSON.stringify({ schemaVersion: 1, credentials: { allow: [{ ref: 'env://XDP_WIRE_SECRET', origins: ['https://app.example.com'] }] } }));
+  beforeF = received.length;
+  replyWith({ id: 7, url: 'https://evil.example.net/login' });
+  const wrongSite = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  check('fill_credential on a site the rule does not name -> CREDENTIAL_DENIED', /CREDENTIAL_DENIED/.test(wrongSite) && !received.slice(beforeF).some((m) => m.action === 'FILL_SECRET'), wrongSite.slice(0, 200));
+  replyWith({ id: 7, url: 'https://app.example.com/login' });
+  const filled = textOf(await callTool('fill_credential', { selector: '#pw', ref: 'env://XDP_WIRE_SECRET' }));
+  const fillMsg = received.slice(beforeF).find((m) => m.action === 'FILL_SECRET');
+  check('fill_credential on the allowed origin: FILL_SECRET carries the vault value to the browser, not to the agent', fillMsg && fillMsg.value === 'wire-s3cret-Value9' && fillMsg.tabId === 7 && !filled.includes('wire-s3cret-Value9'), { fillMsg: fillMsg && { ...fillMsg, value: fillMsg.value && fillMsg.value.length }, filled: filled.slice(0, 120) });
+  replyWith('<input value="wire-s3cret-Value9"> url ?p=wire-s3cret-Value9');
+  const echoed = textOf(await callTool('get_dom_snapshot', {}));
+  check('after a fill, the secret is scrubbed from later results', !echoed.includes('wire-s3cret-Value9') && /\[SECRET\]/.test(echoed), echoed.slice(0, 160));
+  fs.rmSync(polFile);
+  await sleep(300);
+  const auditText = fs.readdirSync(path.join(XDP_HOME, 'audit')).filter((f) => f.endsWith('.jsonl')).map((f) => fs.readFileSync(path.join(XDP_HOME, 'audit', f), 'utf8')).join('\n');
+  check('the audit log never contains the secret, and records the fill', !auditText.includes('wire-s3cret-Value9') && /"tool":"fill_credential"/.test(auditText), auditText.length);
 
   authed.close(); badAuth.close();
   ws.close();

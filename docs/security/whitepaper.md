@@ -55,6 +55,10 @@ There is no XtraDevPilot cloud service. The vendor operates no servers that rece
   - `xtradevpilot audit verify` detects edited or deleted records, and `audit export` produces evidence with a manifest;
   - retention defaults to 30 days.
 - **Protected files:** agents can never read or write the bridge's own folder, `~/.ssh` or the machine policy folder.
+- **Personal-data filter (`pii`):** masks or blocks emails, phones, payment cards, national IDs, IBANs, tokens and custom patterns in every result, error, audit rule and written file before it leaves the bridge; screenshots are captured with opaque boxes over fields and personal data.
+- **Vault credentials (`fill_credential`):** secrets come from the customer's own vault CLI (1Password, Bitwarden, Azure Key Vault) at fill time and are bound to exact origins by policy. The agent never receives the value: the field reads back as dots, scripts are locked on that page until it navigates, and the value is scrubbed from all output and logs.
+- **SIEM forwarding:** the audit webhook speaks Splunk HEC, Microsoft Sentinel (Logs Ingestion API) and Datadog as well as plain JSON.
+- **Microsoft Edge:** the same extension and fleet kit work in Edge.
 
 ## 5. Threat model and known limits
 
@@ -64,6 +68,8 @@ There is no XtraDevPilot cloud service. The vendor operates no servers that rece
 - **The license check runs locally and can be patched out.** It controls paid convenience features (multi-agent mode, audit export, policy apply). No safety control depends on a license.
 - **The audit chain proves integrity, not completeness against a local administrator.** An administrator can delete all files. Mitigation: forward records to your SIEM with the audit webhook.
 - **The AI client is outside XtraDevPilot's boundary** (section 2).
+- **The personal-data filter is pattern-based.** It finds structured data (cards, IDs, emails, phones), not names or free-text details, and text drawn inside images or canvases is not masked. Use site allow lists as the primary control.
+- **A filled secret is still in the page.** A page script, or an agent that clicks a "show password" button and takes a screenshot of an unmasked element, could expose it; screenshots of a tab holding a filled secret mask form fields for that reason. Allow secrets only on the origins that need them.
 
 ## 6. Software supply chain
 

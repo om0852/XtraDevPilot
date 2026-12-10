@@ -39,7 +39,10 @@ export function checkTypes(value, schema, where = 'policy') {
 }
 
 // ---- Windows registry (.reg): objects are subkeys, arrays are subkeys with values 1, 2, ...
-const regStr = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+const regStr = (s) => {
+  if (/[\r\n]/.test(String(s))) throw new KitError('policy strings cannot contain line breaks (a .reg value is one line)');
+  return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+};
 const dword = (n) => 'dword:' + (n >>> 0).toString(16).padStart(8, '0');
 function regValue(v) {
   if (typeof v === 'boolean') return dword(v ? 1 : 0);

@@ -28,7 +28,9 @@ const CMD_UNSAFE = /[&|<>^"%!\r\n]/;
 export function whichCli(name) {
   try {
     const out = execFileSync(IS_WIN ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe') : 'which', [name],
-      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      // cwd = System32: where.exe searches the current folder first, and the bridge often runs
+      // in an untrusted project folder (binary planting).
+      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], cwd: IS_WIN ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '/' });
     const first = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     // Prefer a real executable over a script wrapper when both exist.
     return first.find((p) => /\.exe$/i.test(p)) || first[0] || null;
@@ -42,11 +44,11 @@ export function defaultRunner(cmd, args, { env } = {}) {
     if (!full) return resolve({ code: 127, stdout: '', stderr: `${cmd} not found` });
     let file = full, argv = args;
     if (IS_WIN && /\.(cmd|bat)$/i.test(full)) {
-      if (args.some((a) => CMD_UNSAFE.test(a))) return resolve({ code: 2, stdout: '', stderr: 'unsafe argument' });
+      if (CMD_UNSAFE.test(full) || args.some((a) => CMD_UNSAFE.test(a))) return resolve({ code: 2, stdout: '', stderr: 'unsafe argument' });
       file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
       argv = ['/d', '/s', '/c', `"${[`"${full}"`, ...args.map((a) => `"${a}"`)].join(' ')}"`];
     }
-    execFile(file, argv, { timeout: 15000, windowsHide: true, env: env || process.env, maxBuffer: 1024 * 1024, windowsVerbatimArguments: file.endsWith('cmd.exe') },
+    execFile(file, argv, { cwd: path.dirname(full), timeout: 15000, windowsHide: true, env: env || process.env, maxBuffer: 1024 * 1024, windowsVerbatimArguments: file.endsWith('cmd.exe') },
       (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }));
   });
 }
@@ -92,7 +94,7 @@ export async function resolveSecret(ref, opts = {}) {
 const secrets = new Set();
 function forms(v) {
   const out = new Set([v]);
-  try { out.add(encodeURIComponent(v)); } catch (e) {}
+  try { out.add(encodeURIComponent(v)); out.add(encodeURIComponent(v).replace(/%20/g, '+')); } catch (e) {}
   out.add(JSON.stringify(v).slice(1, -1));
   out.add(v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
   return [...out].filter((f) => f.length >= 4).sort((a, b) => b.length - a.length);
@@ -103,7 +105,8 @@ let FORMS = [];
 export function registerSecret(value) {
   if (typeof value !== 'string' || value.length < 4 || secrets.has(value)) return;
   secrets.add(value);
-  FORMS = [...secrets].flatMap(forms);
+  // Longest first across all secrets, so a short secret never cuts into a longer one.
+  FORMS = [...new Set([...secrets].flatMap(forms))].sort((a, b) => b.length - a.length);
 }
 export function hasSecrets() { return FORMS.length > 0; }
 

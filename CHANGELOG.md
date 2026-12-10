@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.12.0 (2026-12-10): enterprise trust pack (free in every edition)
+
+Design: `docs/designs/2026-12-10-enterprise-trust-pack.md`. With no `pii` or `credentials` policy, results are the same as in 2.11.0, except that `fill_credential` (new) is refused until a policy allows a secret.
+
+- **Personal-data filter (`pii` policy):**
+  - detectors for email, phone, payment cards (Luhn), Aadhaar (Verhoeff), PAN, SSN, IBAN (mod-97), JWTs and API keys; opt-in IPv4; custom patterns (checked for slow regexes); `allowDomains`;
+  - `mask` replaces matches in every result, error, audit rule and written file; `block` refuses with `PII_BLOCKED` (file tools are refused outright);
+  - screenshots get opaque boxes over fields and personal data (`pii.screenshots`); the raw-canvas fallback is disabled while masking;
+  - the audit log records counts per type, never values.
+- **Vault credentials (`fill_credential`, tool 60):**
+  - secrets from 1Password (`op://`), Bitwarden (`bw://`), Azure Key Vault (`akv://`) or `env://`, read through the vendor CLI at fill time, never stored;
+  - only where `credentials.allow` names that ref and the tab's exact origin; checked in the bridge and again in the extension and the page (pending navigations and cross-site frames refused; `submit` only to the same origin over HTTPS);
+  - the field reads back as dots in every read tool, scripts are locked on the page until it navigates, and the secret is scrubbed (raw, URL, JSON and HTML forms) from everything the bridge returns or logs;
+  - new error codes `CREDENTIAL_DENIED` and `CREDENTIAL_UNAVAILABLE`; `xtradevpilot vault test <ref> [--json]`.
+- **SIEM formats for the audit webhook:** `splunk-hec`, `sentinel` (Logs Ingestion API, batches split under 1 MB) and `datadog` (six sites), plus `authFile` (re-read before every send). A 401 is retried three times and then dropped with reason `auth`; a 413 halves the batch.
+- **Microsoft Edge:**
+  - the hello message reports `browser: edge|chrome`;
+  - `fill-deploy-kit.mjs --browser chrome|edge|both`, separate Chrome and Edge IDs and update URLs, and `--store` for store-installed fleets; outputs move into `chrome/` and `edge/` folders.
+- **Store listing kit (`store/`):** listing text, permission justifications, privacy policy and submission steps for the Chrome Web Store and Edge Add-ons; `pack-extension.mjs --store`; `scripts/store-assets.mjs`; a `/privacy` page on the website.
+
 ## 2.11.0 (2026-12-10): paid plans, audit export, policy apply, fleet kit
 
 Design: `docs/designs/2026-12-10-phase2-paid-features.md`. Nothing that worked without a license in 2.10.0 needs one now.

@@ -45,3 +45,11 @@ test('scrubbing hides a registered secret in all its encodings, everywhere', () 
   const t0 = performance.now(); scrub(big); assert.ok(performance.now() - t0 < 50);
   _resetForTests();
 });
+
+test('review fixes: refs cannot start with - or @; a short secret never cuts into a longer one; form-encoded spaces', () => {
+  for (const bad of ['akv://vault/--debug', 'bw://-x/password', 'akv://@file/x']) assert.throws(() => parseRef(bad), /CREDENTIAL_DENIED/, bad);
+  _resetForTests();
+  registerSecret('pass'); registerSecret('password123'); registerSecret('my secret');
+  assert.equal(scrub('password123 and pass and my+secret').text, '[SECRET] and [SECRET] and [SECRET]');
+  _resetForTests();
+});

@@ -82,3 +82,15 @@ test('forwarder: 413 halves the batch until it fits; a bad format drops with rea
   assert.equal(g.origin, null, 'no endpoint, no forwarder traffic');
   await g.close(0);
 });
+
+test('review fixes: a split Sentinel batch never re-sends delivered parts; unreadable auth retries instead of sending', async () => {
+  const cfg = { url: 'https://my-dce.example.com', format: 'sentinel', sentinel: { dcrImmutableId: 'dcr-' + 'b'.repeat(32), streamName: 'Custom-X' } };
+  const bodies = []; let call = 0;
+  const f = createWebhookForwarder({ config: cfg, batchSize: 30, intervalMs: 60000, fetchImpl: async (u, init) => { call++; bodies.push(JSON.parse(init.body).length); return { status: call === 2 ? 503 : 200 }; } });
+  for (let i = 0; i < 30; i++) f.enqueue(rec(i, { pad: '•'.repeat(40 * 1024) }));
+  await f.flush();
+  const firstPart = bodies[0];
+  assert.equal(f.status().queued, 30 - firstPart, 'the delivered first part left the queue');
+  await f.close(0);
+  assert.throws(() => formatBatch([rec(1)], { url: 'https://siem.example.com/in', authEnv: 'XDP_T_NOT_SET_ANYWHERE' }), (e) => e.retry === true);
+});

@@ -99,12 +99,31 @@
   const ORDER = ['jwt', 'apiKey', 'email', 'iban', 'card', 'aadhaar', 'pan', 'ssn', 'ipv4', 'phone'];
 
   // ---------------------------------------------------------------- policy
-  const NESTED_QUANT = /\([^)]*[+*}][^)]*\)[+*{]/;
+  // Reject a quantified group whose body has a quantifier or an alternation at any depth, e.g.
+  // (a+)+, ((a+))+, (a|a)+ (catastrophic backtracking).
+  function unsafeRegex(src) {
+    const stack = [];
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '\\') { i++; continue; }
+      if (ch === '[') { while (i < src.length && src[i] !== ']') { if (src[i] === '\\') i++; i++; } continue; }
+      if (ch === '(') { stack.push({ risky: false }); continue; }
+      if (ch === ')') {
+        const g = stack.pop() || { risky: false };
+        const next = src[i + 1];
+        if (g.risky && (next === '+' || next === '*' || next === '{' || next === '?')) return true;
+        if (stack.length && g.risky) stack[stack.length - 1].risky = true;
+        continue;
+      }
+      if ((ch === '+' || ch === '*' || ch === '{' || ch === '|') && stack.length) stack[stack.length - 1].risky = true;
+    }
+    return false;
+  }
   function compileCustom(list) {
     const out = [];
     for (const c of list || []) {
       if (!c || typeof c.pattern !== 'string' || c.pattern.length > 200) throw new Error(`[POLICY_INVALID] pii.custom ${c && c.name}: pattern must be at most 200 characters`);
-      if (NESTED_QUANT.test(c.pattern) || /\\[1-9]/.test(c.pattern)) throw new Error(`[POLICY_INVALID] pii.custom ${c.name}: nested quantifiers and backreferences are not allowed`);
+      if (unsafeRegex(c.pattern) || /\\[1-9]|\\k</.test(c.pattern)) throw new Error(`[POLICY_INVALID] pii.custom ${c.name}: nested quantifiers and backreferences are not allowed`);
       let re;
       try { re = new RegExp(c.pattern, 'gi'); } catch (e) { throw new Error(`[POLICY_INVALID] pii.custom ${c.name}: ${e.message}`); }
       out.push({ name: c.name, re });
@@ -155,7 +174,7 @@
     }
     for (const c of cfg.custom) {
       c.re.lastIndex = 0;
-      out = out.replace(c.re, () => { counts[c.name] = (counts[c.name] || 0) + 1; return `[PII:${c.name}]`; });
+      out = out.replace(c.re, (m) => { if (!m || m.includes('[PII:') || /^PII:\w*$/.test(m)) return m; counts[c.name] = (counts[c.name] || 0) + 1; return `[PII:${c.name}]`; });
     }
     return out;
   }
@@ -175,7 +194,10 @@
         // contain spaces between digits, so they are never cut.
         const win = text.slice(end - 1, Math.min(text.length, end + OVERLAP));
         const m = /[^\d\s]\s+(?=[^\d\s])/.exec(win);
-        end = m ? end - 1 + m.index + 1 : Math.min(text.length, end + OVERLAP);
+        // No such whitespace (minified text): split after a character that no detector matches
+        // across (quote, bracket, angle bracket, comma, semicolon).
+        const m2 = m ? null : /["'<>{}\[\](),;](?=[^\d])/.exec(win);
+        end = m ? end - 1 + m.index + 1 : m2 ? end - 1 + m2.index + 1 : Math.min(text.length, end + OVERLAP);
       }
       out += scanChunk(text.slice(pos, end), cfg, counts);
       pos = end;

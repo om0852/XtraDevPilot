@@ -12,7 +12,7 @@ param(
 )
 # Native commands (npm) print warnings on stderr; exit codes are checked explicitly instead.
 $ErrorActionPreference = 'Continue'
-$Version = '2.11.0'
+$Version = '2.12.0'
 
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 if ($identity.IsSystem) {

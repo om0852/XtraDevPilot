@@ -672,13 +672,25 @@ async function confirmIfNeeded(decision, action, payload) {
 // fill_credential (trust pack 6.2, 6.5, 6.7): the extension checks the credential rule against
 // its own policy layers and the tab's real (and pending) origin, never trusting the payload.
 // ---------------------------------------------------------------------------
-const secretTabs = new Set();   // tabs holding a filled secret: scripts locked until the page is replaced
+// Tabs holding a filled secret: scripts locked until the page is replaced. Kept in
+// chrome.storage.session too, so a service-worker restart does not unlock them.
+const secretTabs = new Set();
+const SECRET_TABS_KEY = 'xdp.secretTabs';
+const secretTabsReady = new Promise((resolve) => {
+  try { chrome.storage.session.get([SECRET_TABS_KEY], (r) => { for (const id of (r && r[SECRET_TABS_KEY]) || []) secretTabs.add(id); resolve(); }); } catch (e) { resolve(); }
+});
+function saveSecretTabs() { try { chrome.storage.session.set({ [SECRET_TABS_KEY]: [...secretTabs] }); } catch (e) {} }
+function lockSecretTab(id) { secretTabs.add(id); saveSecretTabs(); }
+function unlockSecretTab(id) { if (secretTabs.delete(id)) saveSecretTabs(); }
 const SCRIPT_LOCKED = new Set(['EXECUTE_SCRIPT', 'INJECT_CSS', 'TOGGLE_LAYOUT_DEBUG']);
 try {
-  chrome.tabs.onUpdated.addListener((tabId, info) => { if (info.status === 'loading' && info.url) secretTabs.delete(tabId); });
-  chrome.tabs.onRemoved.addListener((tabId) => secretTabs.delete(tabId));
+  // A top-level navigation unlocks (no webNavigation permission, so a navigation that is later
+  // cancelled also unlocks; the content script's own marks still mask reads and screenshots).
+  chrome.tabs.onUpdated.addListener((tabId, info) => { if (info.status === 'loading' && info.url) unlockSecretTab(tabId); });
+  chrome.tabs.onRemoved.addListener((tabId) => unlockSecretTab(tabId));
 } catch (e) {}
 async function enforceScriptLock(payload) {
+  await secretTabsReady;
   let tab = null;
   try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) {}
   if (tab && secretTabs.has(tab.id)) throw new Error('[POLICY_DENIED] scripts are disabled on a page holding a filled credential (until it navigates)');
@@ -744,6 +756,7 @@ async function captureWithMasking(payload) {
   let cfg = null;
   try { cfg = self.XdpPiiCore ? self.XdpPiiCore.compilePii(policyLayers) : null; } catch (e) { cfg = null; }
   const maskPii = !!(cfg && cfg.screenshots === 'mask');
+  await secretTabsReady;
   const masking = maskPii || secretTabs.has(target.id);
   if (!masking) return captureScreenshotRaw({ ...payload, tabId: target.id }, true);
   const rawCustom = policyLayers.flatMap((l) => (l.doc && l.doc.pii && l.doc.pii.custom) || []);
@@ -943,7 +956,7 @@ async function handleAction(action, payload = {}) {
         throw new Error('[CREDENTIAL_DENIED] the tab changed site before the fill');
       }
       const r = await askContentScript('FILL_SECRET', { selector: payload.selector, value: payload.value, origins: payload.origins, submit: payload.submit, tabId: payload.tabId });
-      secretTabs.add(payload.tabId);
+      lockSecretTab(payload.tabId);
       return r;
     }
     case 'CONFIRM_REQUEST': {
@@ -1038,6 +1051,7 @@ async function handleAction(action, payload = {}) {
           id: tab.id,
           title: tab.title,
           url: tab.url,
+          pendingUrl: tab.pendingUrl || undefined,
           favIconUrl: tab.favIconUrl,
           width: tab.width,
           height: tab.height,

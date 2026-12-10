@@ -71,7 +71,11 @@ export function formatBatch(records, config) {
   const fmt = config.format || 'generic';
   const url = endpoint(config);
   if (!url) throw new Error(`no endpoint for webhook format ${fmt}`);
-  const headers = { 'Content-Type': 'application/json', ...authHeaders(config, readAuth(config)) };
+  const secret = readAuth(config);
+  // A configured secret that can't be read right now (file mid-rotation, env unset): retry later
+  // rather than send an unauthenticated request that the SIEM would reject and we would drop.
+  if (!secret && (config.authFile || config.authEnv)) { const e = new Error('webhook auth is not readable yet'); e.retry = true; throw e; }
+  const headers = { 'Content-Type': 'application/json', ...authHeaders(config, secret) };
   if (fmt === 'splunk-hec') {
     const body = records.map((r) => JSON.stringify({ time: epochSeconds(r.ts), host: r.host, source: 'xtradevpilot', sourcetype: 'xtradevpilot:audit', event: r })).join('\n');
     return [{ url, headers, body, count: records.length }];
@@ -82,8 +86,9 @@ export function formatBatch(records, config) {
     let rows = [], size = 2;
     for (const r of records) {
       const row = JSON.stringify(sentinelRow(r));
-      if (rows.length && size + row.length + 1 > SENTINEL_MAX_BYTES) { out.push({ url, headers, body: `[${rows.join(',')}]`, count: rows.length }); rows = []; size = 2; }
-      rows.push(row); size += row.length + 1;
+      const bytes = Buffer.byteLength(row, 'utf8');
+      if (rows.length && size + bytes + 1 > SENTINEL_MAX_BYTES) { out.push({ url, headers, body: `[${rows.join(',')}]`, count: rows.length }); rows = []; size = 2; }
+      rows.push(row); size += bytes + 1;
     }
     if (rows.length) out.push({ url, headers, body: `[${rows.join(',')}]`, count: rows.length });
     return out;

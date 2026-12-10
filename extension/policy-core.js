@@ -245,8 +245,28 @@
 
   // ---------------------------------------------------------------- trust pack checks
   const CUSTOM_NAME = /^[a-z][a-zA-Z0-9]{0,31}$/;
-  const NESTED_QUANT = /\([^)]*[+*}][^)]*\)[+*{]/;
-  const REF_SEGMENT = /^[A-Za-z0-9 _.@-]{1,128}$/;
+  // Reject a quantified group whose body has a quantifier or an alternation at any depth, e.g.
+  // (a+)+, ((a+))+, (a|a)+ (catastrophic backtracking).
+  function unsafeRegex(src) {
+    const stack = [];
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '\\') { i++; continue; }
+      if (ch === '[') { while (i < src.length && src[i] !== ']') { if (src[i] === '\\') i++; i++; } continue; }
+      if (ch === '(') { stack.push({ risky: false }); continue; }
+      if (ch === ')') {
+        const g = stack.pop() || { risky: false };
+        const next = src[i + 1];
+        if (g.risky && (next === '+' || next === '*' || next === '{' || next === '?')) return true;
+        if (stack.length && g.risky) stack[stack.length - 1].risky = true;
+        continue;
+      }
+      if ((ch === '+' || ch === '*' || ch === '{' || ch === '|') && stack.length) stack[stack.length - 1].risky = true;
+    }
+    return false;
+  }
+  // No leading '-' or '@': a segment must never be read as a CLI flag or an az response file.
+  const REF_SEGMENT = /^[A-Za-z0-9 _.][A-Za-z0-9 _.@-]{0,127}$/;
   const BW_FIELDS = ['password', 'username', 'totp', 'notes', 'uri'];
   /** Parse a credential ref: {scheme, parts} or throws with a reason (trust pack 6.5 item 13). */
   function parseCredentialRef(ref) {
@@ -279,7 +299,7 @@
     for (const [i, c] of ((d.pii && d.pii.custom) || []).entries()) {
       if (!CUSTOM_NAME.test(c.name || '') || PII_DETECTORS.includes(c.name)) fail(`${source}.pii.custom[${i}].name`, 'must be a short camelCase name, not a built-in detector');
       if (c.pattern.length > 200) fail(`${source}.pii.custom[${i}].pattern`, 'at most 200 characters');
-      if (NESTED_QUANT.test(c.pattern) || /\\[1-9]/.test(c.pattern)) fail(`${source}.pii.custom[${i}].pattern`, 'nested quantifiers and backreferences are not allowed');
+      if (unsafeRegex(c.pattern) || /\\[1-9]|\\k</.test(c.pattern)) fail(`${source}.pii.custom[${i}].pattern`, 'nested quantifiers and backreferences are not allowed');
       try { new RegExp(c.pattern, 'gi'); } catch (e) { fail(`${source}.pii.custom[${i}].pattern`, e.message); }
     }
     for (const [i, r] of ((d.credentials && d.credentials.allow) || []).entries()) {
@@ -299,6 +319,20 @@
     }
   }
   const DATADOG_SITES = ['datadoghq.com', 'datadoghq.eu', 'us3.datadoghq.com', 'us5.datadoghq.com', 'ap1.datadoghq.com', 'ddog-gov.com'];
+
+  /** Does any layer's credentials rule name `ref` (for any origin)? */
+  function credentialRefNamed(layers, ref) {
+    try { parseCredentialRef(ref); } catch (e) { return { allow: false, rule: `credentials:bad-ref:${e.message}` }; }
+    const refParts = String(ref).split('/');
+    for (const l of layers || []) {
+      for (const r of ((l.doc && l.doc.credentials && l.doc.credentials.allow) || [])) {
+        const pat = String(r.ref).split('/');
+        const wild = pat[pat.length - 1] === '*';
+        if (pat.length === refParts.length && pat.every((p, i) => (wild && i === pat.length - 1) || p === refParts[i])) return { allow: true, rule: null };
+      }
+    }
+    return { allow: false, rule: 'credentials:no-rule' };
+  }
 
   /** Is filling `ref` on `origin` allowed by some layer's credentials rule? (6.5 item 6, 6.7 item 3) */
   function credentialAllowed(layers, ref, origin) {
@@ -479,7 +513,9 @@
     if (tool === 'fill_credential') {
       const ref = request.args && request.args.ref;
       const origin = request.credentialOrigin || (request.urls && request.urls[0]) || null;
-      const c = credentialAllowed(layers, ref, origin);
+      // Without a known origin (the bridge's first gate, before it reads the tab), only the ref is
+      // checked here; the caller then checks the tab's real origin with credentialAllowed().
+      const c = origin ? credentialAllowed(layers, ref, origin) : credentialRefNamed(layers, ref);
       if (!c.allow) return Object.assign(base, { allow: false, code: 'CREDENTIAL_DENIED', rule: c.rule });
     }
     const confirmSet = new Set();
@@ -575,7 +611,11 @@
         if (!ps.length) return { mode: 'off' };
         const rank = { off: 0, mask: 1, block: 2 };
         const mode = ps.reduce((m, p) => (rank[p.mode || 'off'] > rank[m] ? p.mode : m), 'off');
-        return { mode, detectors: [...new Set(ps.flatMap((p) => p.detectors || []))], custom: ps.flatMap((p) => (p.custom || []).map((c) => c.name)), allowDomains: ps.flatMap((p) => p.allowDomains || []), screenshots: ps.some((p) => p.screenshots === 'mask') || (mode !== 'off' && !ps.some((p) => p.screenshots === 'off')) ? 'mask' : 'off' };
+        const setDomains = ps.filter((p) => Array.isArray(p.allowDomains)).map((p) => p.allowDomains);
+        const allowDomains = setDomains.length ? setDomains.reduce((a, b) => a.filter((d) => b.includes(d))) : [];
+        const named = ps.filter((p) => Array.isArray(p.detectors) && p.detectors.length);
+        const detectors = named.length ? [...new Set(named.flatMap((p) => p.detectors))] : PII_DETECTORS.filter((d) => d !== 'ipv4');
+        return { mode, detectors, custom: ps.flatMap((p) => (p.custom || []).map((c) => c.name)), allowDomains, screenshots: ps.some((p) => p.screenshots === 'mask') || (mode !== 'off' && !ps.some((p) => p.screenshots === 'off')) ? 'mask' : 'off' };
       })(),
       credentials: (() => {
         const rules = layers.flatMap((l) => (l.doc && l.doc.credentials && l.doc.credentials.allow) || []);

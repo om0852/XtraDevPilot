@@ -246,7 +246,7 @@ function findElementCss(selector, root = document) {
 
   // 3. Try exact ID lookup directly on document
   const cleanId = selector.replace(/^#/, '');
-  const byId = document.getElementById(cleanId);
+  const byId = (root.ownerDocument || root).getElementById ? (root.ownerDocument || root).getElementById(cleanId) : document.getElementById(cleanId);
   if (byId) return byId;
 
   // 4. Try attribute selectors for ID or name
@@ -304,6 +304,20 @@ function queryOpenShadowRoots(root, selector, depth = 0) {
 const filledSecrets = new WeakSet();
 const SECRET_MASK = '••••••••';
 const isFilledSecret = (el) => !!el && filledSecrets.has(el);
+let filledCount = 0;
+// outerHTML with any filled-secret field's value attribute replaced by dots (pages such as React
+// copy the value into the attribute). Works on a clone, never on the live page.
+function secretSafeHTML(node) {
+  if (!filledCount || !node) return node ? node.outerHTML : '';
+  const clone = node.isConnected ? node.cloneNode(true) : node;
+  const fix = (el) => {
+    if (el.hasAttribute && el.hasAttribute('value')) el.setAttribute('value', SECRET_MASK);
+    if (el.tagName === 'TEXTAREA') el.textContent = SECRET_MASK;
+  };
+  if (clone.matches && clone.matches('[data-xdp-secret]')) fix(clone);
+  clone.querySelectorAll('[data-xdp-secret]').forEach(fix);
+  return clone.outerHTML;
+}
 
 function setNativeValue(element, value) {
   if (!element) return;
@@ -1044,18 +1058,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.submit) {
         form = el.form;
         if (!form) throw new Error('[CREDENTIAL_DENIED] submit needs a form');
-        const btn = form.querySelector('button[type=submit],input[type=submit],button:not([type])');
-        const actionAttr = (btn && btn.getAttribute('formaction')) || form.getAttribute('action') || location.href;
-        let target;
-        try { target = new URL(actionAttr, location.href); } catch (e) { throw new Error('[CREDENTIAL_DENIED] the form action is not a valid URL'); }
-        const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(target.hostname);
-        if (target.origin !== location.origin || (target.protocol !== 'https:' && !local)) throw new Error(`[CREDENTIAL_DENIED] the form posts to ${target.origin}, not to this site over HTTPS`);
+        const base = doc.baseURI || doc.location.href;
+        const submitters = [...form.querySelectorAll('button:not([type]),button[type=submit],input[type=submit],input[type=image]')]
+          .concat(form.id ? [...doc.querySelectorAll(`button[form="${CSS.escape(form.id)}"],input[type=submit][form="${CSS.escape(form.id)}"],input[type=image][form="${CSS.escape(form.id)}"]`)] : []);
+        const actions = [form.getAttribute('action') || doc.location.href].concat(submitters.map((b) => b.getAttribute('formaction')).filter(Boolean));
+        const methods = [form.getAttribute('method') || 'get'].concat(submitters.map((b) => b.getAttribute('formmethod')).filter(Boolean));
+        if (methods.some((m) => String(m).toLowerCase() !== 'post')) throw new Error('[CREDENTIAL_DENIED] submit needs a POST form (a GET form would put the credential in the URL)');
+        for (const a of actions) {
+          let target;
+          try { target = new URL(a, base); } catch (e) { throw new Error('[CREDENTIAL_DENIED] the form action is not a valid URL'); }
+          const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(target.hostname);
+          if (target.origin !== elOrigin || (target.protocol !== 'https:' && !local)) throw new Error(`[CREDENTIAL_DENIED] the form posts to ${target.origin}, not to this site over HTTPS`);
+        }
       }
       el.focus();
       setNativeValue(el, String(request.value || ''));
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       filledSecrets.add(el);
+      filledCount++;
+      el.setAttribute('data-xdp-secret', '');
       if (form) {
         if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
       }
@@ -1076,8 +1098,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const boxes = [];
         const add = (rect, win) => {
           if (!rect || rect.width < 1 || rect.height < 1) return;
-          const off = win && win.frameElement ? win.frameElement.getBoundingClientRect() : { left: 0, top: 0 };
-          boxes.push({ left: rect.left + off.left, top: rect.top + off.top, width: rect.width, height: rect.height });
+          let left = rect.left, top = rect.top;
+          // Add every frame's content offset up to the top document (nested same-origin frames).
+          for (let w = win; w && w !== window && w.frameElement; w = w.parent) {
+            const fe = w.frameElement, fr = fe.getBoundingClientRect(), cs = w.parent.getComputedStyle(fe);
+            left += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            top += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          }
+          // Document coordinates, so full-page captures are covered too.
+          boxes.push({ left: left + window.scrollX, top: top + window.scrollY, width: rect.width, height: rect.height });
         };
         const visit = (root, win) => {
           root.querySelectorAll('input,textarea,select,[contenteditable=""],[contenteditable="true"]').forEach((el) => {
@@ -1086,7 +1115,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           if (cfg && !request.fieldsOnly) {
             const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_TEXT);
             for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-              if (!n.nodeValue || n.nodeValue.length < 6) continue;
+              if (!n.nodeValue || !n.nodeValue.trim()) continue;
               if (core.total(core.scanText(n.nodeValue, cfg).counts)) {
                 const r = document.createRange(); r.selectNodeContents(n); add(r.getBoundingClientRect(), win);
               }
@@ -1099,7 +1128,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         for (const b of boxes) {
           const d = document.createElement('div');
           d.setAttribute('data-xdp-pii-mask', '');
-          d.style.cssText = `position:fixed;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:#3f3f46;z-index:2147483647;pointer-events:none;border-radius:2px`;
+          d.style.cssText = `position:absolute;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:#3f3f46;z-index:2147483647;pointer-events:none;border-radius:2px`;
           document.documentElement.appendChild(d);
         }
         void getComputedStyle(document.documentElement).opacity; // force layout before the capture
@@ -1322,7 +1351,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'GET_DOM') {
     try {
-      const html = document.documentElement.outerHTML;
+      const html = secretSafeHTML(document.documentElement);
       sendResponse({ result: html });
     } catch (e) {
       sendResponse({ error: e.message });
@@ -1365,7 +1394,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
       });
 
-      sendResponse({ result: clone.outerHTML });
+      sendResponse({ result: secretSafeHTML(clone) });
     } catch (e) {
       sendResponse({ error: e.message });
     }
@@ -1389,9 +1418,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           removeTags.forEach(tag => {
             clone.querySelectorAll(tag).forEach(item => item.remove());
           });
-          html = clone.outerHTML;
+          html = secretSafeHTML(clone);
         } else {
-          html = el.outerHTML;
+          html = secretSafeHTML(el);
         }
       } else {
         const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\n' : '<!DOCTYPE html>\n';
@@ -1401,9 +1430,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           removeTags.forEach(tag => {
             clone.querySelectorAll(tag).forEach(item => item.remove());
           });
-          html = doctype + clone.outerHTML;
+          html = doctype + secretSafeHTML(clone);
         } else {
-          html = doctype + document.documentElement.outerHTML;
+          html = doctype + secretSafeHTML(document.documentElement);
         }
       }
 
@@ -1717,7 +1746,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       clone.removeAttribute('style');
 
       const payload = {
-        html: clone.outerHTML,
+        html: secretSafeHTML(clone),
         originalClasses: typeof originalClasses === 'string' ? originalClasses : (originalClasses.baseVal || ''),
         computedStyles,
         inlineEvents
@@ -2700,13 +2729,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           actual = isAttached ? 'attached' : 'detached';
           break;
         case 'has_value':
+          if (isFilledSecret(el)) {
+            // No equality checks on a filled credential: they would let an agent guess it.
+            sendResponse({ error: '[CREDENTIAL_DENIED] has_value cannot be checked on a field filled from the vault' });
+            return true;
+          }
           actual = isAttached ? el.value : null;
           passed = isAttached && String(actual) === String(request.expected);
-          if (isFilledSecret(el)) actual = SECRET_MASK; // compared, never returned
           break;
         case 'has_attribute':
           actual = isAttached ? el.getAttribute(request.expected) : null;
           passed = isAttached && actual !== null;
+          if (isFilledSecret(el) && actual !== null) actual = SECRET_MASK;
           break;
         default:
           sendResponse({ error: `Unsupported assertion condition: ${condition}` });
