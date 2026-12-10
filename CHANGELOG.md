@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
+## 2.10.0 (2026-12-10): admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
 
 Design: `docs/designs/2026-12-09-enterprise-edition.md` section 14. With no policy, everything behaves as before.
 
@@ -31,7 +31,7 @@ Design: `docs/designs/2026-12-09-enterprise-edition.md` section 14. With no poli
   - `upload_file` refuses only when no candidate path is allowed and present;
   - an agent can no longer stop automation with a reason that blocks resume.
 
-## Unreleased: tested on real sites, faster and leaner
+### Also in 2.10.0: tested on real sites, faster and leaner
 
 Found and fixed with 65 + 63 live scenarios, 19 real-site cases (Google, Wikipedia, Hacker News, GitHub, npm, Stack Overflow, Amazon, Flipkart, Translate, Maps, BBC, httpbin, Gemini) and live benchmarks (`docs/benchmarks/`).
 
