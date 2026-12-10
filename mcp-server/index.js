@@ -60,6 +60,7 @@ const pendingRequests = new Map();
 //  * replies are only accepted from the browser socket the request was sent to.
 const BRIDGE_HOST = '127.0.0.1';
 const PROTOCOL_VERSION = 2;
+const PRETTY_JSON = process.env.XTRADEVPILOT_PRETTY === '1';
 const PKG_VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || '0.0.0'; } catch (e) { return '0.0.0'; }
 })();
@@ -405,6 +406,15 @@ async function startWebSocketServer(retryCount = 0) {
       });
 
       ws.on('close', () => {
+        // Requests waiting on this browser will never be answered: fail them now
+        // instead of letting each wait out its full timeout (one extension restart used
+        // to turn into a string of 15 s TIMEOUTs).
+        for (const [id, p] of pendingRequests) {
+          if (p.socket === ws) {
+            pendingRequests.delete(id);
+            p.reject(new Error('[BRIDGE_DISCONNECTED] The browser disconnected before replying (the extension restarted or reloaded). Retry in a moment.'));
+          }
+        }
         if (ws.browserId) {
           const current = browserSessions.get(ws.browserId);
           if (current && current.ws === ws) {
@@ -641,15 +651,16 @@ async function askExtension(action, payload = {}) {
 }
 
 // Shared help text for selector / modifier parameters of the input tools.
-const SEL_DOC = 'Selector: CSS, or text=Save / text*=Sav (visible text, aria-label, title, placeholder), iframe#id >>> inner (same-origin iframes, chainable), and append " >> nth=N" to pick the Nth match.';
+const SEL_DOC = 'Selector: CSS or text=… (see click_element).';
+const SEL_DOC_FULL = 'Selector: CSS, or text=Save / text*=Sav (visible text, aria-label, title, placeholder), iframe#id >>> inner (same-origin iframes, chainable), open shadow roots are searched automatically, and append " >> nth=N" for the Nth match.';
 const MOD_PROPS = {
   shiftKey: { type: 'boolean', description: 'Hold Shift during the action (e.g. range select)' },
   ctrlKey: { type: 'boolean', description: 'Hold Ctrl during the action (e.g. multi-select, open in new tab)' },
   altKey: { type: 'boolean', description: 'Hold Alt/Option during the action (e.g. duplicate-drag in design tools)' },
   metaKey: { type: 'boolean', description: 'Hold Meta/Cmd during the action' }
 };
-const TRUSTED_PROP = { type: 'boolean', description: 'Use real browser-level input via the DevTools protocol (isTrusted events, real pointer capture and hit-testing). Default true; set false to force the legacy synthetic DOM events.' };
-const FOCUS_PROP = { type: 'boolean', description: 'Real input can only reach a visible tab. If the target tab is hidden, true brings it to front first; default false keeps your focus (clicks/keys then use synthetic events, gestures fail with TAB_HIDDEN).' };
+const TRUSTED_PROP = { type: 'boolean', description: 'Real (isTrusted) input via DevTools; default true, false = synthetic events.' };
+const FOCUS_PROP = { type: 'boolean', description: 'Bring a hidden tab to front for real input (ignored while Do not disturb is on).' };
 const DROP_MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.md': 'text/markdown', '.html': 'text/html',
@@ -673,7 +684,7 @@ const server = new Server(
 
 // Every tool accepts an optional agentId. Parallel subagents that share one MCP
 // connection pass different agentIds to get separate working tabs and tab leases.
-const AGENT_PROP = { type: 'string', description: '[Enterprise multi-agent mode] Optional id of the calling (sub)agent, e.g. "research-1". Ignored without an Enterprise license. Parallel agents should each pass their own: each agent then has its own working tab, and tabs it opens are leased to it (other agents get TAB_LEASED instead of taking them over).' };
+const AGENT_PROP = { type: 'string', description: 'Your agent id (Enterprise multi-agent mode): parallel agents use different ids.' };
 
 function withAgentId(tools) {
   return tools.map((t) => {
@@ -709,6 +720,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
             background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
+            emulateVisible: { type: 'boolean', description: 'Background tabs are told they are visible (and keep animation frames running) so sites that only render when visible still work. Default true; false keeps the real hidden state.' },
             newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
           },
           required: ['url']
@@ -867,7 +879,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'click_element',
-        description: 'Clicks an element with real (trusted) browser input, so it also works on canvas apps and strict UI frameworks. Waits up to timeoutMs, scrolls it into view (also inside same-origin iframes) and falls back to a direct synthetic click if the element is covered or the debugger is unavailable. Modifier flags give Shift-click range select, Ctrl-click multi-select / open in new tab. ' + SEL_DOC,
+        description: 'Clicks an element with real (trusted) browser input, so it also works on canvas apps and strict UI frameworks. Waits up to timeoutMs, scrolls it into view (also inside same-origin iframes) and falls back to a direct synthetic click if the element is covered or the debugger is unavailable. Modifier flags give Shift-click range select, Ctrl-click multi-select / open in new tab. ' + SEL_DOC_FULL,
         inputSchema: {
           type: 'object',
           properties: {
@@ -1732,7 +1744,7 @@ async function handleToolCall(request) {
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
       case 'open_tab':
-        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow });
+        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible });
         break;
       case 'claim_tab':
       case 'release_tab':
@@ -1974,13 +1986,14 @@ async function handleToolCall(request) {
       result = { ...result, durationMs };
     }
     return {
-      content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }],
+      // Compact JSON: indentation only costs the model tokens (XTRADEVPILOT_PRETTY=1 restores it).
+      content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, PRETTY_JSON ? 2 : 0) }],
     };
   } catch (error) {
     const durationMs = Date.now() - __t0;
     const { code, hint } = classifyError(error.message);
     return {
-      content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, PRETTY_JSON ? 2 : 0) }],
       isError: true,
     };
   }

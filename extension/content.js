@@ -167,8 +167,15 @@ function findElement(selector, root = document) {
     const r = resolveFrameChain(s, root);
     return r ? findElement(r.last, r.ctx) : null;
   }
-  if (/^text\*?=/.test(s)) return findAllByText(s, root)[0] || null;
+  if (/^text\*?=/.test(s)) return labelTarget(findAllByText(s, root)[0] || null);
   return findElementCss(s, root);
+}
+
+// A <label> found by its text stands for the control it labels (clicking a label
+// focuses its field), so typing "into" a label reaches the input.
+function labelTarget(el) {
+  if (el && el.tagName === 'LABEL' && el.control) return el.control;
+  return el;
 }
 
 // Box of an element in TOP-level viewport coordinates, adding same-origin iframe offsets.
@@ -502,9 +509,18 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
   if (['script', 'style', 'svg', 'noscript', 'iframe'].includes(tag)) return null;
 
   const role = element.getAttribute('role') || tag;
-  const label = element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.title || (element.innerText ? element.innerText.slice(0, 30).trim() : '');
   const id = element.id ? `#${element.id}` : '';
-  const isInteractive = ['button', 'input', 'select', 'textarea', 'a'].includes(tag) || element.hasAttribute('onclick') || element.hasAttribute('role');
+  const isInteractive = ['button', 'input', 'select', 'textarea', 'a', 'label', 'summary', 'option'].includes(tag) || element.hasAttribute('onclick') || element.hasAttribute('role');
+  // Interactive elements are named by their whole text; containers only by their OWN
+  // text, so the same words are not repeated at every ancestor (that made the tree
+  // larger than the raw HTML on table-heavy pages).
+  let ownText = '';
+  if (!isInteractive) {
+    for (const n of element.childNodes) if (n.nodeType === 3) ownText += n.nodeValue;
+    ownText = ownText.replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+  const label = element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.title ||
+    (isInteractive ? (element.innerText ? element.innerText.replace(/\s+/g, ' ').slice(0, 40).trim() : '') : ownText);
 
   let children = [];
   if (element.children) {
@@ -515,6 +531,8 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
   }
 
   if (!isInteractive && children.length === 0 && !label) return null;
+  // A plain wrapper (no role, id, label or text of its own) around one node adds nothing.
+  if (!isInteractive && !label && !id && !element.hasAttribute('role') && children.length === 1 && depth > 0) return children[0];
 
   return {
     node: `${tag}${id}`,

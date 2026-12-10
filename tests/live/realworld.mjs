@@ -49,8 +49,12 @@ scenario('Google: type a query, submit, read result titles', async () => {
 });
 scenario('Wikipedia: search, open article, read heading + infobox table', async () => {
   const t = await openBg('https://en.wikipedia.org/wiki/Special:Search');
-  await tool('type_text', { selector: 'input[name="search"]', text: 'Web browser', tabId: t });
-  await tool('press_key', { key: 'Enter', selector: 'input[name="search"]', tabId: t });
+  // The page's main search form (the header box is a typeahead that handles Enter itself).
+  await tool('type_text', { selector: '#search input[name="search"]', text: 'Web browser', tabId: t });
+  await tool('press_key', { key: 'Enter', selector: '#search input[name="search"]', tabId: t });
+  await until(t, "location.search.includes('search=') || location.pathname !== '/wiki/Special:Search'", 8000);
+  // Full-text results page: open the article.
+  if (/search=/.test(await js(t, 'location.search'))) await tool('click_element', { selector: '.mw-search-result-heading a, .searchmatch', tabId: t });
   const head = await until(t, "document.querySelector('#firstHeading') && document.querySelector('#firstHeading').textContent", 12000);
   expect(/browser/i.test(head || ''), `heading: ${head}`);
   const tbl = await tool('extract_structured_data', { type: 'table', tabId: t });

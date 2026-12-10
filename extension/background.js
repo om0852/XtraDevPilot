@@ -19,6 +19,10 @@ let harPendingRequests = {};
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
 const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
+// Tabs an agent opened in the background. Some sites only render when they are visible
+// (search results, translations), so these tabs are told they are visible and get
+// animation frames even while hidden. The user's own tabs are never touched.
+const visibleEmulationTabs = new Set();
 const LEASE_IDLE_MS = 10 * 60 * 1000; // an untouched lease lapses after 10 minutes
 const AGENT_STATE_KEY = 'xdp.agents';
 const agentKey = (payload) => (payload && typeof payload._agent === 'string' ? payload._agent : '');
@@ -237,8 +241,47 @@ function setStickyTab(id, agent = '') {
   saveAgentState();
 }
 
+// Runs in the page world of an agent tab, as early as possible on every load.
+function emulateVisiblePage() {
+  if (window.__xdpVisibleEmulation) return;
+  window.__xdpVisibleEmulation = true;
+  const nativeHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  const realHidden = () => { try { return nativeHidden.get.call(document); } catch (e) { return false; } };
+  try {
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => 'visible' });
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => false });
+    Object.defineProperty(Document.prototype, 'webkitVisibilityState', { configurable: true, get: () => 'visible' });
+    // Hidden tabs never run requestAnimationFrame; fall back to a timer while hidden.
+    const raf = window.requestAnimationFrame.bind(window);
+    const caf = window.cancelAnimationFrame.bind(window);
+    const timers = new Map();
+    let seq = 0;
+    window.requestAnimationFrame = (cb) => {
+      if (!realHidden()) return raf(cb);
+      const id = -(++seq);
+      timers.set(id, setTimeout(() => { timers.delete(id); cb(performance.now()); }, 16));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      if (id < 0 && timers.has(id)) { clearTimeout(timers.get(id)); timers.delete(id); } else caf(id);
+    };
+  } catch (e) {}
+}
+
+function applyVisibleEmulation(tabId) {
+  if (!visibleEmulationTabs.has(tabId)) return;
+  try {
+    chrome.scripting.executeScript({ target: { tabId, allFrames: false }, world: 'MAIN', injectImmediately: true, func: emulateVisiblePage }, () => void chrome.runtime.lastError);
+  } catch (e) {}
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' && visibleEmulationTabs.has(tabId)) applyVisibleEmulation(tabId);
+});
+
 // Forget sticky tabs and leases of a closed tab, so agents cleanly fall back next time.
 chrome.tabs.onRemoved.addListener((tabId) => {
+  visibleEmulationTabs.delete(tabId);
   dbgForget(tabId);
   inputChains.delete(tabId);
   cursorAgentByTab.delete(tabId);
@@ -467,6 +510,7 @@ async function handleAction(action, payload = {}) {
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
             saveAgentState(true);
+            if (payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, windowId: win.id, url: tab.url || url, status: tab.status, leasedTo: agent || undefined });
@@ -474,6 +518,7 @@ async function handleAction(action, payload = {}) {
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
           createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
+            if (!tab.active && payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, leasedTo: agent || undefined });
@@ -489,6 +534,7 @@ async function handleAction(action, payload = {}) {
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
           const openInstead = () => createTab({ url, active: false }).then((tab) => {
+            if (payload.emulateVisible !== false) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, openedNewTab: true, note: 'Do-not-disturb: there was no working tab, so this opened a new background tab instead of navigating the tab you are using.' });
@@ -2158,8 +2204,20 @@ async function bringTabToFront(tab) {
 // Capture a tab's viewport via the DevTools Protocol. Unlike captureVisibleTab,
 // this does not require the tab to be active/visible and does not steal focus.
 async function captureViaDebugger(tabId, payload = {}) {
-  const params = { format: 'png', captureBeyondViewport: !!payload.fullPage };
-  const res = await dbgSend(tabId, 'Page.captureScreenshot', params);
+  const params = { format: 'png', captureBeyondViewport: !!payload.fullPage, optimizeForSpeed: true };
+  // A background tab only produces a new frame now and then, and the capture waits for
+  // one. Cap each attempt (it used to run into the 15 s bridge timeout) and retry once.
+  const attempt = (ms) => Promise.race([
+    dbgSend(tabId, 'Page.captureScreenshot', params),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('screenshot timed out waiting for the background tab to paint')), ms))
+  ]);
+  let res;
+  try {
+    res = await attempt(7000);
+  } catch (e) {
+    if (!/timed out/.test(e.message)) throw e;
+    res = await attempt(5000);
+  }
   if (!res || !res.data) throw new Error('No screenshot data returned by CDP.');
   return 'data:image/png;base64,' + res.data;
 }

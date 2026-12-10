@@ -297,7 +297,7 @@ try {
   const missingBrowser = textOf(await callTool('get_tab_info', { browserId: 99 }));
   check('unknown browserId fails instead of using another browser', /Browser #99 is not connected/.test(missingBrowser), missingBrowser.slice(0, 160));
   const after = textOf(await callTool('get_tab_info', {}));
-  check('default browser unaffected after a per-call browserId', /"ok": true/.test(after), after.slice(0, 120));
+  check('default browser unaffected after a per-call browserId', /"ok":s*true/.test(after), after.slice(0, 120));
 
   // 10. Tab-scoped tools pass tabId through.
   const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE', set_viewport_size: 'SET_VIEWPORT_SIZE' };
@@ -343,9 +343,9 @@ try {
   const viaClient = await rpc2('tools/call', { name: 'click_element', arguments: { selector: '#via-client' } }, 2);
   const cm = lastOf('CLICK_ELEMENT');
   check('client-mode calls keep their own mcp-<pid> agent key', /^mcp-\d+$/.test((lastOf('CLICK_ELEMENT') || {})._agent || '') && (lastOf('CLICK_ELEMENT') || {})._agent !== `mcp-${srv.pid}`, (lastOf('CLICK_ELEMENT') || {})._agent);
-  check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok": true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
+  check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok":s*true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
   const stillUp = textOf(await callTool('get_tab_info', {}));
-  check('original bridge still serves after a second server started', /"ok": true/.test(stillUp), stillUp.slice(0, 120));
+  check('original bridge still serves after a second server started', /"ok":s*true/.test(stillUp), stillUp.slice(0, 120));
   srv2.kill();
 
   // 14. An older bridge bound to 0.0.0.0 (2.7.1 did that) on the same port must be noticed.
@@ -387,7 +387,7 @@ try {
   check('list_tab_leases -> LIST_TAB_LEASES', !!lastOf('LIST_TAB_LEASES'), '');
   replyError = '[TAB_LEASED] Tab 5 is being driven by another agent (x).';
   const leased = textOf(await callTool('click_element', { selector: '#x' }));
-  check('TAB_LEASED keeps its code and gets a hint', /"code": "TAB_LEASED"/.test(leased) && /open_tab/.test(leased), leased.slice(0, 200));
+  check('TAB_LEASED keeps its code and gets a hint', /"code":s*"TAB_LEASED"/.test(leased) && /open_tab/.test(leased), leased.slice(0, 200));
 
   // Raw WebSocket clients are keyed by clientName and cannot pose as another agent.
   const wsA = await openClient();
@@ -439,7 +439,7 @@ try {
   check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);
   check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs an Enterprise license/.test(err4), err4.slice(-300));
   const ceClaim = textOf(await rpc4('tools/call', { name: 'claim_tab', arguments: { tabId: 3 } }, 4));
-  check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code": "LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
+  check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code":s*"LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
   const ceLeases = textOf(await rpc4('tools/call', { name: 'list_tab_leases', arguments: {} }, 5));
   check('community: list_tab_leases -> LICENSE_REQUIRED', /LICENSE_REQUIRED/.test(ceLeases), ceLeases.slice(0, 160));
   await rpc4('tools/call', { name: 'open_tab', arguments: { url: 'https://example.com', newWindow: true } }, 6);
