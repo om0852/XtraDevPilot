@@ -1,1 +1,1 @@
-{"schemaVersion":1,"audit":{"webhook":{"url":"https://siem.example.com/hook","authEnv":"XTRADEVPILOT_AUDIT_AUTH"}}}
+{"schemaVersion":1,"audit":{"webhook":{"url":"https://example.com/xdp-audit-hook","authEnv":"XTRADEVPILOT_AUDIT_AUTH"}}}

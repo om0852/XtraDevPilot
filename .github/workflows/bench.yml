@@ -58,6 +58,10 @@ jobs:
         # Local fixture pages only, except the weekly and manual runs, which add public sites
         # (only the local pages have budgets; public sites are reported, never gated).
         run: node tests/live/bench.mjs --iterations 10 --out "$RUNNER_TEMP/bench" ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && ' ' || '--no-public' }}
+      - name: Live policy and audit scenarios
+        env:
+          XDP_WAIT_BROWSER_MS: '60000'
+        run: node tests/live/policy.mjs
       - name: Check budgets
         run: node scripts/bench-check.mjs "$(ls "$RUNNER_TEMP"/bench/*-live.json | head -1)"
       - uses: actions/upload-artifact@v4

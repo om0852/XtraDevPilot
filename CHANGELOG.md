@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased: admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
+
+Design: `docs/designs/2026-12-09-enterprise-edition.md` section 14. With no policy, everything behaves as before.
+
+- **Admin policy**, layered: Chrome managed policy (`extension/managed_schema.json`), a machine file and a user file. Each layer can only add restrictions.
+  - Site allow and block lists are checked against the real tab URL, including pending navigations and redirects of downloaded sources.
+  - Tool and category rules. `tools.allowCategories` gives a read-only mode; `denyCategories: ["file_write"]` blocks every disk write.
+  - Session time limit, `agentCanResume`, file read/write roots, extension ID pins, and refusing a second browser.
+  - An invalid policy file fails closed (`POLICY_INVALID`); an unreadable managed policy gives `POLICY_UNAVAILABLE`. Meta tools still work.
+  - Read filters: `list_tabs` masks blocked tabs; logs, HAR, traces and `get_all` cookies drop blocked origins.
+  - New tools `get_policy` and `get_bridge_status`.
+  - Examples in `examples/policies/`.
+- **Confirmation prompts** for `confirm.categories`:
+  - an extension window the page cannot see or click; one at a time (`CONFIRMATION_BUSY`);
+  - 60 s, or closing the window, counts as Deny;
+  - "Allow for this session" lasts until Stop or Resume;
+  - Node-side writers and `export_rea_evidence` are confirmed once, up front.
+- **Audit log**, on by default and local:
+  - one hash-chained JSONL chain per bridge in `~/.xtradevpilot/audit/`;
+  - a record of every MCP tool call and every relayed command, refusals included, with the MCP client, agent, site and policy hash;
+  - typed text, scripts and file contents are summarized, never stored;
+  - crash recovery and 30-day retention with anchors;
+  - the extension keeps its own chain (the last 5000 actions), syncs it to the bridge, and can export it from the popup;
+  - optional webhook to your HTTPS endpoint (batched, retried, drops recorded).
+- **CLI:** `xtradevpilot policy show|validate`, `xtradevpilot audit tail|verify`.
+- **CLI and SDK:** they wait 80 s for actions that need a confirmation; the SDK now sends `AUTH`; uploads declare their source paths, which are checked against `files.readRoots`.
+- **Fixes found on the way:**
+  - `export_rea_evidence` no longer hides a policy refusal;
+  - `upload_file` refuses only when no candidate path is allowed and present;
+  - an agent can no longer stop automation with a reason that blocks resume.
+
 ## Unreleased: tested on real sites, faster and leaner
 
 Found and fixed with 65 + 63 live scenarios, 19 real-site cases (Google, Wikipedia, Hacker News, GitHub, npm, Stack Overflow, Amazon, Flipkart, Translate, Maps, BBC, httpbin, Gemini) and live benchmarks (`docs/benchmarks/`).

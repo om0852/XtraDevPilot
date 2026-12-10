@@ -14,12 +14,12 @@ function walk(dir, out = []) {
     if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) walk(p, out);
-    else if (/\.(js|mjs|ts|html|json)$/.test(e.name)) out.push(p);
+    else if (/\.(js|mjs|cjs|ts|html|json)$/.test(e.name)) out.push(p);
   }
   return out;
 }
 
-const SHIPPED = ['bin', 'extension', 'mcp-server/index.js', 'cli', 'src', 'sdk/src']
+const SHIPPED = ['bin', 'extension', 'mcp-server/index.js', 'cli', 'src', 'sdk/src', 'examples']
   .flatMap((rel) => {
     const abs = path.join(ROOT, rel);
     return fs.statSync(abs).isDirectory() ? walk(abs) : [abs];

@@ -148,7 +148,7 @@ Offline Ed25519 with `node:crypto` (chosen). Online activation was rejected beca
   "stopButton": { "agentCanResume": false },
   "files": { "readRoots": ["~/Documents/uploads"], "writeRoots": ["~/xtradevpilot-out"] },
   "audit": { "enabled": true, "includeArgs": "redacted", "retentionDays": 30,
-             "webhook": { "url": "https://siem.corp.example/hook", "authEnv": "XTRADEVPILOT_AUDIT_AUTH" } },
+             "webhook": { "url": "https://siem.example.com/hook", "authEnv": "XTRADEVPILOT_AUDIT_AUTH" } },
   "bridge": { "extensionIdPin": ["abcdefghijklmnopabcdefghijklmnop"] }
 }
 ```
@@ -1009,7 +1009,7 @@ Changed:
    - `POLICY_DENIED` on the MCP and WS paths;
    - file roots;
    - no policy = today's behaviour;
-   - client mode sends `AUDIT_EVENT`.
+   - client mode sends `{type:'AUDIT', event}`.
 4. Audit writer, extension ring, hello sync, webhook + `audit.test.js`:
    - the chain, recovery after a truncated line, retention, redaction;
    - mutex ordering;
@@ -1127,4 +1127,244 @@ The architecture is not disputed; 18 interface details are open. The biggest:
 - the `get_bridge_status` and `get_policy` schemas;
 - the exact `BATCH_EXECUTE` step → tool mapping.
 
-Full list: the round-1 readiness output, kept with the session notes. These are to be settled milestone by milestone (14.10) before each milestone's code.
+All 18 are settled in 14.10.
+
+### 14.10 Interface decisions for readiness round 2 (owner chose the full design, 2026-12-10)
+
+These settle the 18 readiness items. Precedence: 14.10 > 14.8 > 14.7 > the rest of 14 > Appendix A > section 6.
+
+**R1. Client mode, read roots and client identity.**
+- A WS `UPLOAD_FILE`/`DROP_FILES` carries `_srcPaths: string[]`, the local paths the bytes were read from.
+  - The client-mode server, the CLI and the SDK fill it in.
+  - When any layer sets `files.readRoots`, the bridge checks each path with `resolveWithin(readRoots, p, {mode:'read'})`. A missing `_srcPaths` gives `[POLICY_DENIED] files.readRoots: source path not declared`.
+  - A token holder can lie about paths. This is accepted and documented: the token holder is the same OS user, and the extension's own checks still apply.
+- `_client` (`{name, version}`) is honoured only on sockets whose `clientName` is `xtradevpilot-mcp(client-mode)`, and is ignored on any other socket. Its record carries `client = _client` and `relayedBy = <socket clientName>`. `RELAY_STRIP` gains `_client` and `_srcPaths`, so neither reaches the extension.
+- A client-mode tool that calls the browser and then writes locally produces two records:
+  - the primary audits the browser action;
+  - the client-mode server sends `{type:'AUDIT', event:{event:'local_write', tool, path, outcome, bytes}}`.
+
+**R2. Confirmation.**
+- `CONFIRM_REQUEST` is sent only by the bridge itself:
+  - the WS relay answers it with `[UNKNOWN_ACTION]`;
+  - in the extension it is in `LEASE_READ_ONLY`, `DND_EXEMPT` and `TAB_PIN_EXEMPT`, but not `STOP_EXEMPT` (a stopped browser never prompts and answers `CONFIRMATION_DENIED`);
+  - `ACTION_TOOL` maps it to `_internal` (R8);
+  - payload `{items:[{tool, category, origin|null}], argsSummary}`, result `{choice:'once'|'session'|'deny'}`.
+- `xdp.confirm.<reqId>` = `{items:[{tool, category, origin}], argsSummary, createdAt}`. One window shows all items. "Allow for this session" stores one grant per item, `xdp.grants["<category>|<origin or 'node'>"] = true`.
+- **Which calls write files.** `policy-core` exports `writesFile(tool, args) → boolean`:
+  - always true for `capture_screenshot` (it always writes, by default to `.devpilot-screenshot.png`), `export_har`, `download_page_html`, `download_sources`, `reconstruct_source_tree`, `extract_api_endpoints` and `export_rea_evidence`;
+  - false for everything else.
+- A writing call needs its primary category **and** `file_write`:
+  - `tools.allowCategories` checks the primary category only, so read-only mode still allows screenshots;
+  - `denyCategories`, `confirm` and `files.writeRoots` apply to `file_write` as well, so the no-file-writes mode refuses screenshots too (documented);
+  - one confirmation covers both categories.
+
+**R3. Policy layers on the wire.** The wire always carries raw documents, never compiled ones: `LayerDoc = {source, doc}`, and each side compiles what it receives. The three directions get three message types:
+- extension → bridge: `{type:'POLICY_MANAGED', managedPolicy: doc}`, on `storage.onChanged`;
+- bridge → extension: `{type:'POLICY_NODE_LAYERS', nodeLayers: LayerDoc[], auditEnabled}`, also inside `HELLO_ACK`;
+- bridge → client-mode server: `{type:'POLICY_LAYERS', layers: LayerDoc[], confirmActions: string[]}`, also inside `AUTH_RESULT`.
+
+`HELLO.managedPolicy`, `AUTH_RESULT.policy.layers` and `get_policy.layers` use `LayerDoc` too.
+
+**R4. `policy-core.cjs` API.**
+- `compile(doc, source)`. `source` is `'default' | 'machine' | 'user' | 'managed:<installSessionId>'`.
+- `Layer` additionally has `tools.allowCategories: Set|null` and `userLabel: string|null`.
+- The request adds `writesFile: boolean`. Composite tools give `subTools`:
+  - `BATCH_EXECUTE` steps: `click`, `select`, `check`, `uncheck` → `click_element`; `type` → `type_text`; `scroll` → `scroll_page`; `wait` → `wait_for_element`;
+  - `BATCH_FILL_FORM` → `type_text`, `click_element`;
+  - `TRACE_ACTION` → `click_element` or `type_text`, plus `get_network_logs`;
+  - `export_rea_evidence` → `get_tab_info`, `export_har`, `get_clean_dom_snapshot`, `get_storage`, `manage_storage_and_cookies`.
+
+  `tools.deny: ["click_element"]` therefore blocks the `click`, `select`, `check` and `uncheck` steps.
+- `effective(layers)` →
+  ```
+  {domains: [{source, allow, block}], tools: [{source, allow, allowCategories, deny, denyCategories}],
+   files: {readRoots: [[...per layer]], writeRoots: [[...]]},
+   redaction: {cookies, storage, authHeaders, passwords, headerPatterns},
+   confirm: [categories], session: {maxMinutes, allowMultiBrowser},
+   stopButton: {agentCanResume},
+   audit: {enabled, includeArgs, retentionDays, webhookOrigins: []}}
+  ```
+  Lists that are not merged stay per layer.
+- `policyHash` = the first 16 hex characters of `sha256(canonicalJson(layerDocs sorted by source))`, using `canonicalJson` from `src/license/index.js` (ported 1:1 into `policy-core`).
+- Validation (`[POLICY_INVALID] <path>: <reason>`):
+  - unknown keys at any level;
+  - wrong types;
+  - enum values outside their sets (categories, redaction levels, `includeArgs`);
+  - a `headerPatterns` entry that does not compile;
+  - a host pattern with `*` anywhere but as the whole leftmost label;
+  - a pattern with a port, path or query.
+
+  `schemaVersion` is optional only for the managed layer (14.8 B6).
+
+**R5. Redaction core.**
+- `extension/redact-core.cjs` is synchronous. It contains a compact pure-JS SHA-256 (`sha256Hex(string)`), so the service worker and Node share one implementation and no async hashing is needed.
+- `redactArgs(tool, args, includeArgs)` shapes:
+  - text, script and code → `{len, sha256}`;
+  - `base64` and `files[].base64` → `{len}`;
+  - batch steps → `[{action, selector, value: {len}}]`;
+  - mock bodies → `{len}`;
+  - cookie and storage values → masked (`maskValue`);
+  - URLs → origin + path;
+  - paths kept.
+- `includeArgs:'full'` stores the raw arguments in the bridge chain only. The extension ring never stores text, script or base64 bodies.
+- `redactStorage` on a single `{key, value}` object masks `value` only.
+
+**R6. Audit API** (`src/audit/index.js`):
+```
+createAuditLog({dir, retentionDays, readOnly=false}) -> {
+  append(event) -> {seq, hash},
+  appendExtensionLines(installSessionId, lines: string[]) -> {lastAckedSeq, gap: null|{fromSeq, toSeq}},
+  lastAckedSeq(installSessionId) -> number,
+  verify({from}) -> {ok, chains: [{chain: 'bridge'|'extension:<id>', checked, brokenAt?, anchorMissing?}]},
+  close() }
+```
+- `readOnly` skips recovery truncation and retention; the CLI uses it.
+- `lastAckedSeq` per session is recovered at startup from the last line of the newest `extension-<id>-*.jsonl`.
+- Bridge-chain records about extension chains:
+  - `{event:'ext_anchor', installSessionId, file, lastSeq, lastHash}`, written before deleting an extension file;
+  - `{event:'audit_gap', installSessionId, fromSeq, toSeq, expectedPrev, gotPrev}`.
+- `verify` accepts a break in an extension file only where it exactly matches an `audit_gap` record (same session, seq, `expectedPrev` and `gotPrev`).
+- **Ring:** keys `xdp.audit.ring.<n>` with `n = floor(seq / 100) % 50`. Starting a new chunk overwrites the oldest. An event over 2 KB has its `args` replaced by `{truncated: true, len}`.
+- **Sync:** `AUDIT_SYNC {lines}` carries at most 200 lines. The bridge answers `AUDIT_ACK {lastAckedSeq}`, and the extension sends the next batch after each ack until it has caught up.
+
+**R7. SDK and CLI authentication.**
+- The SDK keeps `?token=` (the bridge accepts it, `mcp-server/index.js:258`). After `open` it also sends `{type:'AUTH', token, clientName:'xtradevpilot-sdk', protocol:2}` and waits up to 1.5 s for `AUTH_RESULT`; older bridges don't answer, and it carries on.
+- Clients don't need the category table: `AUTH_RESULT.confirmActions` lists the wire actions that currently need confirmation, and the CLI and SDK use 80 s for those. So the SDK imports nothing from `extension/` and `sdk/tsconfig.json` stays as it is.
+- `sdk/dist` is rebuilt.
+
+**R8. The `meta` and `_internal` categories.**
+- `TOOL_CATEGORY` has a real `meta` category (`get_policy`, `get_bridge_status`, `license_status`, `list_tab_leases`, `resume_automation`).
+- `ACTION_TOOL` maps internal helper actions to the pseudo-tool `_internal`, category `internal`: `PAGE_STATE`, `CURSOR`, `KEYS_HUD`, `RESOLVE_POINT`, `FOCUS_ELEMENT`, `GET_DND`, `CONFIRM_REQUEST`, `STOP_AUTOMATION` from the popup, and the content-script sub-actions.
+- When `internal` arrives from a WS client, the bridge answers `[UNKNOWN_ACTION]`. The extension also refuses `internal` actions that arrive over the socket, except `CONFIRM_REQUEST` and `PAGE_STATE`, which the bridge itself sends.
+- `STOP_AUTOMATION` sent by an agent is `meta`, with `reason:'agent'` (14.8 M4).
+
+**R9. File helper signatures** (`src/io/files.js`):
+```
+saveSources(targetDir, data, {roots}) ; saveHar(har, outputPath, {roots, redaction, headerPatterns}) -> {savedTo, entries}
+saveHtml(html, outputPath, {roots}) -> {savedTo, sizeBytes} ; saveScreenshot(dataUrl, outputPath, {roots}) -> {savedTo, format}
+```
+- `redaction` = `{authHeaders, cookies}` levels.
+- `rea-exporter`: `exportRea(input, outputPath, {roots, redaction: {cookies, storage, authHeaders}, headerPatterns})`.
+- The CLI online uses its machine and user layers plus `AUTH_RESULT.policy.layers` (managed included). Offline it uses machine and user only.
+
+**R10. Which actions skip the current-tab URL check.**
+- Exempt: `OPEN_TAB` and `NAVIGATE` (destination only), `LIST_TABS`, `CLOSE_TAB`, `MANAGE_COOKIES` (target only), `SET_VIEWPORT_SIZE`, `RELOAD_EXTENSION`, `GET_AUTOMATION_STATE`, and every `meta` or `internal` action.
+- With Do not disturb, `NAVIGATE` without a working tab opens a new tab, so only its destination is checked.
+- On a tab marked `policy-blocked`, `NAVIGATE` to an allowed URL and `CLOSE_TAB` are still allowed.
+
+**R11. Status and policy schemas.**
+- `get_bridge_status`:
+  ```
+  {serverVersion, protocol, edition, licenseExpiresAt, policyHash,
+   browsers:[{browserId, extensionId, extVersion, protocol, stopped, policyHash}],
+   stopped: true|false|null,
+   audit:{enabled, file, lastSeq, webhooks:[{origin, ok, queued}]}}
+  ```
+  - `webhooks` is `[]` when none are set, and replaces the singular `webhook` of 6.4 and A.4.
+  - Top-level `stopped` is true if any connected browser is stopped, and null when no browser is connected.
+  - With audit off, `audit` is `{enabled:false}`.
+- `get_policy`: `{layers: LayerDoc[], effective: {"node": effective(nodeLayers), "<browserId>": effective([...nodeLayers, managed of that browser])}}`.
+
+**R12. Request metadata.**
+- The new internal `askExtensionWithMeta(action, payload) → {result, meta}`. `askExtension` stays and returns `.result`, so the ~45 call sites don't change.
+- The extension sends `meta:{tabUrl}` on error replies too: `{id, error, errorCode, meta}`. The bridge sets `err.meta`.
+- `OPEN_TAB` has `meta.tabUrl` = the new tab's URL. Actions without a tab have no `meta`.
+- WS clients receive `{id, result}` or `{id, error, errorCode}` only; `meta` is stripped.
+- `dispatch()` takes `tabOrigin` from `meta` or `err.meta`.
+
+**R13. Cookies and logs.**
+- Cookie domains are checked as the URL `https://<domain without its leading dot>/`; the scheme is ignored for cookies.
+- `get_all` with an explicit blocked `url` or `domain` → `POLICY_DENIED`. Otherwise results are filtered per cookie.
+- Console entries gain `origin`, which is kept in the output. Entries the background inserts get the tab's origin at insertion time.
+- `export_har {clearAfterExport:true}` clears every entry, including blocked ones (which are never exported).
+
+**R14. Refusing browsers.**
+- `allowMultiBrowser:false`, a second browser: the bridge sends `{type:'HELLO_REJECTED', code:'POLICY_DENIED', reason}` and closes with code 4403. On 4403 the extension waits 60 s, not 3 s, before reconnecting.
+- When a policy change turns this on, browsers already connected stay until they disconnect (documented).
+- `extensionIdPin` is honoured only from the machine and user layers and `XTRADEVPILOT_EXTENSION_ID`, and ignored in managed layers (Chrome force-install already pins the ID there). When the pin changes, sockets that no longer match are closed with 4401 (A.4).
+
+**R15. CLI details.**
+- `policy show [--json]`: the bridge's layers if one is running, else the local layers.
+- `policy validate <file> [--json]`.
+- `audit tail [-n 20] [--json] [--extension <installSessionId>]`.
+- `audit verify [--from YYYY-MM-DD] [--json]`.
+- Exit codes:
+  - 0: ok;
+  - 2: invalid policy;
+  - 3: broken chain or missing anchor;
+  - 4: `audit verify` found no audit files (`audit tail` prints nothing and exits 0 instead).
+- `examples/policies`:
+  - `read-only.json` = `{"schemaVersion":1,"tools":{"allowCategories":["read","navigate"]}}`;
+  - `no-file-writes.json` = `{"schemaVersion":1,"tools":{"denyCategories":["file_write"]}}`;
+  - `corp-only-sites.json` = `{"schemaVersion":1,"domains":{"allow":["example.com","*.example.com"],"block":["admin.example.com"]}}`;
+  - `audit-webhook.json` = `{"schemaVersion":1,"audit":{"webhook":{"url":"https://siem.example.com/hook","authEnv":"XTRADEVPILOT_AUDIT_AUTH"}}}`.
+- The 6.2 sample URL becomes `https://siem.example.com/hook`.
+
+**R16. Popup.**
+- `XDP_EXPORT_AUDIT` returns `{jsonl: string}`. The popup saves it with a `Blob` and an `<a download>` in the popup page, so no `downloads` permission is needed.
+- `XDP_GET_STATE` adds `agentCanResume`, `stopReason` and `policy: {managed: boolean, layers: number}`. The popup shows "Managed by your organization" when `managed` is true.
+
+**R17. Performance and live tests.**
+- The policy and audit targets are measured in the unit tests, not in a separate perf script:
+  - `policy.test.js` times 10 000 `decide()` calls (p95 under 2 ms);
+  - `audit.test.js` times 1000 appends (p95 under 1 ms).
+- The live policy scenarios go in a new `tests/live/policy.mjs` that starts its own server with a temporary `XTRADEVPILOT_HOME` and `XTRADEVPILOT_POLICY_FILE`.
+  - If another bridge already holds the port (so this server would only be a client), it prints SKIP with the reason and exits 0.
+  - The CI benchmark workflow also runs it, since it is always the primary there.
+
+**R18. Housekeeping.**
+- `src/license/index.js` gets its home and machine-dir helpers from `src/util/safe-path.js` (added to the 14.5 changed list).
+- 14.6 item 3 reads `{type:'AUDIT', event}`.
+- A.6's test script is now `node tests/run-unit.mjs && node tests/mcp-wire.e2e.mjs`, as in `package.json`.
+
+### 14.11 Implementation log (2026-12-10)
+
+Built on branch `claude/vibrant-carson-aa4aec`. Readiness round 2 (Antigravity) was still NO-GO on 8 detail items. That is the skill's limit of two rounds, so the owner's "keep the full design" went ahead and each item was settled in the code, as recorded here.
+
+**Readiness round 2 items, as built.**
+1. `ACTION_TOOL`:
+   - `STOP_AUTOMATION` and `GET_AUTOMATION_STATE` map to meta tools (`resume_automation`, `get_bridge_status`); popup Stop uses `XDP_STOP`, not a wire action.
+   - `GET_DND` and the content-script sub-actions are internal.
+   - `LIST_BROWSERS` and `SWITCH_BROWSER` are `navigate`.
+   - Internal actions are refused on the relay only when a policy exists. With no policy they relay as in 2.9 (XtraOS compatibility); this deviates from R8.
+2. Extension audit:
+   - `audit_gap` = `{installSessionId, fromSeq, toSeq, expectedPrev, gotPrev, atSeq}`; `verify` matches on `atSeq`.
+   - The bridge recovers `lastSeq` and `lastHash` per session at startup.
+   - The ring chunk is `floor((seq - 1) / 100) % 50`, and chunks hold raw line strings.
+   - The extension syncs 1 s after each command, and after `HELLO_ACK`.
+   - `verify` accepts an extension chain's first `prev` when it is genesis, an `ext_anchor`, or a gap's `gotPrev`.
+3. Files: the MCP and CLI result shapes stay as they were.
+   - Paths are checked by `policy.checkPath()` in the handlers, before any browser call (`readPath`/`writePath`), so `clearAfterExport` never clears logs for a write that is then refused.
+   - `saveHar`, `saveHtml` and `saveScreenshot` were not needed and were not added.
+4. `get_bridge_status.stopped` polls `GET_AUTOMATION_STATE` (1.5 s cap per browser).
+5. The default layer is implicit on every side and never sent on the wire.
+   - Top-level `policyHash` covers the Node layers; per browser it covers Node + that browser's managed layer.
+   - An audit record carries the hash used for its decision.
+6. Confirmations:
+   - `requestConfirmation` checks `xdp.grants` first.
+   - Grants are cleared on Stop and Resume, and also persist across service-worker restarts (`chrome.storage.session`, until the browser closes).
+   - The CLI and SDK update `confirmActions` on `POLICY_LAYERS`.
+7. `close_tab {force:true}` also needs `input`, checked in the extension.
+   - Path checks run in the tool handlers rather than through a generic extraction in `dispatch()`.
+   - The SDK fills `_srcPaths` for `upload_file`; it has no `drop_files`.
+8. `tests/live/policy.mjs`, `bench.yml` and the harness `env` option are added. The example webhook uses `https://example.com/xdp-audit-hook`, and the repo-hygiene scan covers `examples/` and `.cjs`.
+
+**Other deviations, each found while building.**
+- The shared cores are `extension/policy-core.js` and `extension/redact-core.js`, not `.cjs`: Chrome may not serve `.cjs` with a JavaScript MIME type for `importScripts`. `extension/package.json` (`"type":"commonjs"`) keeps them CommonJS for Node.
+- `wait_for_element` is `read`, not `input`: it changes nothing, and read-only agents need it.
+- Audit chains are per bridge port (`bridge-YYYY-MM-DD.jsonl`, or `bridge-p<port>-…` on other ports). Two bridges sharing one home, such as the 42820 fallback, would otherwise break each other's chain; the wire test caught this.
+- `base64` payloads are summarized as `{len}` even with `includeArgs:"full"`.
+- The audit writer keeps one open file handle: open and close per record cost about 4 ms on Windows, against a 1 ms target.
+- Confirmation: the single slot is reserved before any `await`; the unit tests caught a race where two requests could both open a window.
+
+**Tests.**
+- Unit 115:
+  - `policy.test.js` (19, including every tool categorised against the server and extension code, and p95 under 2 ms);
+  - `audit.test.js` (7, p95 under 1 ms);
+  - `audit-webhook.test.js` (3);
+  - `managed-schema.test.js` (3);
+  - `cli-policy-audit.test.js` (3);
+  - extension policy, audit-ring and confirmation tests in `extension-multi-agent.test.js`.
+- Wire 107.
+- Live: `scenarios` 65/65 and `scenarios2` 64/68 with the policy code loaded. The 4 failures were one parallel-`open_tab` timeout (passed on two reruns) and its 3 dependent cases.
+- `tests/live/policy.mjs` needs to be the primary bridge. On the owner's machine an older 2.8.0 bridge from another session held the port, so it ran only as SKIP there; CI runs it.

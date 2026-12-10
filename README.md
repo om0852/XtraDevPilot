@@ -77,6 +77,8 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 | :--- | :--- | :--- |
 | `list_tabs` | Lists all open Chrome tabs with their unique IDs, titles, URLs, and active states. | _None_ |
 | `open_tab` | Opens a new browser tab in Chrome and navigates immediately to the URL. | `url` *(required)* |
+| `get_policy` | Shows the admin policy in force (each layer and the effective rules). | - |
+| `get_bridge_status` | Bridge health: versions, browsers, Stop state, edition, policy hash, audit status. | - |
 | `close_tab` | Closes tabs the agent is done with. Refuses a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless `force:true`. | `tabId` or `tabIds` |
 | `navigate` | Navigates the active or specified tab to a new URL, waiting for DOM readiness. | `url` *(required)*, `tabId` |
 | `get_tab_info` | Retrieves metadata (title, URL, dimensions, favicon, status) for a tab. | `tabId` |
@@ -159,6 +161,52 @@ Several AI agents can drive different tabs of the same Chrome at the same time:
 - **Per-tab sessions:** real input and the DevTools session run per tab, so agents in different tabs no longer wait for each other. Up to 6 tabs keep a session open at once.
 - **Own window:** `open_tab` with `newWindow:true` gives an agent its own window. Chrome only delivers real input to visible tabs, so this is how canvas or drag-heavy agents run in parallel.
 - **Stop is global:** the Stop button halts every agent.
+
+## 🛡️ Admin Policy and Audit Log (every edition)
+
+Organizations can control what AI agents may do in the browser, and keep a record of what they did. It is free in every edition, works offline, and with no policy XtraDevPilot behaves exactly as before.
+
+**Where a policy comes from.** Every layer must allow an action; a layer can only add restrictions.
+- **Chrome managed policy** for the extension, pushed by IT (Google Admin, Intune, Group Policy). It is declared in `extension/managed_schema.json`, and the popup then shows "Managed by your organization".
+- **Machine file:** `%ProgramData%\XtraDevPilot\policy.json` on Windows, `/etc/xtradevpilot/policy.json` elsewhere.
+- **User file:** `~/.xtradevpilot/policy.json`, or the file named by `XTRADEVPILOT_POLICY_FILE`.
+
+Files are picked up within seconds; nothing needs a restart. Ready-made examples are in [`examples/policies/`](examples/policies):
+
+```jsonc
+// read-only.json: agents may open, read and navigate, but not click, type, run scripts or touch cookies
+{ "schemaVersion": 1, "tools": { "allowCategories": ["read", "navigate"] } }
+
+// corp-only-sites.json: only these sites; a blocked tab is shown as "[blocked by policy]"
+{ "schemaVersion": 1, "domains": { "allow": ["example.com", "*.example.com"], "block": ["admin.example.com"] } }
+
+// no-file-writes.json: nothing is written to disk (screenshots, HAR, page and source downloads)
+{ "schemaVersion": 1, "tools": { "denyCategories": ["file_write"] } }
+```
+
+**What a policy can contain:**
+- site allow and block lists;
+- tool and category rules: `read`, `navigate`, `input`, `script`, `network`, `cookies`, `file_write`, `admin`;
+- `confirm.categories`: a person must approve these actions in a pop-up the web page cannot see or click, with no answer in 60 s counting as Deny;
+- a session time limit, and whether agents may resume after Stop;
+- folders that agents may read from or write to (`files.readRoots`, `files.writeRoots`);
+- the extension IDs the bridge accepts;
+- audit settings and a webhook.
+
+A refused action returns `POLICY_DENIED` with the rule that refused it, and agents can call `get_policy` to see the rules.
+
+**Audit log.** It is on by default and local only.
+- Every agent action is written to a hash-chained file in `~/.xtradevpilot/audit/`: tool, site, agent, the MCP client, whether it was allowed, the result and the duration. A changed or deleted line breaks the chain.
+- Typed text, scripts and file contents are never stored, only their length and a hash.
+- The extension keeps its own chain of the last 5000 actions. It syncs to the bridge, and you can download it from the popup with **Export audit log**.
+- An optional webhook sends the records to your own HTTPS endpoint, for example a SIEM.
+
+```bash
+xtradevpilot policy validate examples/policies/read-only.json   # exit 2 if invalid
+xtradevpilot policy show                                          # layers in force and the effective rules
+xtradevpilot audit tail -n 50                                     # newest records
+xtradevpilot audit verify                                         # exit 3 if any chain was tampered with
+```
 
 ## 💻 DevPilot Universal CLI (`xtradevpilot`)
 
