@@ -24,6 +24,9 @@ import { saveSources } from '../src/io/files.js';
 import { loadLicense, hasFeature } from '../src/license/index.js';
 import { redactHarHeaders } from '../src/redact/index.js';
 import * as policy from '../src/policy/index.js';
+import { createAuditLog } from '../src/audit/index.js';
+import { createWebhookForwarder } from '../src/audit/webhook.js';
+import { redactArgs } from '../src/redact/index.js';
 
 // Agent-supplied paths: the built-in deny list (bridge token/policy, ~/.ssh, machine policy
 // folder) plus every policy layer's files.readRoots / files.writeRoots (design 6.2, A.5).
@@ -342,11 +345,34 @@ async function startWebSocketServer(retryCount = 0) {
             if ((Number(data.protocol) || 1) < PROTOCOL_VERSION) {
               console.error(`[DevPilot Bridge] Browser #${ws.browserId} runs an older extension (protocol ${data.protocol || 1}); reload the extension to update it.`);
             }
-            try { ws.send(JSON.stringify({ type: 'HELLO_ACK', protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, nodeLayers: policy.layerDocs({ includeManaged: false }) })); } catch (e) {}
+            const helloLog = ensureAudit();
+            if (helloLog && sessionId) {
+              try { helloLog.append({ event: 'ext_session', installSessionId: sessionId, browserId: ws.browserId, extensionId: claimedId || null, extVersion: data.extVersion || null }); } catch (e) {}
+            }
+            try { ws.send(JSON.stringify({ type: 'HELLO_ACK', protocol: PROTOCOL_VERSION, serverVersion: PKG_VERSION, nodeLayers: policy.layerDocs({ includeManaged: false }),
+              auditEnabled: currentAuditSettings().enabled, lastAckedSeq: helloLog && sessionId ? helloLog.lastAckedSeq(sessionId) : null })); } catch (e) {}
             console.error(`[DevPilot Bridge] Browser #${ws.browserId} connected on port ${WSS_PORT}. Total active browsers: ${browserSessions.size}`);
             return;
           }
           
+          if (data.type === 'AUDIT' && tokenAuthed && !isExtensionSocket && data.event && typeof data.event === 'object') {
+            const log = ensureAudit();
+            if (log) { try { log.append({ ...data.event, relayedBy: ws.clientName || 'client' }); } catch (e) {} }
+            return;
+          }
+
+          if (data.type === 'AUDIT_SYNC' && isExtensionSocket && ws.browserId && Array.isArray(data.lines)) {
+            const sess = browserSessions.get(ws.browserId);
+            const log = ensureAudit();
+            if (sess && sess.sessionId && log) {
+              try {
+                const r = log.appendExtensionLines(sess.sessionId, data.lines.slice(0, 200));
+                ws.send(JSON.stringify({ type: 'AUDIT_ACK', lastAckedSeq: r.lastAckedSeq }));
+              } catch (e) { console.error(`[DevPilot Bridge] extension audit sync failed: ${e.message}`); }
+            }
+            return;
+          }
+
           if (data.type === 'POLICY_MANAGED' && isExtensionSocket && ws.browserId) {
             const sess = browserSessions.get(ws.browserId);
             if (sess && sess.sessionId) {
@@ -369,6 +395,7 @@ async function startWebSocketServer(retryCount = 0) {
             // Only the browser the command went to may answer it; otherwise any
             // client could resolve guessable ids with fake page content.
             if (pending.socket !== ws) return;
+            if (data.meta && data.meta.tabUrl && pending.ctx) pending.ctx.tabUrl = data.meta.tabUrl;
             if (data.error) {
               pending.reject(new Error(data.error));
             } else {
@@ -387,6 +414,9 @@ async function startWebSocketServer(retryCount = 0) {
               refuse(data.id, 'browser sockets cannot issue commands.');
               return;
             }
+            const relayT0 = Date.now();
+            const relayCtx = { relay: true };
+            const relayAudit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null };
             try {
               let result;
               // The relaying client's own agent key is namespaced under this socket's
@@ -401,7 +431,7 @@ async function startWebSocketServer(retryCount = 0) {
                 ? relayed
                 : `ws:${cleanAgentId(ws.clientName || 'client')}` + (relayed ? `/${cleanAgentId(relayed, 140)}` : '');
               const relayManagedKey = managedKeyFor(data.browserId);
-              relayPolicyGate(data, relayManagedKey);
+              try { relayPolicyGate(data, relayManagedKey); } catch (e) { relayAudit.decision = 'deny'; relayAudit.rule = e.message.slice(0, 300); throw e; }
               if (data.action === 'GET_POLICY') {
                 result = policyReport();
               } else if (data.action === 'GET_BRIDGE_STATUS') {
@@ -422,13 +452,24 @@ async function startWebSocketServer(retryCount = 0) {
                 const payload = {};
                 for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
                 if (multiAgentEnabled()) payload._agent = wsAgent;
-                result = await askExtension(data.action, payload);
+                result = await callContext.run(relayCtx, () => askExtension(data.action, payload));
               }
               ws.send(JSON.stringify({ id: data.id, result }));
             } catch (err) {
               const { code } = classifyError(err.message);
               const msg = /^\[[A-Z_]+\]/.test(err.message) ? err.message : `[${code}] ${err.message}`;
+              relayAudit.outcome = 'error'; relayAudit.errorCode = code;
               ws.send(JSON.stringify({ id: data.id, error: msg, errorCode: code }));
+            } finally {
+              const fromClientMode = ws.clientName === 'xtradevpilot-mcp(client-mode)';
+              const tool = policy.core.ACTION_TOOL[data.action] || null;
+              const relayedClient = fromClientMode && data._client && typeof data._client === 'object'
+                ? { via: 'mcp', name: String(data._client.name || 'unknown').slice(0, 80), version: data._client.version ? String(data._client.version).slice(0, 40) : null }
+                : { via: 'ws', name: ws.clientName || 'unknown' };
+              auditCall({ client: relayedClient, relayedBy: fromClientMode ? ws.clientName : undefined, browserId: data.browserId ?? currentBrowserId ?? null,
+                agent: typeof data._agent === 'string' ? data._agent : null, tool: tool === policy.core.INTERNAL ? null : tool, action: data.action,
+                args: data, decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
+                durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId) });
             }
             return;
           }
@@ -637,8 +678,78 @@ async function bridgeStatus() {
   };
 }
 
-// Filled in by the audit module (milestone 2); until then the bridge reports audit as off.
-let auditStatus = () => ({ enabled: false });
+// ------------------------------------------------------------------ audit (Phase 1, 6.3 / 14.4)
+// Only the primary bridge writes (one writer per machine); a client-mode server sends its
+// Node-only records to the primary as {type:'AUDIT', event}.
+let auditLog = null;
+const webhookForwarders = new Map(); // url -> forwarder
+const NODE_ONLY_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'license_status', 'get_policy', 'get_bridge_status']);
+
+function currentAuditSettings() { return policy.core.auditSettings(policy.layersFor(undefined).layers); }
+function isPrimaryBridge() { return !!wss && !clientModeSocket; }
+
+function forwardToWebhooks(record) { for (const f of webhookForwarders.values()) f.enqueue(record); }
+
+function syncWebhooks(list) {
+  const want = new Map(list.map((w) => [w.url, w]));
+  for (const [url, f] of webhookForwarders) if (!want.has(url)) { f.close(0); webhookForwarders.delete(url); }
+  for (const [url, w] of want) {
+    if (webhookForwarders.has(url)) continue;
+    webhookForwarders.set(url, createWebhookForwarder({
+      url, authEnv: w.authEnv,
+      onDrop: (count, reason) => { try { if (auditLog) auditLog.append({ event: 'audit_dropped', count, reason, webhook: (() => { try { return new URL(url).origin; } catch (e) { return null; } })() }); } catch (e) {} }
+    }));
+  }
+}
+
+function ensureAudit() {
+  if (!isPrimaryBridge()) return null;
+  const st = currentAuditSettings();
+  if (!st.enabled) return null;
+  if (!auditLog) {
+    try { auditLog = createAuditLog({ retentionDays: st.retentionDays, onRecord: forwardToWebhooks, chain: WSS_PORT !== 42819 ? `bridge-p${WSS_PORT}` : 'bridge' }); }
+    catch (e) { console.error(`[DevPilot Bridge] Audit log unavailable: ${e.message}`); return null; }
+  }
+  auditLog.setRetentionDays(st.retentionDays);
+  syncWebhooks(st.webhooks);
+  return auditLog;
+}
+
+function mcpClientInfo() {
+  try { const v = server.getClientVersion(); if (v) return { via: 'mcp', name: v.name || 'unknown', version: v.version || null }; } catch (e) {}
+  return { via: 'mcp', name: 'unknown', version: null };
+}
+
+function originOf(u) { try { const x = new URL(u); return x.origin === 'null' ? x.protocol : x.origin; } catch (e) { return null; } }
+
+/** Write one audit record for a finished (or refused) call. */
+function auditCall(c) {
+  try {
+    const st = currentAuditSettings();
+    if (!st.enabled) return;
+    const { layers } = policy.layersFor(c.managedKey);
+    const event = {
+      client: c.client, browserId: c.browserId ?? null, agent: c.agent || null, userLabel: policy.core.userLabelOf(layers),
+      tabOrigin: c.tabUrl ? originOf(c.tabUrl) : null, tool: c.tool || null, action: c.action || null,
+      category: c.tool ? (policy.core.TOOL_CATEGORY[c.tool] || null) : null,
+      args: redactArgs(c.tool, c.args || {}, st.includeArgs), decision: c.decision || 'allow', rule: c.rule || null,
+      outcome: c.outcome, errorCode: c.errorCode || null, durationMs: c.durationMs, policyHash: policy.policyHashFor(c.managedKey),
+      ...(c.relayedBy ? { relayedBy: c.relayedBy } : {}), ...(c.extra || {})
+    };
+    if (isPrimaryBridge()) { const log = ensureAudit(); if (log) log.append(event); }
+    else if (clientModeSocket && clientModeSocket.readyState === 1 && c.sendToPrimary) {
+      clientModeSocket.send(JSON.stringify({ type: 'AUDIT', event }));
+    }
+  } catch (e) { console.error(`[DevPilot Bridge] audit write failed: ${e.message}`); }
+}
+
+let auditStatus = () => {
+  const st = currentAuditSettings();
+  if (!st.enabled) return { enabled: false };
+  const log = ensureAudit();
+  return { enabled: true, file: log ? log.currentFile : null, lastSeq: log ? log.lastSeq : null, writer: isPrimaryBridge() ? 'this bridge' : 'primary bridge',
+    webhooks: [...webhookForwarders.values()].map((f) => f.status()) };
+};
 
 // Push the Node policy layers to browsers and client-mode servers when they change.
 let lastPolicyHash = null;
@@ -648,7 +759,7 @@ function broadcastPolicy(force = false) {
   const hash = `${node.hash}|${policy.layerDocs().length}|${node.errors.length}`;
   if (!force && hash === lastPolicyHash) return;
   lastPolicyHash = hash;
-  const nodeMsg = JSON.stringify({ type: 'POLICY_NODE_LAYERS', nodeLayers: policy.layerDocs({ includeManaged: false }) });
+  const nodeMsg = JSON.stringify({ type: 'POLICY_NODE_LAYERS', nodeLayers: policy.layerDocs({ includeManaged: false }), auditEnabled: currentAuditSettings().enabled });
   const clientMsg = JSON.stringify({ type: 'POLICY_LAYERS', layers: policy.layerDocs(), confirmActions: policy.confirmActions() });
   for (const s of browserSessions.values()) if (s.ws.readyState === 1) { try { s.ws.send(nodeMsg); } catch (e) {} }
   for (const c of wss.clients) {
@@ -711,7 +822,7 @@ function sendViaClientMode(action, payload, timeoutMs) {
     }, timeoutMs + 2000);
     clientPending.set(id, { resolve, reject, timer });
     try {
-      clientModeSocket.send(JSON.stringify({ ...payload, action, id }));
+      clientModeSocket.send(JSON.stringify({ ...payload, _client: mcpClientInfo(), action, id }));
     } catch (e) {
       clearTimeout(timer);
       clientPending.delete(id);
@@ -768,6 +879,7 @@ async function askExtension(action, payload = {}) {
     }, timeoutMs);
 
     pendingRequests.set(id, {
+      ctx: callContext.getStore() || null,
       socket: targetSocket,
       resolve: (result) => { clearTimeout(timeout); resolve(result); },
       reject: (err) => { clearTimeout(timeout); reject(err); }
@@ -1582,12 +1694,30 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
 
 async function handleToolCall(request) {
   const __t0 = Date.now();
+  const __ctx = callContext.getStore() || {};
+  const __audit = { decision: 'allow', rule: null, outcome: 'ok', errorCode: null };
+  try {
+    return await handleToolCallInner(request, __t0, __audit);
+  } finally {
+    const name = request.params.name;
+    const relayedToPrimary = !!clientModeSocket && !NODE_ONLY_TOOLS.has(name) && __audit.decision === 'allow';
+    // In client mode the primary audits the relayed browser commands; this server only
+    // reports what it did itself (Node-only tools, local refusals).
+    if (!relayedToPrimary || isPrimaryBridge()) {
+      auditCall({ client: mcpClientInfo(), browserId: __ctx.browserId ?? null, agent: __ctx.agent || null, tool: name, action: null,
+        args: request.params.arguments || {}, decision: __audit.decision, rule: __audit.rule, outcome: __audit.outcome, errorCode: __audit.errorCode,
+        durationMs: Date.now() - __t0, tabUrl: __ctx.tabUrl || null, managedKey: managedKeyFor(__ctx.browserId), sendToPrimary: true });
+    }
+  }
+}
+
+async function handleToolCallInner(request, __t0, __audit) {
   try {
     const args = request.params.arguments || {};
     // Policy gate (design 14.3): tool and category rules here; domains in the extension.
     if (policy.core.TOOL_CATEGORY[request.params.name]) {
       const gate = policy.decideTool({ tool: request.params.name, args, managedKey: managedKeyFor(callContext.getStore()?.browserId) });
-      if (!gate.allow) throw policyError(gate, request.params.name);
+      if (!gate.allow) { __audit.decision = 'deny'; __audit.rule = gate.rule; throw policyError(gate, request.params.name); }
     }
     let result;
     switch (request.params.name) {
@@ -2166,6 +2296,8 @@ async function handleToolCall(request) {
   } catch (error) {
     const durationMs = Date.now() - __t0;
     const { code, hint } = classifyError(error.message);
+    __audit.outcome = 'error'; __audit.errorCode = code;
+    if (code === 'POLICY_DENIED' || code === 'POLICY_INVALID' || code === 'CONFIRMATION_DENIED') { __audit.decision = 'deny'; if (!__audit.rule) __audit.rule = String(error.message).slice(0, 300); }
     return {
       content: [{ type: 'text', text: JSON.stringify({ error: { code, message: error.message, hint }, durationMs }, null, PRETTY_JSON ? 2 : 0) }],
       isError: true,
@@ -2179,8 +2311,13 @@ async function run() {
   console.error(`[DevPilot Bridge] MCP Server connected to stdio transport.`);
   console.error(`[DevPilot Bridge] WebSocket server listening on port ${WSS_PORT}.`);
 
-  const cleanupAndExit = (signal) => {
+  let exiting = false;
+  const cleanupAndExit = async (signal) => {
+    if (exiting) return;
+    exiting = true;
     console.error(`[DevPilot Bridge] Received ${signal || 'exit'}, shutting down WebSocket server...`);
+    try { await Promise.race([Promise.all([...webhookForwarders.values()].map((f) => f.close(2000))), new Promise((r) => setTimeout(r, 2200))]); } catch (e) {}
+    try { if (auditLog) auditLog.close(); } catch (e) {}
     if (wss) {
       try { wss.close(); } catch (e) {}
     }

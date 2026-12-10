@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Run: npm run test:wire   (needs `npm install`; uses a spare port, no browser needed)
 const ROOT = process.argv[2] || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -482,6 +482,42 @@ try {
   authed.send(JSON.stringify({ id: 9104, action: 'PAGE_STATE' }));
   const internalNoPol = await nextMsg(authed);
   check('without a policy, internal actions relay as in 2.9 (XtraOS compatibility)', internalNoPol && internalNoPol.errorCode !== 'UNKNOWN_ACTION', internalNoPol);
+
+  // ---- Phase 1 audit (design 6.3, 14.4): on by default, local, hash-chained.
+  const { createAuditLog } = await import(pathToFileURL(path.join(ROOT, 'src', 'audit', 'index.js')).href);
+  const auditDirPath = path.join(XDP_HOME, 'audit');
+  await callTool('type_text', { selector: '#secret', text: 'hunter2-password' });
+  await sleep(100);
+  const reader = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` });
+  const recent = reader.tail(400);
+  const typed = recent.filter((r) => r.tool === 'type_text').pop();
+  check('audit: an MCP tool call is recorded with the MCP client name', typed && typed.client && typed.client.via === 'mcp' && /wire/.test(typed.client.name), typed);
+  check('audit: typed text is never stored, only its length and hash', typed && typed.args && typed.args.text && typed.args.text.len === 16 && !JSON.stringify(recent).includes('hunter2'), typed && typed.args);
+  const deniedRec = recent.find((r) => r.tool === 'click_element' && r.decision === 'deny');
+  check('audit: a policy refusal is recorded as decision deny with its rule', deniedRec && /allowCategories/.test(deniedRec.rule || ''), deniedRec);
+  const relayedRec = recent.find((r) => r.client && r.client.via === 'ws' && r.action === 'TYPE_TEXT');
+  check('audit: relayed WS commands are recorded too', !!relayedRec, recent.slice(-5));
+  // The extension's own chain arrives through AUDIT_SYNC and is stored byte for byte.
+  const extLine = JSON.stringify({ v: 1, src: 'extension', installSessionId: 'wire-test', ts: new Date().toISOString(), seq: 1, prev: '0'.repeat(64), tool: 'get_dom_snapshot', outcome: 'ok' });
+  const ackP = new Promise((res) => { const h = (raw) => { const m = JSON.parse(raw); if (m.type === 'AUDIT_ACK') { ws.off('message', h); res(m); } }; ws.on('message', h); setTimeout(() => res(null), 3000); });
+  ws.send(JSON.stringify({ type: 'AUDIT_SYNC', lines: [extLine] }));
+  const ack = await ackP;
+  check('audit: AUDIT_SYNC is acknowledged with lastAckedSeq', ack && ack.lastAckedSeq === 1, ack);
+  const extFiles = fs.readdirSync(auditDirPath).filter((n) => n.startsWith('extension-wire-test-'));
+  check('audit: the extension line is written unchanged to its own file', extFiles.length === 1 && fs.readFileSync(path.join(auditDirPath, extFiles[0]), 'utf8').trim() === extLine, extFiles);
+  // A client-mode server reports its Node-only work as AUDIT; server fields are overwritten.
+  const cmSock = await openClient(`ws://127.0.0.1:${PORT}`);
+  cmSock.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'xtradevpilot-mcp(client-mode)' }));
+  await nextMsg(cmSock);
+  cmSock.send(JSON.stringify({ type: 'AUDIT', event: { tool: 'reconstruct_source_tree', outcome: 'ok', seq: 1, host: 'spoofed' } }));
+  await sleep(200);
+  const fromCm = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` }).tail(5).find((r) => r.tool === 'reconstruct_source_tree');
+  check('audit: AUDIT from a client-mode server is appended with relayedBy, server fields not spoofable', fromCm && fromCm.relayedBy === 'xtradevpilot-mcp(client-mode)' && fromCm.host !== 'spoofed' && fromCm.seq > 1, fromCm);
+  cmSock.close();
+  const verified = createAuditLog({ dir: auditDirPath, readOnly: true, chain: `bridge-p${PORT}` }).verify();
+  check('audit: every chain verifies', verified.ok, verified);
+  const st = JSON.parse(textOf(await callTool('get_bridge_status', {})));
+  check('get_bridge_status reports the audit file and last seq', st.audit && st.audit.enabled === true && st.audit.lastSeq > 0 && /bridge-(p\d+-)?\d{4}-\d{2}-\d{2}\.jsonl$/.test(st.audit.file || ''), st.audit);
 
   authed.close(); badAuth.close();
   ws.close();
