@@ -187,6 +187,7 @@ scenario('full-page screenshot is taller than the viewport', async () => {
   const a = path.join(h.out, 'vp.png'); const b = path.join(h.out, 'full.png');
   await tool('capture_screenshot', { tabId: ctx.l, outputPath: a });
   const r = await tool('capture_screenshot', { tabId: ctx.l, outputPath: b, fullPage: true });
+  if (!r.ok && r.code === 'EXTENSION_CONFLICT') return 'blocked by a frame of another extension: clear EXTENSION_CONFLICT error (machine-specific)';
   expect(r.ok && fs.existsSync(b), r.text);
   return `viewport ${fs.statSync(a).size} B, full ${fs.statSync(b).size} B`;
 });

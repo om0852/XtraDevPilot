@@ -161,6 +161,7 @@ scenario('get_ax_tree returns nodes', async () => {
 scenario('capture_screenshot of a background tab writes a PNG of THAT tab', async () => {
   const out = path.join(OUT, 'bg.png');
   const r = await tool('capture_screenshot', { tabId: ctx.form, outputPath: out });
+  if (!r.ok && r.code === 'EXTENSION_CONFLICT') return 'blocked by a frame of another extension: clear EXTENSION_CONFLICT error (machine-specific)';
   expect(r.ok && fs.existsSync(out) && fs.statSync(out).size > 1000, r.text);
   await expectNoAgentTabActivated('capture_screenshot');
 });

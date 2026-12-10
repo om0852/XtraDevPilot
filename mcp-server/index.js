@@ -1378,6 +1378,7 @@ const CODE_HINTS = {
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
   CSP_BLOCKED: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.',
   LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
+  EXTENSION_CONFLICT: 'Another extension has a frame in this page, so Chrome blocks debugger features (screenshots). Set its site access to On click.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
   BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'

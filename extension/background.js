@@ -1028,6 +1028,10 @@ async function handleAction(action, payload = {}) {
           // failed instead of returning a drawn placeholder that looks like a screenshot.
           const snap = await askContentScript('GET_CANVAS_SNAPSHOT', { ...payload, tabId, realCanvasOnly: true }).catch(() => null);
           if (snap) return snap;
+          if (/different extension/i.test(cdpErr.message)) {
+            const ids = await foreignExtensionFrames(tabId);
+            throw new Error(`[EXTENSION_CONFLICT] Chrome blocks screenshots of this tab because another extension${ids.length ? ' (' + ids.join(', ') + ')' : ''} has its own frame in the page. In chrome://extensions set that extension's "Site access" to "On click" (or turn it off for this site), then retry.`);
+          }
           throw new Error(`Could not capture tab ${tabId}: ${cdpErr.message}. It is in the background, so Chrome's visible-tab capture cannot be used either.`);
         }
       }
@@ -2226,6 +2230,16 @@ async function bringTabToFront(tab) {
 
 // Capture a tab's viewport via the DevTools Protocol. Unlike captureVisibleTab,
 // this does not require the tab to be active/visible and does not steal focus.
+// IDs of other extensions that have a chrome-extension:// frame in the page (these make
+// Chrome refuse debugger access to the tab).
+async function foreignExtensionFrames(tabId) {
+  try {
+    const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: (self) => [...new Set([...document.querySelectorAll('iframe, embed, object')]
+      .map((f) => (f.src || f.data || '').match(/^chrome-extension:\/\/([a-p]{32})/)).filter(Boolean).map((m) => m[1]).filter((id) => id !== self))], args: [chrome.runtime.id] });
+    return (r && r.result) || [];
+  } catch (e) { return []; }
+}
+
 async function captureViaDebugger(tabId, payload = {}) {
   const params = { format: 'png', captureBeyondViewport: !!payload.fullPage, optimizeForSpeed: true };
   // A background tab only produces a new frame now and then, and the capture waits for
