@@ -158,6 +158,24 @@ async function checkLease(action, payload) {
   return tabId;
 }
 
+// Chrome refuses tab edits while the user is dragging a tab ("Tabs cannot be edited
+// right now"). That is the user working, not an error: wait briefly and retry.
+function withTabEditRetry(fn, attempts = 15) {
+  return new Promise((resolve, reject) => {
+    const tryOnce = (left) => fn((tab) => {
+      const err = chrome.runtime.lastError;
+      if (err && /cannot be edited right now|user may be dragging/i.test(err.message) && left > 0) {
+        return setTimeout(() => tryOnce(left - 1), 200);
+      }
+      if (err) return reject(new Error(err.message));
+      resolve(tab);
+    });
+    tryOnce(attempts);
+  });
+}
+const createTab = (opts) => withTabEditRetry((cb) => chrome.tabs.create(opts, cb));
+const updateTab = (id, opts) => withTabEditRetry((cb) => chrome.tabs.update(id, opts, cb));
+
 function getTabById(id) {
   return new Promise((resolve) => {
     try {
@@ -443,36 +461,32 @@ async function handleAction(action, payload = {}) {
           });
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
-          chrome.tabs.create({ url, active: doNotDisturb ? false : !payload.background }, (tab) => {
-            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, leasedTo: agent || undefined });
-          });
+          }).catch(reject);
         } else if (payload.tabId) {
-          chrome.tabs.update(payload.tabId, { url }, (tab) => {
-            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          updateTab(payload.tabId, { url }).then((tab) => {
             setStickyTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status });
-          });
+          }).catch(reject);
         } else {
           // No tabId: navigate the tab automation is working on (sticky), NOT
           // whatever tab the user currently has focused. With Do-not-disturb on and no
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
-          const openInstead = () => chrome.tabs.create({ url, active: false }, (tab) => {
-            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          const openInstead = () => createTab({ url, active: false }).then((tab) => {
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
             resolve({ tabId: tab.id, url: tab.url, status: tab.status, openedNewTab: true, note: 'Do-not-disturb: there was no working tab, so this opened a new background tab instead of navigating the tab you are using.' });
-          });
+          }).catch(reject);
           if (doNotDisturb && stickyId == null) return openInstead();
           resolveTargetTab(payload).then((target) => {
-            chrome.tabs.update(target.id, { url }, (tab) => {
-              if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            updateTab(target.id, { url }).then((tab) => {
               setStickyTab(tab.id, agent);
               resolve({ tabId: tab.id, url: tab.url, status: tab.status });
-            });
+            }).catch(reject);
           }).catch(reject);
         }
       });
@@ -497,7 +511,9 @@ async function handleAction(action, payload = {}) {
           resolveTargetTab(payload, { updateSticky: false }).then((tab) => resolve(parseTab(tab))).catch(reject);
         }
       });
-    case 'LIST_TABS':
+    case 'LIST_TABS': {
+      let focusedWindowId = null;
+      try { focusedWindowId = await new Promise((r) => chrome.windows.getLastFocused({}, (w) => r(chrome.runtime.lastError || !w ? null : w.id))); } catch (e) {}
       return new Promise((resolve, reject) => {
         chrome.tabs.query({}, (tabs) => {
           if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
@@ -513,11 +529,14 @@ async function handleAction(action, payload = {}) {
               working: t.id === mySticky,
               status: t.status,
               windowId: t.windowId,
+              windowFocused: focusedWindowId != null && t.windowId === focusedWindowId,
+              agentWindow: agentWindows.has(t.windowId),
               ...(lease ? { leasedBy: lease.agent, mine: lease.agent === agent } : {})
             };
           }));
         });
       });
+    }
     case 'LIST_TAB_LEASES': {
       const leases = [];
       for (const tabId of [...tabLeases.keys()]) {
@@ -1030,7 +1049,15 @@ async function executeScriptWithFallback(payload) {
     // CSP eval blocks and Trusted Types (e.g. Gemini) both stop the in-page path;
     // the DevTools protocol evaluates outside those policies.
     if (/content security policy|unsafe-eval|evalerror|csp\b|trusted.?type|trusted.?script/i.test(msg)) {
-      return await evaluateViaDebugger(payload);
+      try {
+        return await evaluateViaDebugger(payload);
+      } catch (dbgErr) {
+        const d = String((dbgErr && dbgErr.message) || dbgErr);
+        if (/chrome-extension:\/\/ URL of different extension|cannot attach|another debugger/i.test(d)) {
+          throw new Error(`[CSP_BLOCKED] This page's Content-Security-Policy blocks eval, and the DevTools fallback could not attach: ${d}. Another extension (or open DevTools) is holding this tab. Close DevTools or disable that extension for this site, or read the page with get_clean_dom_snapshot / extract_structured_data instead.`);
+        }
+        throw dbgErr;
+      }
     }
     throw err;
   }

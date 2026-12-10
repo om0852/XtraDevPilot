@@ -1361,6 +1361,7 @@ const CODE_HINTS = {
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
   UNKNOWN_ACTION: 'This extension version does not support the command; reload the extension.',
+  CSP_BLOCKED: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.',
   LICENSE_REQUIRED: 'This is an Enterprise feature. Run `xtradevpilot license status`, or ask your admin for a license file.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
@@ -1388,7 +1389,7 @@ function classifyError(message) {
   if (/cannot access chrome:\/\/|restricted/i.test(m))
     return { code: 'RESTRICTED_PAGE', hint: 'chrome:// and store pages cannot be scripted. Switch to a normal web page.' };
   if (/content security policy|unsafe-eval|trusted.?type/i.test(m))
-    return { code: 'CSP_BLOCKED', hint: 'Page CSP blocked eval; the debugger fallback should handle this (reload the extension if needed).' };
+    return { code: 'CSP_BLOCKED', hint: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.' };
   return { code: 'TOOL_ERROR', hint: 'Unexpected error. Retry; if it persists, check list_browsers / console logs.' };
 }
 

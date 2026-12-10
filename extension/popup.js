@@ -117,9 +117,14 @@ document.addEventListener('DOMContentLoaded', () => {
       void chrome.runtime.lastError;
       render(state);
       const dnd = document.getElementById('dndToggle');
-      if (dnd && state && typeof state.doNotDisturb === 'boolean') dnd.checked = state.doNotDisturb;
       const lbl = document.getElementById('dndState');
-      if (lbl && dnd) lbl.textContent = dnd.checked ? 'ON' : 'OFF';
+      if (dnd && state && typeof state.doNotDisturb === 'boolean') {
+        dnd.checked = state.doNotDisturb;
+        dnd.disabled = false;
+        if (lbl) lbl.textContent = dnd.checked ? 'ON' : 'OFF';
+      } else if (lbl) {
+        lbl.textContent = 'unknown (reload the extension)';
+      }
     });
     const dndToggle = document.getElementById('dndToggle');
     if (dndToggle) {

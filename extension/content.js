@@ -1173,7 +1173,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
       }
       const clone = targetRoot.cloneNode(true);
-      
+      // Our own overlay (badge, cursor, HUDs) is not part of the page.
+      clone.querySelectorAll('[id^="xtradevpilot-"], [id^="xdp-"]').forEach((n) => n.remove());
+
       // Remove noisy tags
       const removeTags = ['script', 'style', 'svg', 'iframe', 'noscript', 'path'];
       removeTags.forEach(tag => {
