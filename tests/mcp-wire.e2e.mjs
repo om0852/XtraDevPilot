@@ -300,10 +300,10 @@ try {
   check('default browser unaffected after a per-call browserId', /"ok": true/.test(after), after.slice(0, 120));
 
   // 10. Tab-scoped tools pass tabId through.
-  const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE' };
+  const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE', set_viewport_size: 'SET_VIEWPORT_SIZE' };
   const dropped = [];
   for (const [tool, action] of Object.entries(TAB_TOOLS)) {
-    await callTool(tool, { tabId: 7, cssString: 'a{}', urlPattern: '/x', responseBody: '{}' });
+    await callTool(tool, { tabId: 7, cssString: 'a{}', urlPattern: '/x', responseBody: '{}', width: 800, height: 600 });
     const m = lastOf(action);
     if (!m || m.tabId !== 7) dropped.push(tool);
   }

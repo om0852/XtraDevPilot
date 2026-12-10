@@ -1105,12 +1105,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'set_viewport_size',
-        description: "Resizes the user's Chrome window to test responsive design breakpoints (e.g. mobile, tablet, desktop).",
+        description: "Resizes the window of a tab (default: your working tab) to test responsive breakpoints (e.g. mobile, tablet, desktop). With Do not disturb on (default), only windows opened by agents (open_tab newWindow:true) can be resized, never the user's window.",
         inputSchema: { 
           type: 'object', 
           properties: { 
             width: { type: 'number', description: 'Window width in pixels (e.g. 375 for mobile, 1024 for desktop)' },
-            height: { type: 'number', description: 'Window height in pixels (e.g. 812)' }
+            height: { type: 'number', description: 'Window height in pixels (e.g. 812)' },
+            tabId: { type: 'number', description: 'Optional tab whose window to resize (default: your working tab)' }
           },
           required: ['width', 'height']
         },
@@ -1715,9 +1716,10 @@ async function handleToolCall(request) {
         result = await askExtension('RUN_ACCESSIBILITY_AUDIT', { tabId: args.tabId });
         break;
       case 'set_viewport_size':
-        result = await askExtension('SET_VIEWPORT_SIZE', { 
-          width: args.width, 
-          height: args.height 
+        result = await askExtension('SET_VIEWPORT_SIZE', {
+          width: args.width,
+          height: args.height,
+          tabId: args.tabId
         });
         break;
       case 'get_network_logs':
