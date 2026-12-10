@@ -1,12 +1,18 @@
 // Autofill uses a profile the user saves themselves (chrome.storage.local, key
 // xdp.autofillProfile = {fields: [{selector, value, action}]}). Nothing is shipped.
 const AUTOFILL_KEY = 'xdp.autofillProfile';
+const TAB_KEY = 'xdp.popupTab';
 const AUTOFILL_EXAMPLE = {
   fields: [
     { selector: 'input[name="firstName"]', value: 'Ada', action: 'type' },
     { selector: 'input[type="email"]', value: 'ada@example.com', action: 'type' }
   ]
 };
+
+const $ = (id) => document.getElementById(id);
+let isRecordingPlaywright = false;
+let toastTimer = null;
+let drawerOpener = null;
 
 function loadAutofillProfile(cb) {
   chrome.storage.local.get([AUTOFILL_KEY], (r) => {
@@ -16,30 +22,49 @@ function loadAutofillProfile(cb) {
 }
 
 function openProfileEditor(current) {
-  showCodeDrawer('Autofill profile (JSON). Edit, then click Save profile:', JSON.stringify(current || AUTOFILL_EXAMPLE, null, 2), true);
+  showCodeDrawer('Autofill profile (JSON)', JSON.stringify(current || AUTOFILL_EXAMPLE, null, 2), true);
 }
 
-let isRecordingPlaywright = false;
-
 function showToast(message, duration = 3000) {
-  const toast = document.getElementById('toast');
+  const toast = $('toast');
   toast.textContent = message;
-  toast.style.display = 'block';
-  setTimeout(() => {
-    toast.style.display = 'none';
-  }, duration);
+  toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), duration);
 }
 
 function showCodeDrawer(title, content, editable = false) {
-  const drawer = document.getElementById('codeDrawer');
-  const drawerTitle = document.getElementById('drawerTitle');
-  const textarea = document.getElementById('drawerText');
-  const saveBtn = document.getElementById('saveProfileBtn');
+  const textarea = $('drawerText');
   textarea.readOnly = !editable;
-  if (saveBtn) saveBtn.style.display = editable ? 'inline-block' : 'none';
-  drawerTitle.textContent = title;
+  $('saveProfileBtn').classList.toggle('hidden', !editable);
+  $('drawerTitle').textContent = title;
   textarea.value = typeof content === 'string' ? content : JSON.stringify(content, null, 2);
-  drawer.style.display = 'block';
+  if (!$('codeDrawer').classList.contains('open')) drawerOpener = document.activeElement;
+  $('codeDrawer').classList.add('open');
+  textarea.focus();
+  textarea.setSelectionRange(0, 0);
+  textarea.scrollTop = 0;
+}
+
+function closeCodeDrawer() {
+  $('codeDrawer').classList.remove('open');
+  if (drawerOpener && document.body.contains(drawerOpener)) drawerOpener.focus();
+  drawerOpener = null;
+}
+
+// Keeps Tab inside the open sheet (it is a modal dialog).
+function trapDrawerFocus(e) {
+  if (e.key !== 'Tab' || !$('codeDrawer').classList.contains('open')) return;
+  const items = [...$('codeDrawer').querySelectorAll('button, textarea')].filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!$('codeDrawer').contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+}
+
+function copyText(text, message) {
+  navigator.clipboard.writeText(text).then(() => showToast(message), () => showToast('Copy failed. Select the text and copy it yourself.'));
 }
 
 function getActiveTab(callback) {
@@ -48,298 +73,303 @@ function getActiveTab(callback) {
   });
 }
 
+function selectTab(name) {
+  for (const t of ['control', 'tools']) {
+    const on = t === name;
+    $('tab-' + t).setAttribute('aria-selected', on ? 'true' : 'false');
+    $('tab-' + t).tabIndex = on ? 0 : -1;
+    $('panel-' + t).classList.toggle('active', on);
+  }
+  try { localStorage.setItem(TAB_KEY, name); } catch (e) {}
+}
+
 function updateStats() {
   chrome.runtime.sendMessage({ action: 'GET_STATS' }, (response) => {
     if (chrome.runtime.lastError || !response) return;
-
     const { isConnected, totalNetwork, totalConsole } = response;
-    const statusIndicator = document.getElementById('statusIndicator');
-    const statusText = document.getElementById('statusText');
-    const reconnectBtn = document.getElementById('reconnectBtn');
-    const networkCount = document.getElementById('networkCount');
-    const consoleCount = document.getElementById('consoleCount');
-
-    if (isConnected) {
-      statusIndicator.style.display = 'flex';
-      reconnectBtn.style.display = 'none';
-      statusIndicator.className = 'status-badge';
-      statusText.textContent = 'Connected';
-    } else {
-      statusIndicator.style.display = 'none';
-      reconnectBtn.style.display = 'block';
-    }
-
-    networkCount.textContent = totalNetwork || 0;
-    consoleCount.textContent = totalConsole || 0;
+    $('statusIndicator').className = isConnected ? 'pill ok' : 'pill';
+    $('statusText').textContent = isConnected ? 'Connected' : 'Offline';
+    $('statusIndicator').title = isConnected ? 'Connected to the local bridge' : 'No bridge running. Start your MCP client or run: npx xtradevpilot';
+    $('reconnectBtn').classList.toggle('hidden', !!isConnected);
+    $('networkCount').textContent = totalNetwork || 0;
+    $('consoleCount').textContent = totalConsole || 0;
   });
 }
 
+function renderStop(state) {
+  if (!state) {
+    $('statusCard').classList.remove('stopped');
+    $('automationTitle').textContent = 'State unknown';
+    $('automationSub').textContent = 'Could not reach the extension background. Reload the extension.';
+    return;
+  }
+  const stopped = !!(state && state.stopped);
+  const btn = $('stopAllBtn');
+  btn.dataset.stopped = stopped ? '1' : '';
+  btn.classList.toggle('resume', stopped);
+  $('statusCard').classList.toggle('stopped', stopped);
+  $('stopShape').classList.toggle('hidden', stopped);
+  $('playShape').classList.toggle('hidden', !stopped);
+  $('stopBtnText').textContent = stopped ? 'Resume browser automation' : 'Stop browser automation';
+  $('automationTitle').textContent = stopped ? 'Automation stopped' : 'Agents can run';
+  let sub = 'Stop halts every agent action in every tab.';
+  if (stopped) {
+    sub = state.stopReason ? 'Reason: ' + state.stopReason : 'Agents get AUTOMATION_STOPPED until you resume.';
+    if (state.agentCanResume === false) sub += ' Only you can resume.';
+  }
+  $('automationSub').textContent = sub;
+}
+
+function renderPolicy(policy) {
+  const ps = $('policyState');
+  if (!policy) return;
+  ps.className = 'chip';
+  ps.title = '';
+  if (policy.error) {
+    ps.textContent = 'Policy error';
+    ps.className = 'chip danger';
+    ps.title = policy.error;
+  } else if (policy.managed) {
+    ps.textContent = 'Managed';
+    ps.className = 'chip ok';
+    ps.title = 'Managed by your organization';
+  } else if (policy.layers) {
+    ps.textContent = 'Policy on';
+    ps.className = 'chip ok';
+  } else {
+    ps.textContent = 'No policy';
+  }
+}
+
+function renderDnd(state) {
+  const dnd = $('dndToggle');
+  const lbl = $('dndState');
+  if (state && typeof state.doNotDisturb === 'boolean') {
+    dnd.checked = state.doNotDisturb;
+    dnd.disabled = false;
+    lbl.textContent = dnd.checked ? 'On: agents stay out of my tab' : 'Off: agents may bring tabs to front';
+  } else {
+    lbl.textContent = 'Unknown: reload the extension';
+  }
+}
+
+function renderUserScripts(state) {
+  chrome.permissions.contains({ permissions: ['userScripts'] }, (has) => {
+    void chrome.runtime.lastError;
+    const chip = $('userScriptsState');
+    if (state && state.userScripts) {
+      chip.textContent = 'On';
+      chip.className = 'chip ok';
+    } else {
+      chip.textContent = has ? 'Allow user scripts' : 'Set up';
+      chip.className = 'chip warn';
+    }
+  });
+}
+
+function refreshState() {
+  chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => {
+    if (chrome.runtime.lastError) state = null;
+    renderStop(state);
+    renderPolicy(state && state.policy);
+    renderDnd(state);
+    renderUserScripts(state);
+  });
+}
+
+function updateRecordingUI() {
+  $('recordPlaywrightBtn').classList.toggle('recording', isRecordingPlaywright);
+  $('recordBtnText').textContent = isRecordingPlaywright ? 'Stop and copy' : 'Record test';
+  $('recordBadge').textContent = isRecordingPlaywright ? 'Recording…' : 'Playwright script';
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  try { $('versionText').textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) {}
+
+  let saved = 'control';
+  try { saved = localStorage.getItem(TAB_KEY) === 'tools' ? 'tools' : 'control'; } catch (e) {}
+  selectTab(saved);
+  $('tab-control').addEventListener('click', () => selectTab('control'));
+  $('tab-tools').addEventListener('click', () => selectTab('tools'));
+  document.querySelector('.tabs').addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const next = $('tab-control').getAttribute('aria-selected') === 'true' ? 'tools' : 'control';
+    selectTab(next);
+    $('tab-' + next).focus();
+  });
+
   updateStats();
   setInterval(updateStats, 1000);
+  refreshState();
+  // Stop or Do not disturb can change from elsewhere (an agent, another window).
+  setInterval(refreshState, 2000);
 
-  // Check Playwright recording status on active tab
   getActiveTab((tab) => {
     chrome.tabs.sendMessage(tab.id, { action: 'RECORD_FLOW', subAction: 'status' }, (res) => {
+      void chrome.runtime.lastError;
       if (res && res.result && res.result.recording) {
         isRecordingPlaywright = true;
-        updateRecordingBtnUI();
+        updateRecordingUI();
       }
     });
   });
 
-  function updateRecordingBtnUI() {
-    const btn = document.getElementById('recordPlaywrightBtn');
-    const text = document.getElementById('recordBtnText');
-    const badge = document.getElementById('recordBadge');
-
-    if (isRecordingPlaywright) {
-      btn.classList.add('recording');
-      text.textContent = '⏹️ Stop & Copy Test';
-      badge.textContent = 'Recording';
-    } else {
-      btn.classList.remove('recording');
-      text.textContent = '⏺️ Record Playwright Test';
-      badge.textContent = 'Start';
-    }
-  }
-
-  // 0. Stop Browser Automation Button
-  const stopAllBtn = document.getElementById('stopAllBtn');
-  if (stopAllBtn) {
-    // Stop/resume go to the background, which holds the real flag and tells every tab.
-    const label = document.getElementById('stopBtnText');
-    const render = (state) => {
-      stopAllBtn.dataset.stopped = state && state.stopped ? '1' : '';
-      if (label) label.textContent = state && state.stopped ? 'Resume Browser Automation' : 'Stop Browser Automation';
-    };
-    chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => {
-      void chrome.runtime.lastError;
-      render(state);
-      const ps = document.getElementById('policyState');
-      if (ps && state && state.policy) {
-        ps.textContent = state.policy.error ? 'policy error' : state.policy.managed ? 'Managed by your organization' : state.policy.layers ? 'Policy on' : '';
-        if (state.policy.error) ps.title = state.policy.error;
+  // Stop / resume go to the background, which holds the real flag and tells every tab.
+  $('stopAllBtn').addEventListener('click', () => {
+    const resume = $('stopAllBtn').dataset.stopped === '1';
+    chrome.runtime.sendMessage({ type: resume ? 'XDP_RESUME' : 'XDP_STOP' }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        showToast('Could not reach the extension background. Reload the extension.');
+        return;
       }
-      if (label && state && state.stopped && state.agentCanResume === false) label.title = 'Your organization requires you to resume automation here.';
-      const dnd = document.getElementById('dndToggle');
-      const lbl = document.getElementById('dndState');
-      if (dnd && state && typeof state.doNotDisturb === 'boolean') {
-        dnd.checked = state.doNotDisturb;
-        dnd.disabled = false;
-        if (lbl) lbl.textContent = dnd.checked ? 'ON' : 'OFF';
-      } else if (lbl) {
-        lbl.textContent = 'unknown (reload the extension)';
-      }
+      renderStop({ stopped: !resume });
+      refreshState();
+      showToast(resume ? 'Automation resumed.' : 'Automation stopped in every tab.');
     });
-    const usBtn = document.getElementById('userScriptsBtn');
-    const usState = document.getElementById('userScriptsState');
-    const renderUs = () => chrome.permissions.contains({ permissions: ['userScripts'] }, (has) => {
-      void chrome.runtime.lastError;
-      chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (st) => {
-        void chrome.runtime.lastError;
-        if (!usState) return;
-        if (st && st.userScripts) usState.textContent = 'ON';
-        else usState.textContent = has ? 'Turn on "Allow user scripts"' : 'Enable';
-      });
-    });
-    renderUs();
-    if (usBtn) {
-      usBtn.addEventListener('click', () => {
-        // The permission is in the manifest; Chrome still needs the per-extension
-        // "Allow user scripts" switch, which only the user can turn on.
-        showToast('Switch on "Allow user scripts" on the page that opens.');
-        chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
-      });
-    }
-    const dndToggle = document.getElementById('dndToggle');
-    if (dndToggle) {
-      dndToggle.addEventListener('change', () => {
-        const lbl = document.getElementById('dndState');
-        if (lbl) lbl.textContent = dndToggle.checked ? 'ON' : 'OFF';
-        chrome.runtime.sendMessage({ type: 'XDP_SET_DND', value: dndToggle.checked }, () => {
-          void chrome.runtime.lastError;
-          showToast(dndToggle.checked ? 'Do not disturb is on: agents stay out of your tab and never take focus.' : 'Do not disturb is off: agents may bring tabs to front (focusTab).');
-        });
-      });
-    }
-    stopAllBtn.addEventListener('click', () => {
-      const resume = stopAllBtn.dataset.stopped === '1';
-      chrome.runtime.sendMessage({ type: resume ? 'XDP_RESUME' : 'XDP_STOP' }, (res) => {
-        if (chrome.runtime.lastError || !res) {
-          showToast('Could not reach the extension background. Reload the extension.');
-          return;
-        }
-        render({ stopped: !resume });
-        showToast(resume ? 'Automation resumed.' : 'Automation stopped in every tab. Agents get AUTOMATION_STOPPED until you resume.');
-      });
-    });
-  }
+  });
 
-  // 1. 1-Click Profile Autofill
-  document.getElementById('autofillBtn').addEventListener('click', () => {
+  $('dndToggle').addEventListener('change', () => {
+    const on = $('dndToggle').checked;
+    renderDnd({ doNotDisturb: on });
+    chrome.runtime.sendMessage({ type: 'XDP_SET_DND', value: on }, () => {
+      if (chrome.runtime.lastError) {
+        renderDnd({ doNotDisturb: !on });
+        showToast('Could not reach the extension background. Reload the extension.');
+        return;
+      }
+      showToast(on ? 'Do not disturb is on: agents never take your focus.' : 'Do not disturb is off: agents may bring tabs to front.');
+    });
+  });
+
+  // The permission is in the manifest; Chrome still needs the per-extension
+  // "Allow user scripts" switch, which only the user can turn on.
+  $('userScriptsBtn').addEventListener('click', () => {
+    showToast('Switch on "Allow user scripts" on the page that opens.');
+    chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
+  });
+
+  // Audit export: saved from the popup page itself, so no downloads permission is needed.
+  $('exportAuditBtn').addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'XDP_EXPORT_AUDIT' }, (res) => {
+      void chrome.runtime.lastError;
+      if (!res || res.error || !res.jsonl) { showToast(res && res.error ? 'Export failed: ' + res.error : 'No audit records yet.'); return; }
+      const blob = new Blob([res.jsonl], { type: 'application/x-ndjson' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `xtradevpilot-audit-${new Date().toISOString().slice(0, 10)}.jsonl`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      showToast(`Exported ${res.lastSeq} audit records.`);
+    });
+  });
+
+  $('autofillBtn').addEventListener('click', () => {
     loadAutofillProfile((profile) => {
       if (!profile) {
-        showToast('No autofill profile saved yet. Add yours, then click Save profile.');
+        showToast('No autofill profile yet. Add yours, then click Save profile.');
         openProfileEditor(null);
         return;
       }
       getActiveTab((tab) => {
-      chrome.tabs.sendMessage(tab.id, { action: 'BATCH_FILL_FORM', actions: profile.fields }, (response) => {
-        if (chrome.runtime.lastError) {
-          showToast('Error: Make sure page is fully loaded.');
-          return;
-        }
-        if (response && response.result) {
-          const { succeeded, total } = response.result;
-          showToast(`✔ Autofilled ${succeeded} of ${total} fields`);
-        } else if (response && response.error) {
-          showToast(`Error: ${response.error}`);
-        }
-      });
+        chrome.tabs.sendMessage(tab.id, { action: 'BATCH_FILL_FORM', actions: profile.fields }, (response) => {
+          if (chrome.runtime.lastError) { showToast('Could not reach the page. Reload it and try again.'); return; }
+          if (response && response.result) showToast(`Filled ${response.result.succeeded} of ${response.result.total} fields.`);
+          else if (response && response.error) showToast('Error: ' + response.error);
+        });
       });
     });
   });
 
-  const editProfileBtn = document.getElementById('editProfileBtn');
-  if (editProfileBtn) {
-    editProfileBtn.addEventListener('click', () => loadAutofillProfile((p) => openProfileEditor(p)));
-  }
-  const saveProfileBtn = document.getElementById('saveProfileBtn');
-  if (saveProfileBtn) {
-    saveProfileBtn.addEventListener('click', () => {
-      let parsed;
-      try { parsed = JSON.parse(document.getElementById('drawerText').value); } catch (e) {
-        showToast('Profile is not valid JSON.');
-        return;
-      }
-      const fields = parsed && Array.isArray(parsed.fields) ? parsed.fields.filter((f) => f && typeof f.selector === 'string') : null;
-      if (!fields || !fields.length) {
-        showToast('Profile needs {"fields": [{"selector", "value", "action"}]}.');
-        return;
-      }
-      chrome.storage.local.set({ [AUTOFILL_KEY]: { fields } }, () => showToast(`✔ Saved ${fields.length} autofill fields`));
-    });
-  }
+  $('editProfileBtn').addEventListener('click', () => loadAutofillProfile((p) => openProfileEditor(p)));
 
-  // 2. Playwright Test Recording Toggle
-  document.getElementById('recordPlaywrightBtn').addEventListener('click', () => {
+  $('saveProfileBtn').addEventListener('click', () => {
+    let parsed;
+    try { parsed = JSON.parse($('drawerText').value); } catch (e) {
+      showToast('Profile is not valid JSON.');
+      return;
+    }
+    const fields = parsed && Array.isArray(parsed.fields) ? parsed.fields.filter((f) => f && typeof f.selector === 'string') : null;
+    if (!fields || !fields.length) {
+      showToast('Profile needs {"fields": [{"selector", "value", "action"}]}.');
+      return;
+    }
+    chrome.storage.local.set({ [AUTOFILL_KEY]: { fields } }, () => showToast(`Saved ${fields.length} autofill fields.`));
+  });
+
+  $('recordPlaywrightBtn').addEventListener('click', () => {
     getActiveTab((tab) => {
-      if (!isRecordingPlaywright) {
-        // Start recording
-        chrome.tabs.sendMessage(tab.id, { action: 'RECORD_FLOW', subAction: 'start' }, (res) => {
-          isRecordingPlaywright = true;
-          updateRecordingBtnUI();
-          showToast('⏺️ Recording started! Click around in your tab.');
-        });
-      } else {
-        // Stop recording and compile test
-        chrome.tabs.sendMessage(tab.id, { action: 'RECORD_FLOW', subAction: 'stop' }, (res) => {
-          isRecordingPlaywright = false;
-          updateRecordingBtnUI();
-          if (res && res.result) {
-            const script = res.result.testScript || res.result;
-            navigator.clipboard.writeText(script).then(() => {
-              showToast('✔ Playwright test copied to clipboard!');
-            });
-            showCodeDrawer('Playwright Test Script (.spec.ts):', script);
-          }
-        });
-      }
+      const subAction = isRecordingPlaywright ? 'stop' : 'start';
+      chrome.tabs.sendMessage(tab.id, { action: 'RECORD_FLOW', subAction }, (res) => {
+        if (chrome.runtime.lastError) { showToast('Could not reach the page. Reload it and try again.'); return; }
+        isRecordingPlaywright = subAction === 'start';
+        updateRecordingUI();
+        if (subAction === 'start') { showToast('Recording. Click around in your tab, then open this popup to stop.'); return; }
+        if (res && res.result) {
+          const script = res.result.testScript || res.result;
+          const text = typeof script === 'string' ? script : JSON.stringify(script, null, 2);
+          copyText(text, 'Playwright test copied to the clipboard.');
+          showCodeDrawer('Playwright test (.spec.ts)', text);
+        }
+      });
     });
   });
 
-  // 3. Scrape Table / Grid to JSON
-  document.getElementById('scrapeTableBtn').addEventListener('click', () => {
+  $('scrapeTableBtn').addEventListener('click', () => {
     getActiveTab((tab) => {
       chrome.tabs.sendMessage(tab.id, { action: 'EXTRACT_STRUCTURED_DATA', type: 'auto' }, (res) => {
-        if (chrome.runtime.lastError || !res) {
-          showToast('No table or structured data found on page.');
-          return;
-        }
+        if (chrome.runtime.lastError || !res) { showToast('No table or structured data found on this page.'); return; }
         if (res.result && res.result.data) {
           const jsonStr = JSON.stringify(res.result.data, null, 2);
-          navigator.clipboard.writeText(jsonStr).then(() => {
-            showToast(`✔ Scraped ${res.result.count} rows & copied to clipboard!`);
-          });
-          showCodeDrawer(`Scraped Structured Data (${res.result.count} items):`, jsonStr);
+          copyText(jsonStr, `Scraped ${res.result.count} rows and copied them.`);
+          showCodeDrawer(`Scraped data (${res.result.count} items)`, jsonStr);
         } else {
-          showToast('Could not find structured table or card list.');
+          showToast('Could not find a table or card list.');
         }
       });
     });
   });
 
-  // 4. Toggle Layout Debugger
-  document.getElementById('toggleLayoutBtn').addEventListener('click', () => {
+  $('toggleLayoutBtn').addEventListener('click', () => {
     getActiveTab((tab) => {
       chrome.tabs.sendMessage(tab.id, { action: 'TOGGLE_LAYOUT_DEBUG' }, (res) => {
-        if (res && res.result) {
-          showToast('✔ ' + res.result);
-        }
+        if (chrome.runtime.lastError) { showToast('Could not reach the page. Reload it and try again.'); return; }
+        if (res && res.result) showToast(String(res.result));
       });
     });
   });
 
-  // 5. Inspect Element for AI
-  document.getElementById('selectElementBtn').addEventListener('click', () => {
+  $('selectElementBtn').addEventListener('click', () => {
     getActiveTab((tab) => {
       chrome.runtime.sendMessage({ action: 'START_SELECTION', tabId: tab.id }, () => {
+        void chrome.runtime.lastError;
         window.close();
       });
     });
   });
 
-  // Drawer Actions
-  document.getElementById('copyDrawerBtn').addEventListener('click', () => {
-    const text = document.getElementById('drawerText').value;
-    navigator.clipboard.writeText(text).then(() => {
-      showToast('✔ Copied to clipboard!');
-    });
-  });
+  $('copyDrawerBtn').addEventListener('click', () => copyText($('drawerText').value, 'Copied to the clipboard.'));
+  $('closeDrawerBtn').addEventListener('click', closeCodeDrawer);
+  $('codeDrawer').addEventListener('click', (e) => { if (e.target === $('codeDrawer')) closeCodeDrawer(); });
+  document.addEventListener('keydown', trapDrawerFocus);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('codeDrawer').classList.contains('open')) { e.preventDefault(); closeCodeDrawer(); } });
 
-  document.getElementById('closeDrawerBtn').addEventListener('click', () => {
-    document.getElementById('codeDrawer').style.display = 'none';
-  });
-
-  // Utilities
-  document.getElementById('refreshBtn').addEventListener('click', (e) => {
-    e.preventDefault();
+  $('refreshBtn').addEventListener('click', () => {
     updateStats();
-    showToast('Stats refreshed.');
+    refreshState();
+    showToast('Refreshed.');
   });
 
-  document.getElementById('reconnectBtn').addEventListener('click', () => {
-    const btn = document.getElementById('reconnectBtn');
-    btn.textContent = 'Connecting...';
+  $('reconnectBtn').addEventListener('click', () => {
+    const btn = $('reconnectBtn');
+    btn.textContent = 'Connecting…';
     chrome.runtime.sendMessage({ action: 'RECONNECT' }, () => {
-      setTimeout(() => {
-        btn.textContent = 'Connect Again';
-        updateStats();
-      }, 500);
+      void chrome.runtime.lastError;
+      setTimeout(() => { btn.textContent = 'Reconnect'; updateStats(); }, 500);
     });
   });
 
-  document.getElementById('manageExtensionBtn').addEventListener('click', () => {
+  $('manageExtensionBtn').addEventListener('click', () => {
     chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
   });
-
-  // Audit export: saved from the popup page itself, so no downloads permission is needed.
-  const exportAuditBtn = document.getElementById('exportAuditBtn');
-  if (exportAuditBtn) {
-    exportAuditBtn.addEventListener('click', () => {
-      chrome.runtime.sendMessage({ type: 'XDP_EXPORT_AUDIT' }, (res) => {
-        void chrome.runtime.lastError;
-        if (!res || res.error || !res.jsonl) { showToast(res && res.error ? 'Export failed: ' + res.error : 'No audit records yet'); return; }
-        const blob = new Blob([res.jsonl], { type: 'application/x-ndjson' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `xtradevpilot-audit-${new Date().toISOString().slice(0, 10)}.jsonl`;
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-        showToast(`Exported ${res.lastSeq} audit records`);
-      });
-    });
-  }
 });
