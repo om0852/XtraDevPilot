@@ -133,21 +133,17 @@ document.addEventListener('DOMContentLoaded', () => {
       chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (st) => {
         void chrome.runtime.lastError;
         if (!usState) return;
-        if (!has) usState.textContent = 'Enable';
-        else usState.textContent = st && st.userScripts ? 'ON' : 'switch on "Allow user scripts"';
+        if (st && st.userScripts) usState.textContent = 'ON';
+        else usState.textContent = has ? 'Turn on "Allow user scripts"' : 'Enable';
       });
     });
     renderUs();
     if (usBtn) {
       usBtn.addEventListener('click', () => {
-        chrome.permissions.request({ permissions: ['userScripts'] }, (granted) => {
-          void chrome.runtime.lastError;
-          if (granted) {
-            showToast('Now switch on "Allow user scripts" on the extension details page.');
-            chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
-          }
-          renderUs();
-        });
+        // The permission is in the manifest; Chrome still needs the per-extension
+        // "Allow user scripts" switch, which only the user can turn on.
+        showToast('Switch on "Allow user scripts" on the page that opens.');
+        chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
       });
     }
     const dndToggle = document.getElementById('dndToggle');
