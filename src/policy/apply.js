@@ -55,9 +55,10 @@ export function removePolicy({ machine = false, dryRun = false } = {}) {
   const target = targetFor(machine);
   const before = readDoc(target);
   const result = { scope: machine ? 'machine' : 'user', target, dryRun, removed: false, backup: null, warnings: [], diff: diffDocs(before, {}) };
-  if (before === null) return { ...result, warnings: ['nothing to remove'] };
+  if (!fs.existsSync(target)) return { ...result, warnings: ['nothing to remove'] };
   if (machine) assertElevated();
   if (dryRun) return { ...result, removed: true };
+  if (machine) prepareMachineDir(path.dirname(target));
   const r = removeWithBackup(target);
   return { ...result, removed: !!r, backup: r ? r.backup : null };
 }

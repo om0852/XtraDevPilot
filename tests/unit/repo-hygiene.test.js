@@ -60,3 +60,11 @@ test('no outbound hosts in shipped code', () => {
   }
   assert.deepEqual(hits, [], 'Unexpected hosts; if this is documentation, add it to ALLOWED');
 });
+
+test('the README states the real number of MCP tools', () => {
+  const server = fs.readFileSync(path.join(ROOT, 'mcp-server', 'index.js'), 'utf8');
+  const count = [...server.matchAll(/^ {8}name: '([a-z_]+)'/gm)].length;
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  assert.ok(readme.includes(`Master Tools Catalog (${count} MCP Tools)`), `README should say ${count} tools`);
+  assert.ok(readme.includes('## 💳 Pricing'), 'README needs the #pricing section the license error links to');
+});

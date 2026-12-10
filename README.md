@@ -3,12 +3,12 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.10.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.11.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome_Extension-Manifest_V3-34d399.svg)](https://developer.chrome.com/docs/extensions/)
-[![Live Tools Verified](https://img.shields.io/badge/Tools_Verified-40%20Live-brightgreen.svg)](#-master-tools-catalog-40-live-verified-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP_Tools-59-brightgreen.svg)](#-master-tools-catalog-59-mcp-tools)
 [![Local First](https://img.shields.io/badge/Architecture-Local--First_ws%3A%2F%2F127.0.0.1%3A42819-orange.svg)](#%EF%B8%8F-system-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -18,7 +18,7 @@
 
 Traditional headless automation tools (Puppeteer, Selenium, raw Playwright) fail when dealing with modern authentication, Cloudflare bot challenges, CAPTCHAs, SSO sessions, and complex React/Vue state.
 
-**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 33 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
+**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 59 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
 
 ---
 
@@ -68,9 +68,9 @@ flowchart TD
 
 ---
 
-## 🧰 Master Tools Catalog (33 Live-Verified Tools)
+## 🧰 Master Tools Catalog (59 MCP Tools)
 
-All 33 tools have been verified with 100% pass rates against active Chrome sessions:
+The main tools by area (all 59 are listed by your MCP client):
 
 ### 1. 🗂️ Tabs & Window Management
 | Tool Name | Description | Key Arguments |
@@ -207,6 +207,22 @@ xtradevpilot policy show                                          # layers in fo
 xtradevpilot audit tail -n 50                                     # newest records
 xtradevpilot audit verify                                         # exit 3 if any chain was tampered with
 ```
+
+## 💳 Pricing
+
+| | Community | Team | Enterprise |
+|---|---|---|---|
+| Price | free (MIT) | $10 per user / month, or $100 per year | $30 per user / month, or $300 per year (5 seats minimum) |
+| 59 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
+| Admin policy, audit log, confirmations, Stop, Do not disturb | ✓ | ✓ | ✓ |
+| Multi-agent mode (parallel subagents, tab leases) | - | ✓ | ✓ |
+| `audit export` (CSV / JSONL with manifest), `policy apply` | - | ✓ | ✓ |
+| Fleet kit for IT (`deploy/`), security whitepaper, data-handling statement, SBOM | - | - | ✓ |
+| Support | GitHub issues | email | priority email (reply within 2 business days) |
+
+**Buying.** Licenses are sold by *XtraDevPilot by Om Salunke* through Lemon Squeezy, which acts as merchant of record and handles payment, tax and invoices. Checkout links are on the website. Your license file arrives by email within one working day.
+
+**Installing a license.** Run `xtradevpilot license install <file>`, or add `--machine` from an elevated shell to cover every user of a machine. Licenses are verified offline: there is no account and no phone-home.
 
 ## 💻 DevPilot Universal CLI (`xtradevpilot`)
 
@@ -529,7 +545,7 @@ xtradevpilot/
 │   ├── popup.js               # Cockpit action handlers
 │   └── icons/                 # Brand assets
 ├── mcp-server/                # MCP Server Bridge (Node.js)
-│   ├── index.js               # 33 live-verified MCP tool handlers
+│   ├── index.js               # the 59 MCP tool handlers
 │   └── package.json           # Dual bin aliases: xtradevpilot-mcp, xtra-devpilot
 ├── sdk/                       # TypeScript / Node.js Automation SDK
 │   ├── src/                   # Typed client implementation

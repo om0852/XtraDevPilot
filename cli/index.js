@@ -158,9 +158,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (flags.version || flags.v) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-      console.log(pkg.version || '2.10.0');
+      console.log(pkg.version || '2.11.0');
     } catch {
-      console.log('2.10.0');
+      console.log('2.11.0');
     }
     return 0;
   }
@@ -338,6 +338,9 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
   if (command === 'audit' && String(positional[1] || '').toLowerCase() === 'export') {
     const isJsonOut = !!flags.json;
     try {
+      for (const k of ['format', 'from', 'to', 'decision', 'tool', 'out', 'o', 'output']) {
+        if (flags[k] === true) return failNew(isJsonOut, 'BAD_INPUT', `--${k} needs a value`, 2);
+      }
       const lic = requireFeature('audit-export');
       const m = exportAudit({
         format: typeof flags.format === 'string' ? flags.format.toLowerCase() : 'jsonl',
@@ -346,7 +349,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         decision: typeof flags.decision === 'string' ? flags.decision : undefined,
         tool: typeof flags.tool === 'string' ? flags.tool : undefined,
         includeExtension: !!flags['include-extension'],
-        out: typeof flags.out === 'string' ? flags.out : (typeof flags.o === 'string' ? flags.o : undefined),
+        out: [flags.out, flags.o, flags.output].find((v) => typeof v === 'string'),
         resolveOut: writePath,
         licenseId: lic.licenseId
       });
@@ -418,20 +421,13 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
     }
     if (sub === 'install') {
       const file = positional[2];
-      if (!file) {
-        console.error(fmt.error('Usage: xtradevpilot license install <license.json> [--machine]'));
-        return 2;
-      }
+      if (!file) return failNew(isJsonOut, 'BAD_INPUT', 'Usage: xtradevpilot license install <license.json> [--machine]', 2);
       let lic;
       try { lic = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')); } catch (e) {
-        console.error(fmt.error(`Cannot read license: ${e.message}`));
-        return 1;
+        return failNew(isJsonOut, 'ERROR', `Cannot read license: ${e.message}`, 1);
       }
       const st = verifyLicense(lic);
-      if (!st.valid) {
-        console.error(fmt.error(`Not installed: ${st.reason}.`));
-        return 1;
-      }
+      if (!st.valid) return failNew(isJsonOut, 'INVALID_LICENSE', `Not installed: ${st.reason}.`, 1);
       let target = userLicensePath();
       let backup = null;
       if (flags.machine) {

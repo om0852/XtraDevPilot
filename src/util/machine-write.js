@@ -13,6 +13,10 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 const IS_WIN = process.platform === 'win32';
+// Full paths, so a whoami.exe/icacls.exe planted in the current folder is never run (review #4).
+const SYS32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+const WHOAMI = IS_WIN ? path.join(SYS32, 'whoami.exe') : 'whoami';
+const ICACLS = IS_WIN ? path.join(SYS32, 'icacls.exe') : 'icacls';
 
 export class MachineWriteError extends Error {
   constructor(message, code = 'NOT_ELEVATED', exitCode = 6) { super(message); this.code = code; this.exitCode = exitCode; }
@@ -25,7 +29,7 @@ export function testMode() {
 export function isElevated() {
   if (!IS_WIN) return typeof process.getuid === 'function' && process.getuid() === 0;
   try {
-    const out = execFileSync('whoami', ['/groups'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync(WHOAMI, ['/groups'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     return /S-1-16-12288|S-1-16-16384/.test(out); // High / System mandatory level
   } catch (e) { return false; }
 }
@@ -45,18 +49,28 @@ function assertNotLink(p) {
 
 const run = (cmd, args) => execFileSync(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 
+// The parent may be a system link owned by root (macOS: /etc -> /private/etc); any other
+// link in the parent is refused (review #1).
+function assertParentSafe(parent) {
+  let st;
+  try { st = fs.lstatSync(parent); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  if (st.isSymbolicLink() && (IS_WIN || st.uid !== 0)) throw new MachineWriteError(`[UNSAFE_PATH] ${parent} is a link or junction; refusing to write through it.`, 'UNSAFE_PATH', 1);
+}
+
 /** Create the machine folder (if needed) and lock it down before any write. */
 export function prepareMachineDir(dir) {
   assertNotLink(dir);
-  assertNotLink(path.dirname(dir));
+  assertParentSafe(path.dirname(dir));
   fs.mkdirSync(dir, { recursive: true });
   assertNotLink(dir);
   if (testMode()) return;
   if (IS_WIN) {
     // Well-known SIDs: S-1-5-32-544 Administrators, S-1-5-18 SYSTEM, S-1-5-32-545 Users.
-    run('icacls', [dir, '/setowner', '*S-1-5-32-544']);
-    run('icacls', [dir, '/reset']);
-    run('icacls', [dir, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX']);
+    // /T /C: also files already in the folder (a pre-planted policy.json keeps no special rights).
+    run(ICACLS, [dir, '/setowner', '*S-1-5-32-544', '/T', '/C']);
+    run(ICACLS, [dir, '/reset', '/T', '/C']);
+    run(ICACLS, [dir, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX']);
+    for (const f of fs.readdirSync(dir)) { try { fs.chmodSync(path.join(dir, f), 0o666); } catch (e) {} } // clear read-only
   } else {
     fs.chownSync(dir, 0, 0);
     fs.chmodSync(dir, 0o755);

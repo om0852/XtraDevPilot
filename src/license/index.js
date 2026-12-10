@@ -80,7 +80,7 @@ export function verifyLicense(lic, opts = {}) {
   if (Number.isNaN(expires)) return { valid: false, reason: 'license has no valid expiresAt' };
   const graceMs = Math.max(0, Number(body.graceDays) || 0) * DAY_MS;
   const expired = now > expires;
-  const daysLeft = Math.ceil((expires - now) / DAY_MS);
+  const daysLeft = Math.ceil((expires - now) / DAY_MS) || 0;
   if (now > expires + graceMs) {
     return { valid: false, reason: `license expired on ${body.expiresAt}`, licenseId: body.licenseId, org: body.org, tier, expiresAt: body.expiresAt, paidThrough: body.expiresAt, daysLeft, inGrace: false, graceDaysLeft: null };
   }

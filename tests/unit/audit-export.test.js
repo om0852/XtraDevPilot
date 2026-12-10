@@ -89,3 +89,16 @@ test('verify with --from: a tampered first record in range is caught (no shortcu
   assert.equal(v.ok, false);
   assert.match(v.chains[0].brokenAt.reason, /does not link/);
 });
+
+test('verify --from walks back past an empty file before the range', () => {
+  const dir = tmp();
+  const d1 = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const d2 = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const l1 = JSON.stringify({ v: 1, src: 'bridge', ts: `${d1}T10:00:00.000Z`, seq: 1, prev: GENESIS, tool: 'a' });
+  fs.writeFileSync(path.join(dir, `bridge-${d1}.jsonl`), l1 + '\n');
+  fs.writeFileSync(path.join(dir, `bridge-${d2}.jsonl`), '');
+  const l2 = JSON.stringify({ v: 1, src: 'bridge', ts: `${today}T10:00:00.000Z`, seq: 2, prev: sha(l1), tool: 'b' });
+  fs.writeFileSync(path.join(dir, `bridge-${today}.jsonl`), l2 + '\n');
+  assert.equal(createAuditLog({ dir, readOnly: true }).verify({ from: today }).ok, true);
+  assert.throws(() => exportAudit({ dir, from: '2026-02-30' }), (e) => e.exitCode === 2);
+});

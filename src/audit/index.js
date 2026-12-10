@@ -249,8 +249,8 @@ export function createAuditLog(opts = {}) {
         const before = files.filter((n) => from && dayOf(n) < from);
         const inRange = files.filter((n) => (!from || dayOf(n) >= from) && (!to || dayOf(n) <= to));
         let expected = null;
-        if (before.length) {
-          const lines = readLines(path.join(dir, before[before.length - 1]));
+        for (let i = before.length - 1; i >= 0 && expected === null; i--) {
+          const lines = readLines(path.join(dir, before[i]));
           if (lines.length) expected = sha256(lines[lines.length - 1]);
         }
         let first = true;

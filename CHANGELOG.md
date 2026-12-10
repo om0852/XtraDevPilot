@@ -1,8 +1,28 @@
 # Changelog
 
-## Unreleased
+## 2.11.0 (2026-12-10): paid plans, audit export, policy apply, fleet kit
 
-- **Team licenses include multi-agent mode**, like Enterprise. Team and Enterprise now have the same product features; Enterprise adds the fleet kit, compliance documents and priority support.
+Design: `docs/designs/2026-12-10-phase2-paid-features.md`. Nothing that worked without a license in 2.10.0 needs one now.
+
+- **Plans:**
+  - Team ($10 per user per month, or $100 per year) and Enterprise ($30, or $300 per year, 5 seats minimum), sold through Lemon Squeezy;
+  - Team includes multi-agent mode;
+  - a pricing table in the README (`#pricing`) and a pricing section on the website.
+- **`xtradevpilot audit export`** (Team/Enterprise):
+  - CSV or JSONL for a date range, filterable by decision and tool, optionally with the extension chains;
+  - JSONL keeps the original lines; the CSV is safe to open in a spreadsheet (formula guard);
+  - a `.manifest.json` with the sha256 and the verification of every chain covered;
+  - never overwrites a file.
+- **`xtradevpilot policy apply <file> [--machine] [--dry-run]`, or `--remove`** (Team/Enterprise):
+  - validates, backs up, writes atomically and shows a key-level diff;
+  - machine scope needs a real elevated shell, and locks the folder before writing (owner Administrators, ACL reset; links refused).
+- **`xtradevpilot license install <file> --machine`;** `license status` shows the paid-through date, days left and grace days, and warns 14 days ahead.
+- **Fix:** `audit verify --from` now checks that the first record in the range links to the record before it. It used to trust it.
+- **Fleet kit (`deploy/`):**
+  - an admin guide, Intune, Jamf and Google Admin guides, and a per-user Windows install script;
+  - `scripts/fill-deploy-kit.mjs` turns one policy into the Windows `.reg`, the macOS `.mobileconfig` and the Linux policy JSON, checked against the managed schema.
+- **Compliance:** `docs/security/whitepaper.md` and `docs/security/data-handling.md`. Releases get CycloneDX SBOMs and the extension zip from `release.yml`.
+- **Owner tooling:** `scripts/issue-license.mjs` gains `--paid-through`, `--renew`, `--order`, `--subscription`, `--email` (prints a ready-to-send email), a kept copy of every license, and `ledger.csv`. `scripts/license-ledger.mjs --due 14` lists licenses due for renewal.
 
 ## 2.10.0 (2026-12-10): admin policy, audit log and confirmations (Enterprise Phase 1, free in every edition)
 

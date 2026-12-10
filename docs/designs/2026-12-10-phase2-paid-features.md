@@ -398,3 +398,31 @@ Steps 1–2 come first. After that, 3–4, 6, 7, 8–9 and 11 touch different fi
 | Antagonistic | Antigravity | 4 blockers (machine-folder ACL, audit verify bypass, CLI flags, manual sales flow) and 10 major/minor findings | All accepted; changes in the 6.8 table (B1–m14) |
 | Readiness 1 | Antigravity | NO-GO: 9 interface gaps (verify defaults, renewal script and files, owner values, JSON contracts, test key, machine-write test mode, fleet-kit values, CLI error envelope, SBOM names) | Accepted: all settled in 6.9 |
 | Readiness 2 | Antigravity | **GO**: no blocking or misleading items | - |
+
+## 11. Implementation log (2026-12-10)
+
+Built as designed, as 2.11.0 on branch `claude/vibrant-carson-aa4aec`. No protocol or extension changes beyond the version.
+
+**Deviations, each found while building:**
+- `fill-deploy-kit.mjs` writes `windows-gpo.reg` and `macos-xtradevpilot.mobileconfig` into the output kit only; they are not committed under `deploy/chrome/`, because they are generated (6.8 M9).
+- The fleet-kit generator lives in the GitHub repository, not the npm package. The admin guide says to clone the tag.
+- `--renew` refuses a malformed license id with exit 2, and an unknown well-formed id with exit 1.
+
+**Code review** (Antigravity): 15 findings, all fixed.
+- macOS `/etc` is a system link, so the parent folder may be a root-owned link.
+- The `.mobileconfig` uses `com.apple.ManagedClient.preferences` with `Forced` / `mcx_preference_settings`.
+- `release.yml`: the SDK SBOM step pointed at the wrong folder.
+- `whoami` and `icacls` run from System32 by full path.
+- `icacls /T /C`, read-only attributes cleared, and `--remove --machine` secures the folder too.
+- `verify --from` walks back past empty files.
+- Same-day renewals are ordered numerically.
+- `install.ps1` no longer stops on npm warnings.
+- The `license install --json` errors use the envelope.
+- `audit export` accepts `--output` and refuses flags given without a value.
+- Real calendar dates only (`2026-02-30` is refused).
+- `update.xml` values are XML-escaped.
+- `issue-license` checks `--out` before writing anything and cleans up on failure.
+- `removePolicy` checks that the file exists.
+- `daysLeft` is never `-0`.
+
+**Tests:** unit 149 (new: `audit-export`, `policy-apply`, `cli-phase2`, `license-scripts`, `deploy-kit`, plus additions to the license, audit and repo-hygiene tests); wire 109.

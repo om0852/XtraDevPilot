@@ -55,7 +55,7 @@ export function exportAudit(opts = {}) {
   const to = opts.to || isoDay(Date.now());
   const from = opts.from || isoDay(Date.now() - 30 * 86400000);
   for (const [name, v] of [['--from', from], ['--to', to]]) {
-    if (!DATE_RE.test(v) || Number.isNaN(Date.parse(v))) throw new ExportError(`${name} must be YYYY-MM-DD`, 2);
+    if (!DATE_RE.test(v) || Number.isNaN(Date.parse(v)) || new Date(`${v}T00:00:00.000Z`).toISOString().slice(0, 10) !== v) throw new ExportError(`${name} must be a real date, YYYY-MM-DD`, 2);
   }
   if (from > to) throw new ExportError('--from is later than --to', 2);
   if (opts.decision && !['allow', 'deny'].includes(opts.decision)) throw new ExportError('--decision must be allow or deny', 2);

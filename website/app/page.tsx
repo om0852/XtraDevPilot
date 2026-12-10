@@ -3,6 +3,7 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import Link from "next/link";
 import CyberBackground from "./components/CyberBackground";
+import Pricing from "./components/Pricing";
 
 interface ToolItem {
   name: string;
@@ -462,7 +463,7 @@ export default function LandingPage() {
                 Xtra DevPilot
               </span>
               <span className="text-[10px] uppercase font-label-mono px-2 py-0.5 bg-[#cfbcff]/15 text-[#cfbcff] rounded-full border border-[#cfbcff]/30 font-semibold tracking-wider">
-                v2.0
+                v2.11
               </span>
             </div>
           </Link>
@@ -529,7 +530,7 @@ export default function LandingPage() {
                       </div>
                       <div>
                         <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          40 Browser Tools
+                          59 Browser Tools
                           <span className="text-[9px] font-label-mono px-1.5 py-0.2 rounded bg-[#cfbcff]/20 text-[#cfbcff] font-semibold">Atomic</span>
                         </div>
                         <div className="text-[11px] text-[#cbc4d2] leading-tight mt-0.5">
@@ -622,7 +623,7 @@ export default function LandingPage() {
             className="inline-flex items-center gap-2 px-4 py-1.5 glass-pill rounded-full text-xs font-label-mono text-[#cbc4d2] border border-[#cfbcff]/20 shadow-[0_0_20px_rgba(207,188,255,0.15)] cursor-pointer"
           >
             <span className="text-[#cfbcff] font-semibold tracking-wide">
-              RELEASE v2.0 • REVERSE ENGINEERING SUITE
+              RELEASE v2.11 • REVERSE ENGINEERING SUITE
             </span>
             <span className="material-symbols-outlined text-xs text-white/60">arrow_forward</span>
           </a>
@@ -1091,7 +1092,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* 6. Interactive 40 MCP Tools Section */}
+      {/* 6. Interactive 59 MCP Tools Section */}
       <section className="py-20 px-4 sm:px-8 max-w-7xl mx-auto border-t border-white/10" id="tools">
         <div className="flex flex-col md:flex-row md:items-end justify-between mb-10 gap-6">
           <div>
@@ -1099,7 +1100,7 @@ export default function LandingPage() {
               TOOL MATRIX
             </div>
             <h2 className="text-3xl sm:text-4xl font-extrabold text-white">
-              40 Granular Browser Bridge Tools
+              59 Granular Browser Bridge Tools
             </h2>
             <p className="text-xs sm:text-sm text-[#cbc4d2] mt-2 max-w-xl">
               Every capability is exposed as an atomic MCP Tool. Agentic LLMs invoke commands via JSON-RPC over local WebSocket with deterministic typings.
@@ -1116,7 +1117,7 @@ export default function LandingPage() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search 40 MCP tools..."
+                placeholder="Search 59 MCP tools..."
                 className="w-full bg-black/40 border border-white/10 rounded-xl pl-9 pr-4 py-2 text-xs font-label-mono text-white placeholder-white/40 focus:outline-none focus:border-[#cfbcff] transition-colors"
               />
             </div>
@@ -1425,6 +1426,8 @@ export default function LandingPage() {
       </section>
 
       {/* 9. Minimal Footer */}
+      <Pricing />
+
       <footer className="mt-auto border-t border-white/10 bg-[#09080e]/95 backdrop-blur-2xl py-12 px-4 sm:px-8">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-6">
           <div className="flex items-center gap-3">
@@ -1436,7 +1439,7 @@ export default function LandingPage() {
               />
             </div>
             <span className="text-white font-bold tracking-tight">Xtra DevPilot</span>
-            <span className="text-xs text-white/40">&copy; 2026 Xtra Engine Inc.</span>
+            <span className="text-xs text-white/40">&copy; 2026 XtraDevPilot by Om Salunke</span>
           </div>
 
           <div className="flex items-center gap-6 text-xs font-label-mono text-white/70">
