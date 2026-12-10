@@ -306,7 +306,8 @@
       if (layer.domains.allow && !named(layer.domains.allow)) return `${src}:domains.allow`;
       return null;
     }
-    const host = u.hostname.toLowerCase();
+    // "bank.com." is bank.com to Chrome (review #2).
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
     const blocked = layer.domains.block.find((p) => hostMatches(p, host, cookie));
     if (blocked) return `${src}:domains.block:${blocked.text}`;
     if (layer.domains.allow && !layer.domains.allow.some((p) => hostMatches(p, host, cookie))) return `${src}:domains.allow`;
@@ -369,7 +370,7 @@
         if (r) return Object.assign(base, { allow: false, code: 'POLICY_DENIED', rule: r });
       }
       for (const dmn of request.cookieDomains || []) {
-        const r = urlRule(layer, `https://${String(dmn).replace(/^\./, '')}/`, true);
+        const r = urlRule(layer, `https://${String(dmn).replace(/^\./, '').replace(/\.+$/, '')}/`, true);
         if (r) return Object.assign(base, { allow: false, code: 'POLICY_DENIED', rule: r });
       }
     }

@@ -435,9 +435,11 @@ try {
 } catch (e) {}
 
 function policyUrlAllowed(url, opts) {
-  if (!PolicyCore || !policyActive() || !url) return true;
+  if (!PolicyCore || !policyActive()) return true;
+  if (!url) return false; // unknown origin under a policy: fail closed (review #7)
   return PolicyCore.urlAllowed(policyLayers, url, opts);
 }
+const tabAllowed = (t) => policyUrlAllowed(t.url || t.pendingUrl || 'about:blank') && (!t.pendingUrl || policyUrlAllowed(t.pendingUrl));
 
 // Actions checked against their target only, never the current tab's URL (14.10 R10).
 const POLICY_URL_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'LIST_TABS', 'CLOSE_TAB', 'MANAGE_COOKIES', 'SET_VIEWPORT_SIZE',
@@ -445,12 +447,19 @@ const POLICY_URL_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'LIST_TABS', 'CLOSE_T
 
 // Throws [POLICY_UNAVAILABLE] / [POLICY_DENIED] / [UNKNOWN_ACTION]; returns the decision.
 async function enforcePolicy(action, payload) {
-  if (!PolicyCore) return null;
+  if (!PolicyCore) {
+    // The engine failed to load: fail closed if any policy may apply (review #10).
+    if (nodeLayerDocs.length || chrome.storage.managed) {
+      const managedRaw = await new Promise((r) => { try { chrome.storage.managed.get(null, (d) => r(chrome.runtime.lastError ? { error: true } : d || {})); } catch (e) { r({}); } });
+      if (nodeLayerDocs.length || Object.keys(managedRaw || {}).length) throw new Error('[POLICY_UNAVAILABLE] The policy engine failed to load; reload the extension.');
+    }
+    return null;
+  }
   const tool = PolicyCore.ACTION_TOOL[action];
+  if (!managedState.ok && !(tool && PolicyCore.TOOL_CATEGORY[tool] === 'meta')) throw new Error(`[POLICY_UNAVAILABLE] Managed policy could not be read (${managedState.error}).`);
   if (tool === PolicyCore.INTERNAL) return null; // the bridge refuses these from clients
   const cat = tool ? PolicyCore.TOOL_CATEGORY[tool] : null;
   if (cat === 'meta') return null;
-  if (!managedState.ok) throw new Error(`[POLICY_UNAVAILABLE] Managed policy could not be read (${managedState.error}).`);
   if (!tool) {
     if (policyActive()) throw new Error(`[UNKNOWN_ACTION] Unknown action ${action}.`);
     return null;
@@ -458,21 +467,25 @@ async function enforcePolicy(action, payload) {
   if (!policyActive()) return null;
   const urls = [];
   let cookieDomains;
+  let tab = null;
   if (action === 'OPEN_TAB' || action === 'NAVIGATE') {
     if (payload.url) urls.push(String(payload.url));
   } else if (action === 'MANAGE_COOKIES') {
     if (payload.url) urls.push(String(payload.url));
     if (payload.domain) cookieDomains = [String(payload.domain)];
   } else if (!POLICY_URL_EXEMPT.has(action)) {
-    let tab = null;
     try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) {}
     if (tab) {
       urls.push(tab.url || tab.pendingUrl || 'about:blank');
       if (tab.pendingUrl && tab.pendingUrl !== tab.url) urls.push(tab.pendingUrl);
     }
   }
+  const own = chrome.runtime.getURL('');
+  if (urls.some((u) => String(u).startsWith(own))) throw new Error(`[POLICY_DENIED] extension pages are off limits to agents: ${tool}`);
   const d = PolicyCore.decide(policyLayers, { tool, args: payload, urls, cookieDomains });
   if (!d.allow) throw new Error(`[${d.code}] ${d.rule}: ${tool}`);
+  // Pin the checked tab, so the command can't land on another tab after a wait (review #6).
+  if (tab && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = tab.id;
   if (action === 'CLOSE_TAB' && payload.force) { // closing someone else's tab needs input rights (14.8 M6)
     const f = PolicyCore.decide(policyLayers, { tool: 'click_element' });
     if (!f.allow) throw new Error(`[${f.code}] ${f.rule}: close_tab force`);
@@ -767,7 +780,10 @@ function connectWebSocket() {
         const leasedTab = await checkLease(action, payload);
         await checkUserActive(action, payload);
         if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
-        await confirmIfNeeded(decision, action, payload);
+        if (decision && decision.confirm) {
+          await confirmIfNeeded(decision, action, payload);
+          await enforcePolicy(action, payload); // the tab may have navigated while the user decided
+        }
         let result = await handleAction(action, payload);
         const tabUrl = await commandTabUrl(action, payload, result);
         socket.send(JSON.stringify({ id, result, ...(tabUrl ? { meta: { tabUrl } } : {}) }));
@@ -946,8 +962,8 @@ async function handleAction(action, payload = {}) {
             const lease = activeLease(t.id);
             return {
               id: t.id,
-              title: policyUrlAllowed(t.url || t.pendingUrl) ? t.title : '[blocked by policy]',
-              url: policyUrlAllowed(t.url || t.pendingUrl) ? t.url : '[blocked by policy]',
+              title: tabAllowed(t) ? t.title : '[blocked by policy]',
+              url: tabAllowed(t) ? t.url : '[blocked by policy]',
               active: t.active,
               working: t.id === mySticky,
               status: t.status,
@@ -3093,10 +3109,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (response && response.result) {
         const tabId = message.tabId;
         if (!consoleLogsByTab[tabId]) consoleLogsByTab[tabId] = [];
+        let origin = null;
+        try { origin = new URL(sender && sender.tab ? sender.tab.url : '').origin; } catch (e) {}
         consoleLogsByTab[tabId].push({
           level: 'info',
           text: `[DevPilot UI Selection]: \n${response.result}`,
-          timestamp: Date.now()
+          timestamp: Date.now(),
+          origin
         });
         if (consoleLogsByTab[tabId].length > 200) consoleLogsByTab[tabId].shift();
       }
@@ -3109,10 +3128,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = message.tabId || (sender.tab ? sender.tab.id : null);
     if (tabId) {
       if (!consoleLogsByTab[tabId]) consoleLogsByTab[tabId] = [];
+      let origin = null;
+      try { origin = new URL(sender && sender.tab ? sender.tab.url : '').origin; } catch (e) {}
       consoleLogsByTab[tabId].push({
         level: 'info',
         text: `[DevPilot UI Selection]: \n${message.html}`,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        origin
       });
       if (consoleLogsByTab[tabId].length > 200) consoleLogsByTab[tabId].shift();
     }

@@ -104,7 +104,8 @@ export function policyHashFor(managedKey) {
 
 /** True when any layer other than the built-in default exists (14.7 (4)). */
 export function hasPolicy() {
-  return loadNodePolicy().docs.length > 0 || managed.size > 0;
+  const node = loadNodePolicy();
+  return node.docs.length > 0 || node.errors.length > 0 || managed.size > 0;
 }
 
 // --------------------------------------------------------------- decisions
@@ -126,7 +127,8 @@ export function decideTool({ tool, args, managedKey, urls }) {
  * Returns the absolute path; throws PathPolicyError ([POLICY_DENIED] ...).
  */
 export function checkPath(p, mode, { managedKey, base } = {}) {
-  const { layers } = layersFor(managedKey);
+  const { layers, errors } = layersFor(managedKey);
+  if (errors.length) throw new PathPolicyError(`policy invalid, file access blocked until it is fixed: ${errors[0].error.replace(/^\[POLICY_INVALID\]\s*/, '')}`);
   const per = core.rootsPerLayer(layers, mode);
   let abs = resolveWithin(undefined, p, { mode, base });
   for (const { source, roots } of per) {
@@ -147,8 +149,16 @@ export function effectiveFor(managedKey) { return core.effective(layersFor(manag
 export function confirmActions(managedKey) {
   const cats = new Set(core.confirmCategoriesOf(layersFor(managedKey).layers));
   if (!cats.size) return [];
+  // Composites may prompt for any category their steps can use (review #12).
+  const POSSIBLE_SUBTOOLS = {
+    batch_execute: ['click_element', 'type_text', 'scroll_page', 'wait_for_element'],
+    batch_fill_form: ['type_text', 'click_element'],
+    trace_action_network: ['click_element', 'type_text', 'get_network_logs'],
+    export_rea_evidence: ['get_tab_info', 'export_har', 'get_clean_dom_snapshot', 'get_storage', 'manage_storage_and_cookies']
+  };
+  const needs = (tool) => cats.has(core.TOOL_CATEGORY[tool]) || (cats.has('file_write') && core.writesFile(tool));
   return Object.entries(core.ACTION_TOOL)
-    .filter(([, tool]) => cats.has(core.TOOL_CATEGORY[tool]) || (cats.has('file_write') && core.writesFile(tool)))
+    .filter(([, tool]) => needs(tool) || (POSSIBLE_SUBTOOLS[tool] || []).some(needs))
     .map(([action]) => action);
 }
 

@@ -97,11 +97,14 @@ export function createAuditLog(opts = {}) {
   if (!readOnly) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const bridge = listFiles(dir).bridge.filter(mine);
-    if (bridge.length) {
-      const { line, truncated } = lastLineRepairing(path.join(dir, bridge[bridge.length - 1]));
-      if (line) { const r = JSON.parse(line); seq = r.seq || 0; prev = sha256(line); }
-      if (truncated) writeRecord({ event: 'audit_recovered', truncatedBytes: truncated });
+    let truncatedTotal = 0;
+    // The newest file may be empty or only hold a torn line: walk back to the last record (review #11).
+    for (let i = bridge.length - 1; i >= 0; i--) {
+      const { line, truncated } = lastLineRepairing(path.join(dir, bridge[i]));
+      truncatedTotal += truncated;
+      if (line) { const r = JSON.parse(line); seq = r.seq || 0; prev = sha256(line); break; }
     }
+    if (truncatedTotal) writeRecord({ event: 'audit_recovered', truncatedBytes: truncatedTotal });
     applyRetention();
   }
 
@@ -145,10 +148,11 @@ export function createAuditLog(opts = {}) {
     if (doomed.length) {
       const newest = doomed[doomed.length - 1];
       const lines = readLines(path.join(dir, newest));
-      if (lines.length) {
-        const last = JSON.parse(lines[lines.length - 1]);
+      for (let j = lines.length - 1; j >= 0; j--) {
+        let last; try { last = JSON.parse(lines[j]); } catch (e) { continue; }
         lastRetentionDay = day(now); // avoid recursion from writeRecord
-        writeRecord({ event: 'audit_anchor', file: newest, lastSeq: last.seq, lastHash: sha256(lines[lines.length - 1]) });
+        writeRecord({ event: 'audit_anchor', file: newest, lastSeq: last.seq, lastHash: sha256(lines[j]) });
+        break;
       }
       for (const n of doomed) {
         if (fdFile === path.join(dir, n)) { try { fs.closeSync(fd); } catch (e) {} fd = null; fdFile = null; }
@@ -160,9 +164,10 @@ export function createAuditLog(opts = {}) {
       if (!old.length) continue;
       const newest = old[old.length - 1];
       const lines = readLines(path.join(dir, newest));
-      if (lines.length) {
-        const last = JSON.parse(lines[lines.length - 1]);
-        writeRecord({ event: 'ext_anchor', installSessionId: id, file: newest, lastSeq: last.seq, lastHash: sha256(lines[lines.length - 1]) });
+      for (let j = lines.length - 1; j >= 0; j--) {
+        let last; try { last = JSON.parse(lines[j]); } catch (e) { continue; }
+        writeRecord({ event: 'ext_anchor', installSessionId: id, file: newest, lastSeq: last.seq, lastHash: sha256(lines[j]) });
+        break;
       }
       for (const n of old) { try { fs.unlinkSync(path.join(dir, n)); } catch (e) {} }
     }

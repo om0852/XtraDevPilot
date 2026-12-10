@@ -24,7 +24,8 @@ export function buildReaEvidenceBundle(options = {}) {
     cookies = [],
     endpoints = [],
     reconstruction = null,
-    redaction = 'mask'
+    redaction = 'mask',
+    headerPatterns = []
   } = options;
   // The CLI passes the full HAR ({log:{entries}}), the extension may return {entries}.
   const entries = harEntries(harLog);
@@ -82,7 +83,7 @@ export function buildReaEvidenceBundle(options = {}) {
     raw_result: {
       // Session cookies and auth headers are masked by default: this file is often
       // shared, and the values would let anyone take over the signed-in session.
-      har: redactHarHeaders(harLog, redaction),
+      har: redactHarHeaders(harLog, redaction, headerPatterns),
       cookies: redactCookies(cookies, redaction),
       domSample: domSnapshot ? domSnapshot.slice(0, 5000) : ''
     },

@@ -189,3 +189,12 @@ test('a policy check stays under 2 ms at p95', () => {
   times.sort((a, b) => a - b);
   assert.ok(times[Math.floor(times.length * 0.95)] < 2, `p95 ${times[Math.floor(times.length * 0.95)]} ms`);
 });
+
+test('review fixes: a trailing dot does not escape host rules; secrets never reach audit args', () => {
+  const L = layers({ schemaVersion: 1, domains: { block: ['bank.example', '*.bank.example'] } });
+  assert.equal(verdict(L, { tool: 'navigate', urls: ['https://bank.example./login'] }), 'user:domains.block:bank.example');
+  assert.equal(verdict(L, { tool: 'navigate', urls: ['https://www.bank.example../'] }), 'user:domains.block:*.bank.example');
+  const R = require('../../extension/redact-core.js');
+  const out = R.redactArgs('get_tab_info', { token: 'abc123secret', password: 'p', tabId: 4 });
+  assert.equal(out.token, '[redacted]'); assert.equal(out.password, '[redacted]'); assert.equal(out.tabId, 4);
+});

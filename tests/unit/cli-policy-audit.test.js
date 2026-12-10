@@ -49,3 +49,8 @@ test('audit verify and tail: 4 with no files, 0 when intact, 3 when tampered', (
   fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('click_element', 'type_text'));
   assert.equal(cli(['audit', 'verify'], h).status, 3);
 });
+
+test('audit security|a11y still go to the page audits, not the audit log', () => {
+  const r = cli(['audit', 'security', '--json'], home());
+  assert.doesNotMatch(r.stdout + r.stderr, /Usage: xtradevpilot audit tail/);
+});

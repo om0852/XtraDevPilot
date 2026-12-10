@@ -292,8 +292,8 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
     return 2;
   }
 
-  if (command === 'audit') {
-    const sub = (positional[1] || 'tail').toLowerCase();
+  if (command === 'audit' && ['tail', 'verify'].includes(String(positional[1] || '').toLowerCase())) {
+    const sub = String(positional[1]).toLowerCase();
     const isJsonOut = !!flags.json;
     const dir = auditDir();
     const log = createAuditLog({ dir, readOnly: true });
@@ -522,6 +522,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         const selector = flags.selector || flags.s;
         const clean = Boolean(flags.clean || flags.c);
         const outputPath = flags.output || flags.o;
+        const resolvedOut = outputPath ? writePath(outputPath) : null; // refuse before reading the page
 
         let res;
         if (clean || selector) {
@@ -531,7 +532,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         }
 
         if (outputPath) {
-          const resolvedPath = writePath(outputPath);
+          const resolvedPath = resolvedOut;
           const dir = path.dirname(resolvedPath);
           if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(resolvedPath, res, 'utf8');
@@ -1128,9 +1129,9 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         const harLog = await client.call('EXPORT_HAR', { tabId });
         const domSnapshot = await client.call('GET_CLEAN_DOM', { tabId });
         let storage = {};
-        try { storage = await client.call('GET_STORAGE', { tabId }); } catch (e) {}
+        try { storage = await client.call('GET_STORAGE', { tabId }); } catch (e) { if (/^\[(POLICY|CONFIRMATION|AUTOMATION)_/.test(e.message)) throw e; }
         let cookies = [];
-        try { cookies = await client.call('MANAGE_COOKIES', { operation: 'get_all', tabId }); } catch (e) {}
+        try { cookies = await client.call('MANAGE_COOKIES', { operation: 'get_all', tabId }); } catch (e) { if (/^\[(POLICY|CONFIRMATION|AUTOMATION)_/.test(e.message)) throw e; }
 
         const evidence = buildReaEvidenceBundle({
           tabInfo,

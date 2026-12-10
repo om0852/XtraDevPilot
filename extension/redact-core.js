@@ -46,6 +46,7 @@
     for (const [k, v] of Object.entries(args)) {
       if (v === undefined) continue;
       if (k.startsWith('_')) continue; // wire-internal fields (_agent, _client, _srcPaths)
+      if (/^(token|password|passwd|secret|apiKey|api_key|authorization|auth)$/i.test(k)) { out[k] = '[redacted]'; continue; }
       if (BLOB.has(k)) { out[k] = lenOnly(v); continue; }
       if (k === 'files' && Array.isArray(v)) {
         out[k] = v.map((f) => (f && typeof f === 'object' ? { name: f.name, type: f.type || f.mimeType, base64: f.base64 != null ? lenOnly(f.base64) : undefined } : f));

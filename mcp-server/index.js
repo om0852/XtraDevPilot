@@ -286,18 +286,24 @@ async function startWebSocketServer(retryCount = 0) {
           }
 
           if (data.role === 'extension') {
-            const claimedId = data.meta && data.meta.extensionId;
+            const reportedId = data.meta && data.meta.extensionId ? String(data.meta.extensionId) : null;
+            // The id Chrome put in the Origin header cannot be forged by a page or another
+            // extension; a reported id must agree with it (review 2026-12-10 #1).
+            const originMatch = /^chrome-extension:\/\/([a-p]{32})$/.exec(req.headers.origin || '');
+            const originId = originMatch ? originMatch[1] : null;
+            const claimedId = originId || reportedId;
+            const idMismatch = !!(originId && reportedId && originId !== reportedId);
             const nodePol = policy.loadNodePolicy();
             const pinned = nodePol.layers.some((l) => Array.isArray(l.bridge.extensionIdPin) && l.bridge.extensionIdPin.length);
             const pinOk = !pinned || (claimedId && policy.core.pinAllows(nodePol.layers, String(claimedId)));
-            if (!(extensionOrigin || tokenAuthed) || (claimedId && !extensionIdAllowed(String(claimedId))) || !pinOk) {
+            if (!(extensionOrigin || tokenAuthed) || idMismatch || (claimedId && !extensionIdAllowed(String(claimedId))) || !pinOk) {
               console.error('[DevPilot Bridge] Rejected unauthenticated or unpinned browser registration.');
               ws.close(4401, 'unauthorized');
               return;
             }
             const sessionId = data.sessionId;
             // session.allowMultiBrowser:false - one browser only; the same browser may reconnect.
-            if (!policy.core.sessionSettings(nodePol.layers).allowMultiBrowser
+            if (!policy.core.sessionSettings(policy.layersFor(undefined).layers).allowMultiBrowser
                 && [...browserSessions.values()].some((b) => b.ws !== ws && b.ws.readyState === 1 && b.sessionId !== sessionId)) {
               try { ws.send(JSON.stringify({ type: 'HELLO_REJECTED', code: 'POLICY_DENIED', reason: 'session.allowMultiBrowser is false and another browser is connected' })); } catch (e) {}
               ws.close(4403, 'policy');
@@ -324,6 +330,7 @@ async function startWebSocketServer(retryCount = 0) {
               try { existing.ws.close(); } catch (e) {}
             }
 
+            ws.verifiedExtensionId = claimedId || null;
             browserSessions.set(ws.browserId, {
               id: ws.browserId,
               sessionId,
@@ -355,9 +362,14 @@ async function startWebSocketServer(retryCount = 0) {
             return;
           }
           
-          if (data.type === 'AUDIT' && tokenAuthed && !isExtensionSocket && data.event && typeof data.event === 'object') {
+          if (data.type === 'AUDIT' && tokenAuthed && !isExtensionSocket && ws.clientName === 'xtradevpilot-mcp(client-mode)' && data.event && typeof data.event === 'object') {
             const log = ensureAudit();
-            if (log) { try { log.append({ ...data.event, relayedBy: ws.clientName || 'client' }); } catch (e) {} }
+            const ev = data.event;
+            // Chain-maintenance records are the bridge's own; a client can't write them (review #5).
+            if (log && !(typeof ev.event === 'string' && AUDIT_RESERVED_EVENTS.has(ev.event))) {
+              const { ts, policyHash, seq, prev, v, src, host, osUser, ...rest } = ev;
+              try { log.append({ ...rest, relayedBy: ws.clientName, clientTs: typeof ts === 'string' ? ts.slice(0, 40) : undefined, policyHash: policy.policyHashFor(undefined) }); } catch (e) {}
+            }
             return;
           }
 
@@ -451,6 +463,8 @@ async function startWebSocketServer(retryCount = 0) {
                 // bogus subAction and leaked the pairing token to the extension).
                 const payload = {};
                 for (const [k, v] of Object.entries(data)) if (!RELAY_STRIP.has(k)) payload[k] = v;
+                // A client-mode server confirmed its composite call with the user already (review #9).
+                if (ws.clientName === 'xtradevpilot-mcp(client-mode)' && Array.isArray(data._confirmedCategories)) payload._confirmedCategories = data._confirmedCategories.map(String).slice(0, 10);
                 if (multiAgentEnabled()) payload._agent = wsAgent;
                 result = await callContext.run(relayCtx, () => askExtension(data.action, payload));
               }
@@ -468,7 +482,7 @@ async function startWebSocketServer(retryCount = 0) {
                 : { via: 'ws', name: ws.clientName || 'unknown' };
               auditCall({ client: relayedClient, relayedBy: fromClientMode ? ws.clientName : undefined, browserId: data.browserId ?? currentBrowserId ?? null,
                 agent: typeof data._agent === 'string' ? data._agent : null, tool: tool === policy.core.INTERNAL ? null : tool, action: data.action,
-                args: data, decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
+                args: Object.fromEntries(Object.entries(data).filter(([k]) => !RELAY_STRIP.has(k))), decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
                 durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId) });
             }
             return;
@@ -618,6 +632,18 @@ function managedKeyFor(browserId) {
   return s && s.sessionId ? s.sessionId : undefined;
 }
 
+// Disk exports: the caller's level, but never below the policy's (or 'mask' by default, 6.2).
+const LEVEL_RANK = { off: 0, mask: 1, drop: 2 };
+function exportRedaction(requested) {
+  const layers = policy.layersFor(undefined).layers;
+  let best = requested || 'mask';
+  for (const kind of ['authHeaders', 'cookies']) {
+    const lv = policy.core.redactionLevel(layers, kind, { explicitOnly: true });
+    if (LEVEL_RANK[lv] > LEVEL_RANK[best]) best = lv;
+  }
+  return best;
+}
+
 function policyError(d, tool) {
   return new Error(`[${d.code || 'POLICY_DENIED'}] ${d.rule || 'blocked by policy'}: ${tool}`);
 }
@@ -688,6 +714,7 @@ const webhookForwarders = new Map(); // url -> forwarder
 // Tools whose confirmation the bridge asks for up front (they write files themselves or
 // run several browser commands), instead of the extension prompting per command (14.8 B4).
 const BRIDGE_CONFIRMED_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'export_rea_evidence']);
+const AUDIT_RESERVED_EVENTS = new Set(['audit_anchor', 'ext_anchor', 'audit_gap', 'audit_recovered', 'audit_dropped', 'ext_session']);
 const NODE_ONLY_TOOLS = new Set(['reconstruct_source_tree', 'extract_api_endpoints', 'license_status', 'get_policy', 'get_bridge_status']);
 
 function currentAuditSettings() { return policy.core.auditSettings(policy.layersFor(undefined).layers); }
@@ -766,7 +793,14 @@ function broadcastPolicy(force = false) {
   lastPolicyHash = hash;
   const nodeMsg = JSON.stringify({ type: 'POLICY_NODE_LAYERS', nodeLayers: policy.layerDocs({ includeManaged: false }), auditEnabled: currentAuditSettings().enabled });
   const clientMsg = JSON.stringify({ type: 'POLICY_LAYERS', layers: policy.layerDocs(), confirmActions: policy.confirmActions() });
-  for (const s of browserSessions.values()) if (s.ws.readyState === 1) { try { s.ws.send(nodeMsg); } catch (e) {} }
+  const pinLayers = node.layers;
+  for (const s of browserSessions.values()) {
+    if (s.ws.readyState !== 1) continue;
+    const id = s.ws.verifiedExtensionId;
+    const pinnedNow = pinLayers.some((l) => Array.isArray(l.bridge.extensionIdPin) && l.bridge.extensionIdPin.length);
+    if (pinnedNow && (!id || !policy.core.pinAllows(pinLayers, id))) { try { s.ws.close(4401, 'unauthorized'); } catch (e) {} continue; }
+    try { s.ws.send(nodeMsg); } catch (e) {}
+  }
   for (const c of wss.clients) {
     if (c.readyState === 1 && c.clientName === 'xtradevpilot-mcp(client-mode)') { try { c.send(clientMsg); } catch (e) {} }
   }
@@ -825,6 +859,8 @@ function confirmActionSet() {
 
 function sendViaClientMode(action, payload, timeoutMs) {
   const id = messageIdCounter++;
+  const store = callContext.getStore();
+  if (store && action !== 'CONFIRM_REQUEST') store.relayed = true;
   if (!clientModeSocket || clientModeSocket.readyState !== WebSocket.OPEN) {
     return Promise.reject(new Error('[BRIDGE_DISCONNECTED] Not connected to the primary bridge; retrying shortly.'));
   }
@@ -1714,7 +1750,7 @@ async function handleToolCall(request) {
     return await handleToolCallInner(request, __t0, __audit);
   } finally {
     const name = request.params.name;
-    const relayedToPrimary = !!clientModeSocket && !NODE_ONLY_TOOLS.has(name) && __audit.decision === 'allow';
+    const relayedToPrimary = !!clientModeSocket && !!__ctx.relayed && !NODE_ONLY_TOOLS.has(name) && name !== 'export_rea_evidence' && __audit.decision === 'allow';
     // In client mode the primary audits the relayed browser commands; this server only
     // reports what it did itself (Node-only tools, local refusals).
     if (!relayedToPrimary || isPrimaryBridge()) {
@@ -1733,6 +1769,10 @@ async function handleToolCallInner(request, __t0, __audit) {
       const gate = policy.decideTool({ tool: request.params.name, args, managedKey: managedKeyFor(callContext.getStore()?.browserId) });
       if (!gate.allow) { __audit.decision = 'deny'; __audit.rule = gate.rule; throw policyError(gate, request.params.name); }
       if (gate.confirm && BRIDGE_CONFIRMED_TOOLS.has(request.params.name)) {
+        // Refuse a disallowed path before bothering the user (review #9).
+        if (request.params.name === 'export_rea_evidence') writePath(String(args.outputPath || 'xtradevpilot-rea-evidence.json'));
+        if (request.params.name === 'reconstruct_source_tree') { readPath(String(args.inputDir || './downloaded-sources')); writePath(String(args.outputDir || './reconstructed-codebase')); }
+        if (request.params.name === 'extract_api_endpoints') { readPath(String(args.inputPath || './downloaded-sources')); writePath(String(args.outputPath || 'xtradevpilot-openapi.json')); }
         const items = gate.confirmCategories.map((category) => ({ tool: request.params.name, category, origin: null }));
         let r;
         try {
@@ -2218,7 +2258,7 @@ async function handleToolCallInner(request, __t0, __audit) {
           fs.mkdirSync(dir, { recursive: true });
         }
         // Auth headers and cookies are masked on disk; pass redact:'off' to keep them raw.
-        const jsonContent = JSON.stringify(redactHarHeaders(har, args.redact === 'off' ? 'off' : 'mask'), null, 2);
+        const jsonContent = JSON.stringify(redactHarHeaders(har, exportRedaction(args.redact === 'off' ? 'off' : 'mask'), policy.core.headerPatterns(policy.layersFor(undefined).layers)), null, 2);
         fs.writeFileSync(targetPath, jsonContent, 'utf8');
         const stats = fs.statSync(targetPath);
         result = {
@@ -2303,7 +2343,9 @@ async function handleToolCallInner(request, __t0, __audit) {
           harLog,
           domSnapshot,
           storage,
-          cookies
+          cookies,
+          redaction: exportRedaction('mask'),
+          headerPatterns: policy.core.headerPatterns(policy.layersFor(undefined).layers)
         });
 
         const saveRes = exportReaEvidenceToFile(evidence, outputPath);
