@@ -35,13 +35,15 @@ function makeChrome() {
       query: (q, cb) => cb(q && q.active ? [tabs.get(activeId)].filter(Boolean) : [...tabs.values()]),
       create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
       update: (id, o, cb) => { const t = tabs.get(id); Object.assign(t, o, { status: 'complete' }); cb(t); },
+      remove: async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); tabs.delete(id); chrome.tabs.onRemoved._fire(id); },
       sendMessage: (id, m, cb) => { if (m && m.action === 'PAGE_STATE') return cb && cb({ result: pageStates.get(id) || { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: null } }); return cb && cb(); }
     },
     windows: {
       create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
       get: (id, cb) => cb(windowsInfo.get(id)),
       update: (id, o, cb) => { created.windowUpdates.push([id, o]); cb && cb(); },
-      getCurrent: (cb) => cb(windowsInfo.get(1))
+      getCurrent: (cb) => cb(windowsInfo.get(1)),
+      getLastFocused: (o, cb) => cb([...windowsInfo.values()].find((w) => w.focused))
     },
     debugger: {
       onDetach: ev(), onEvent: ev(),
@@ -290,4 +292,45 @@ test('a new agent navigating with no working tab is not blocked by another agent
   const r = await ctx.handleAction('NAVIGATE', { url: 'https://n.example', _agent: 'N' });
   assert.equal(r.openedNewTab, true);
   assert.notEqual(r.tabId, a.tabId);
+});
+
+test('close_tab closes your own tabs, reports missing ones, and frees the lease', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  const b = await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', _agent: 'A', background: true });
+  const r = await ctx.handleAction('CLOSE_TAB', { _agent: 'A', tabIds: [a.tabId, b.tabId, 4242] });
+  assert.equal(JSON.stringify(r.closed), JSON.stringify([a.tabId, b.tabId]));
+  assert.equal(JSON.stringify(r.notFound), JSON.stringify([4242]));
+  assert.ok(!env.tabs.has(a.tabId) && !env.tabs.has(b.tabId));
+  await new Promise((res) => setTimeout(res, 10));
+  assert.equal((await ctx.handleAction('LIST_TAB_LEASES', {})).leases.length, 0);
+  await assert.rejects(ctx.handleAction('CLOSE_TAB', { _agent: 'A' }), /tabId or tabIds/);
+});
+
+test('close_tab refuses a tab leased to another agent and the user tab unless forced', async () => {
+  const { ctx, env } = await load();
+  const user = env.userTab();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  await assert.rejects(ctx.handleAction('CLOSE_TAB', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+  await assert.rejects(ctx.handleAction('CLOSE_TAB', { _agent: 'B', tabId: user.id }), /USER_ACTIVE/);
+  const mixed = await ctx.handleAction('CLOSE_TAB', { _agent: 'B', tabIds: [a.tabId, user.id] });
+  assert.equal(mixed.closed.length, 0);
+  assert.equal(JSON.stringify(mixed.refused.map((x) => x.code)), JSON.stringify(['TAB_LEASED', 'USER_TAB']));
+  assert.ok(env.tabs.has(a.tabId) && env.tabs.has(user.id));
+  const forced = await ctx.handleAction('CLOSE_TAB', { _agent: 'B', tabIds: [a.tabId], force: true });
+  assert.equal(JSON.stringify(forced.closed), JSON.stringify([a.tabId]));
+});
+
+test('list_tabs reports openerTabId for tabs a page opened', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  env.tabs.set(900, { id: 900, url: 'https://popup.example', status: 'complete', windowId: 1, active: false, openerTabId: a.tabId });
+  const t = (await ctx.handleAction('LIST_TABS', { _agent: 'A' })).find((x) => x.id === 900);
+  assert.equal(t.openerTabId, a.tabId);
+});
+
+test('close_tab from a caller with no agent id still respects leases', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  await assert.rejects(ctx.handleAction('CLOSE_TAB', { tabId: a.tabId }), /TAB_LEASED/);
 });

@@ -369,6 +369,7 @@ try {
   const toolsNow = (await rpc('tools/list', {})).result.tools;
   check('every tool accepts agentId', toolsNow.every((t) => t.inputSchema && t.inputSchema.properties && t.inputSchema.properties.agentId), toolsNow.filter((t) => !t.inputSchema?.properties?.agentId).map((t) => t.name));
   check('claim_tab / release_tab / list_tab_leases exist', ['claim_tab', 'release_tab', 'list_tab_leases'].every((n) => toolsNow.some((t) => t.name === n)), '');
+  check('close_tab exists with tabId/tabIds/force', ['tabId', 'tabIds', 'force'].every((k) => (toolsNow.find((t) => t.name === 'close_tab')?.inputSchema.properties || {})[k]), '');
   check('open_tab has newWindow', !!toolsNow.find((t) => t.name === 'open_tab').inputSchema.properties.newWindow, '');
   await callTool('click_element', { selector: '#plain' });
   const plain = lastOf('CLICK_ELEMENT');

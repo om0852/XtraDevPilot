@@ -32,6 +32,14 @@ const ALL_DOC_TOOLS: DocTool[] = [
     response: '{\n  "success": true,\n  "tabId": 414720300,\n  "url": "https://google.com"\n}'
   },
   {
+    name: "close_tab",
+    category: "tabs",
+    description: "Closes tabs the agent is done with. Never closes a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless force is true.",
+    schema: '{\n  "tabId": "number (optional)",\n  "tabIds": "number[] (optional)",\n  "force": "boolean (optional)"\n}',
+    sampleCall: '{\n  "name": "close_tab",\n  "arguments": {\n    "tabIds": [414720300, 414720301]\n  }\n}',
+    response: '{\n  "closed": [414720300, 414720301]\n}'
+  },
+  {
     name: "navigate",
     category: "tabs",
     description: "Navigates an existing or currently active tab to a new URL, waiting for DOM readiness.",

@@ -5,7 +5,7 @@
 // No purchases, posts, settings changes or sign-ins.
 //   node tests/live/realworld.mjs [--ai] [--only N] [--server <path>]
 // Results go to a temp folder; only pass/fail notes are printed (no page content saved).
-import { startHarness, runScenarios, expect, sleep } from './harness.mjs';
+import { startHarness, runScenarios, expect, sleep, closeTestTabs } from './harness.mjs';
 
 const AI = process.argv.includes('--ai');
 const h = await startHarness();
@@ -202,12 +202,9 @@ const keep = () => new Set([ctx.wiki].filter(Boolean));
 const withCleanup = (s) => ({ ...s, fn: async () => {
   const before = new Set(h.opened);
   try { return await s.fn(); } finally {
-    for (const id of [...h.opened]) {
-      if (!before.has(id) && !keep().has(id)) {
-        try { await tool('execute_script', { tabId: id, script: 'window.close()' }, 5000); } catch (e) {}
-        h.opened.delete(id);
-      }
-    }
+    // this case's tabs, and any tab the site opened from them (popups, target=_blank)
+    await closeTestTabs(tool, new Set([...h.opened].filter((id) => !before.has(id))), null, keep());
+    for (const id of [...h.opened]) if (!before.has(id) && !keep().has(id)) h.opened.delete(id);
   }
 } });
 const S2 = S.map((s) => withCleanup(s.needsAi && !AI ? { ...s, fn: async () => 'skipped (run with --ai)' } : s));

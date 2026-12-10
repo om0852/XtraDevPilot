@@ -16,6 +16,12 @@ Found and fixed with 65 + 63 live scenarios, 19 real-site cases (Google, Wikiped
   - `type_text append` keeps existing text;
   - Enter does real implicit form submission;
   - infinite-scroll pages get their `scroll` event.
+- **New `close_tab` tool** (`tabId` or `tabIds`), so agents can clean up the tabs they open.
+  - It never closes a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless `force:true`.
+  - `list_tabs` now reports `openerTabId`, so an agent can find popups its pages opened.
+  - With Do not disturb it never closes the tab shown in any user window, unless this agent opened it.
+  - The live test runners close every tab they opened (popups included), also on failure and Ctrl+C. Before, they used `window.close()`, which Chrome ignores once a tab has navigated, so runs left tabs behind.
+- The MCP server exits when its client goes away (stdin closes) instead of lingering on the bridge port. Set `XTRADEVPILOT_KEEP_ALIVE=1` to keep a client-less bridge running.
 - `navigate` / `open_tab` answer once the page has loaded (`waitUntil:'none'` to opt out).
 - Read and wait actions survive a navigation mid-request.
 - The bridge fails pending requests at once (`BRIDGE_DISCONNECTED`) when the browser drops.

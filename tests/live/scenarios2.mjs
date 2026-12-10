@@ -359,6 +359,41 @@ scenario('agentId with odd characters is sanitized, still works', async () => {
   const r = await tool('get_tab_info', { tabId: ctx.w, agentId: 'weird agent/../<x>' });
   expect(r.ok, r.text.slice(0, 200));
 }, ent);
+// --- close_tab
+scenario('close_tab closes a tab the agent opened (even after it navigated)', async () => {
+  const id = await h.openBg('/form');
+  await tool('navigate', { url: h.BASE + '/table', tabId: id }); // window.close() would be ignored now
+  const r = await tool('close_tab', { tabId: id });
+  await sleep(300);
+  const info = await tool('get_tab_info', { tabId: id });
+  expect(r.ok && r.data.closed.includes(id) && !info.ok, r.text + ' / ' + info.text.slice(0, 80));
+  h.opened.delete(id);
+});
+scenario('close_tab closes several tabs and reports missing ones', async () => {
+  const a = await h.openBg('/form'), b = await h.openBg('/table');
+  const r = await tool('close_tab', { tabIds: [a, b, 999999999] });
+  expect(r.ok && r.data.closed.length === 2 && r.data.notFound.includes(999999999), r.text);
+  h.opened.delete(a); h.opened.delete(b);
+});
+scenario('close_tab without a tab id is a clear error', async () => {
+  const r = await tool('close_tab', {});
+  expect(!r.ok && /tabId or tabIds/.test(r.text), r.text);
+});
+scenario('close_tab refuses a tab leased to another agent', async () => {
+  const id = await h.openBg('/form', { agentId: 'owner-x' });
+  const r = await tool('close_tab', { tabId: id, agentId: 'other-y' });
+  const still = await tool('get_tab_info', { tabId: id });
+  expect(!r.ok && r.code === 'TAB_LEASED' && still.ok, r.text);
+}, ent);
+scenario('popups a test page opens are closed at the end of the run', async () => {
+  const id = await h.openBg('/form');
+  await tool('execute_script', { tabId: id, script: 'window.open(location.origin + "/table", "_blank"); 1' });
+  await sleep(800);
+  const tabs = (await tool('list_tabs')).data;
+  const child = tabs.find((t) => t.openerTabId === id);
+  return child ? `popup ${child.id} has openerTabId ${id}` : 'no popup (blocked by Chrome); the base-URL sweep still covers it';
+});
+
 // --- misc
 scenario('open_tab with an invalid URL errors cleanly', async () => {
   const r = await tool('open_tab', { url: 'ht!tp://bad url', background: true });

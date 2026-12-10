@@ -77,6 +77,7 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 | :--- | :--- | :--- |
 | `list_tabs` | Lists all open Chrome tabs with their unique IDs, titles, URLs, and active states. | _None_ |
 | `open_tab` | Opens a new browser tab in Chrome and navigates immediately to the URL. | `url` *(required)* |
+| `close_tab` | Closes tabs the agent is done with. Refuses a tab leased to another agent, or (with Do not disturb) the tab the user is looking at, unless `force:true`. | `tabId` or `tabIds` |
 | `navigate` | Navigates the active or specified tab to a new URL, waiting for DOM readiness. | `url` *(required)*, `tabId` |
 | `get_tab_info` | Retrieves metadata (title, URL, dimensions, favicon, status) for a tab. | `tabId` |
 | `set_viewport_size` | Resizes the Chrome window to test responsive design breakpoints (mobile, tablet, desktop). | `width` *(required)*, `height` *(required)* |

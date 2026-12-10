@@ -83,12 +83,13 @@ const LEASE_READ_ONLY = new Set([
   'RUN_SECURITY_AUDIT', 'RUN_ACCESSIBILITY_AUDIT', 'DOWNLOAD_PAGE_HTML', 'PAGE_STATE', 'GET_AX_TREE',
   'LIST_TAB_LEASES', 'GET_AUTOMATION_STATE', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'OPEN_TAB',
   'CLAIM_TAB', 'RELEASE_TAB',
+  'CLOSE_TAB', // checks each tab's lease itself
   // Not tab-scoped: cookies belong to the browser profile, the extension to Chrome.
   'MANAGE_COOKIES', 'RELOAD_EXTENSION'
 ]);
 
 // Actions that must not have a default tab pinned (they treat tabId differently).
-const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE']);
+const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE', 'CLOSE_TAB']);
 
 // ---------------------------------------------------------------------------
 // Do not disturb (default ON, popup toggle): automation never takes the user's focus
@@ -120,7 +121,7 @@ try {
 
 // Not checked for USER_ACTIVE: they don't touch the page the user is working in.
 const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
-  'CLAIM_TAB', 'RELEASE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
+  'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
 
 function getWindow(id) {
   return new Promise((r) => { try { chrome.windows.get(id, (w) => r(chrome.runtime.lastError ? null : w)); } catch (e) { r(null); } });
@@ -602,6 +603,7 @@ async function handleAction(action, payload = {}) {
               windowId: t.windowId,
               windowFocused: focusedWindowId != null && t.windowId === focusedWindowId,
               agentWindow: agentWindows.has(t.windowId),
+              ...(t.openerTabId != null ? { openerTabId: t.openerTabId } : {}),
               ...(lease ? { leasedBy: lease.agent, mine: lease.agent === agent } : {})
             };
           }));
@@ -630,6 +632,41 @@ async function handleAction(action, payload = {}) {
       leaseTab(t.id, agent);
       setStickyTab(t.id, agent);
       return { claimed: true, tabId: t.id, previousOwner: lease && lease.agent !== agent ? lease.agent : undefined };
+    }
+    case 'CLOSE_TAB': {
+      // Agents close the tabs they opened. Never another agent's leased tab, and with
+      // Do not disturb never the tab the user is looking at, unless force:true.
+      const agent = agentKey(payload);
+      const ids = [...new Set([].concat(payload.tabIds || [], payload.tabId != null ? [payload.tabId] : []).map(Number))];
+      if (!ids.length) throw new Error('close_tab needs tabId or tabIds.');
+      const closed = [], notFound = [], refused = [];
+      for (const id of ids) {
+        const t = await getTabById(id); // fresh per tab: focus can change while we work
+        if (!t) { notFound.push(id); continue; }
+        const lease = activeLease(id);
+        if (lease && lease.agent !== agent && !payload.force) {
+          refused.push({ tabId: id, code: 'TAB_LEASED', reason: `leased to ${lease.agent}` }); continue;
+        }
+        // Do not disturb: the shown tab of any user window is off limits, whichever
+        // window has focus, unless this agent opened (leases) it. Fails closed.
+        if (doNotDisturb && !payload.force && t.active && !agentWindows.has(t.windowId) && !(lease && lease.agent === agent)) {
+          refused.push({ tabId: id, code: 'USER_TAB', reason: 'the tab the user is looking at' }); continue;
+        }
+        try {
+          await chrome.tabs.remove(id);
+          closed.push(id);
+          // Forget it now, not only when onRemoved fires, so the next call sees it gone.
+          tabLeases.delete(id);
+          for (const [a, sid] of stickyByAgent) if (sid === id) stickyByAgent.delete(a);
+        } catch (e) {
+          if (/No tab with id/i.test(e.message)) notFound.push(id); else refused.push({ tabId: id, code: 'ERROR', reason: e.message });
+        }
+      }
+      if (!closed.length && refused.length && ids.length === 1) {
+        throw new Error(`[${refused[0].code === 'USER_TAB' ? 'USER_ACTIVE' : refused[0].code}] Not closing tab ${ids[0]}: ${refused[0].reason}. Pass force:true only if the user asked you to close it.`);
+      }
+      if (closed.length) saveAgentState(true);
+      return { closed, ...(notFound.length ? { notFound } : {}), ...(refused.length ? { refused } : {}) };
     }
     case 'RELEASE_TAB': {
       const agent = agentKey(payload);

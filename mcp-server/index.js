@@ -728,6 +728,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
+        name: 'close_tab',
+        description: 'Close tabs when you are done with them: close every tab you opened before you finish. Never closes a tab leased to another agent or (with Do not disturb) the tab the user is looking at, unless force:true.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            tabId: { type: 'number', description: 'Tab to close' },
+            tabIds: { type: 'array', items: { type: 'number' }, description: 'Several tabs to close at once' },
+            force: { type: 'boolean', description: 'Close it even if another agent holds it or the user is looking at it. Only when the user asked.' }
+          }
+        },
+      },
+      {
         name: 'navigate',
         description: 'Navigates a tab to the URL. With no tabId it navigates the sticky "working tab" DevPilot is operating on — NOT whatever tab the user currently has focused — so it never hijacks the user\'s active tab. The navigated tab becomes the working tab.',
         inputSchema: {
@@ -1746,6 +1758,10 @@ async function handleToolCall(request) {
       case 'get_tab_info':
         result = await askExtension('GET_TAB_INFO', { tabId: args.tabId });
         break;
+      case 'close_tab':
+        if (args.tabId == null && !(Array.isArray(args.tabIds) && args.tabIds.length)) throw new Error('close_tab needs tabId or tabIds.');
+        result = await askExtension('CLOSE_TAB', { tabId: args.tabId, tabIds: args.tabIds, force: args.force });
+        break;
       case 'open_tab':
         result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
         break;
@@ -2021,6 +2037,12 @@ async function run() {
 
   process.on('SIGINT', () => cleanupAndExit('SIGINT'));
   process.on('SIGTERM', () => cleanupAndExit('SIGTERM'));
+  // The MCP client went away (crashed, closed): do not linger holding the bridge port.
+  // XTRADEVPILOT_KEEP_ALIVE=1 keeps a bridge started without a client (stdin closed) running.
+  if (process.env.XTRADEVPILOT_KEEP_ALIVE !== '1') {
+    process.stdin.on('end', () => cleanupAndExit('stdin closed'));
+    process.stdin.on('close', () => cleanupAndExit('stdin closed'));
+  }
 }
 
 run().catch((error) => {
