@@ -3,7 +3,7 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.8.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
@@ -142,6 +142,22 @@ All 33 tools have been verified with 100% pass rates against active Chrome sessi
 | `export_rea_evidence` | Exports complete authenticated session state (DOM, HAR, cookies, storage, endpoints) into canonical REA Schema 2.0.0 bundles. | `outputPath`, `includeStorage`, `tabId` |
 
 ---
+
+## 🤝 Multi-Agent Mode (parallel subagents), Enterprise
+
+> **Edition:** multi-agent mode needs an **XtraDevPilot Enterprise** license.
+> - The license is a signed file, verified offline with no phone-home. Install it with `xtradevpilot license install <file>`, and check it with `xtradevpilot license status` or the `license_status` tool.
+> - **Multi-tab control** (`tabId`, `list_tabs`, `open_tab`, including `newWindow`) and **multi-browser control** (`list_browsers`, `switch_browser`, `browserId`) are in every edition.
+> - Without a license, all agents share one working tab, as in 2.8.
+
+Several AI agents can drive different tabs of the same Chrome at the same time:
+
+- **Agent keys:** every command carries one. There is one key per MCP server (one per Claude session), refined by the optional `agentId` argument that every tool accepts (one per subagent).
+- **Own working tab:** each agent has its own working tab, so calls without a `tabId` never land in another agent's tab.
+- **Tab leases:** a tab an agent opens with `open_tab` is leased to it. Other agents can read it (DOM, screenshots, logs), but clicks, typing, navigation and scripts fail with `TAB_LEASED`. Leases are managed with `claim_tab` (`force:true` to take over), `release_tab` and `list_tab_leases`, and lapse after 10 idle minutes.
+- **Per-tab sessions:** real input and the DevTools session run per tab, so agents in different tabs no longer wait for each other. Up to 6 tabs keep a session open at once.
+- **Own window:** `open_tab` with `newWindow:true` gives an agent its own window. Chrome only delivers real input to visible tabs, so this is how canvas or drag-heavy agents run in parallel.
+- **Stop is global:** the Stop button halts every agent.
 
 ## 💻 DevPilot Universal CLI (`xtradevpilot`)
 

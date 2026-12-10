@@ -1,6 +1,6 @@
 {
   "name": "xtradevpilot-mcp",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "description": "MCP server bridging IDE to Chrome extension",
   "main": "index.js",
   "bin": {

@@ -66,3 +66,8 @@ yarn-error.log*
 .idea/
 .DS_Store
 Thumbs.db
+# License signing keys and issued licenses must never be committed
+*.pem
+*.key
+*.license.json
+license.json

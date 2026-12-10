@@ -780,3 +780,105 @@ The 4 current live failures are tests 03, 04, 110 and 115. 03 and 04 are fixed b
 - The SDK does not await an `AUTH` handshake: the query-string token is enough.
 
 **Not verified:** live Chrome behaviour of the extension changes. That needs "Load unpacked" again plus a manual check of Stop/Resume and the autofill profile.
+
+## 12. Multi-agent mode (added 2026-12-10, owner request)
+
+**Problem.** Parallel subagents fought over one global working tab. A tab opened by one agent became everyone's default. Real input and the DevTools session were global (one debugger tab, one input queue), so agents in different tabs waited on each other or detached each other.
+
+**Design.**
+
+*Agent key*
+- The bridge adds `_agent` to every command it sends to the extension:
+  - `mcp-<pid>` for its own MCP calls, or `mcp-<pid>:<agentId>` when the tool call passes `agentId`;
+  - `ws:<clientName>[/<client's _agent>]` for raw WebSocket relays.
+- A relay can therefore never pose as another client's agent.
+- `agentId` is an optional property on every tool.
+- Commands without `_agent` (older bridges) keep the legacy shared working tab.
+
+*Working tabs.* `stickyByAgent: Map<agentKey, tabId>` replaces the global `stickyTabId`.
+
+*Leases*
+- `tabLeases: Map<tabId, {agent, at}>`.
+- `open_tab` leases the new tab to the caller, and `claim_tab` leases an existing tab (`force` takes it from another agent).
+- `checkLease()` runs before every non-read action: when the target tab, explicit or default, is leased to another agent, the action fails with `TAB_LEASED`.
+- Read-only actions are never blocked.
+- A lease lapses after 10 idle minutes or when the tab closes.
+- Working tabs and leases persist in `chrome.storage.session` (`xdp.agents`), so they survive service-worker restarts.
+
+*Per-tab DevTools*
+- `dbgSessions: Map<tabId, session>`, with at most 6 at once; the least recently used is detached.
+- `serializeInput(tabId, fn)` gives one input queue per tab.
+
+*Windows.* `open_tab {newWindow:true}` opens the tab in its own window, so several agents can each have a visible tab for real input.
+
+*Tools.* `claim_tab {tabId, force}`, `release_tab {tabId?, force}`, `list_tab_leases`, and `list_tabs` now reports `leasedBy`, `mine` and `windowId`. The new error code is `TAB_LEASED`.
+
+**Compatibility**
+- An old extension ignores `_agent` and the new tools return `UNKNOWN_ACTION`.
+- Raw WebSocket clients without a `clientName` share the key `ws:client`, which behaves like the old single working tab for them.
+- XtraOS is blocked only from tabs that an MCP agent opened or claimed.
+
+**Tests.**
+- `tests/unit/extension-multi-agent.test.js` loads the real `background.js` against a fake `chrome` API. It checks per-agent working tabs, lease enforcement, claim and release, leases surviving a worker restart, per-tab debugger sessions with the cap, and per-tab input queues.
+- The wire tests check the agent keys on all three paths (MCP, raw WebSocket, client mode) and the new tools.
+
+**Review (Antigravity, 2026-12-10).** 15 findings. Fixed:
+- *Check-then-act gap:* the tab that `checkLease` resolves is pinned onto the command, so a call without a `tabId` can't land on a different tab in between.
+- *`export_har`:* with `clearAfterExport` it now counts as a change and needs the lease.
+- *Debugger sessions:*
+  - concurrent attaches stay under the cap;
+  - an attach of a tab waits for any in-flight detach of the same tab;
+  - a tab with input in progress is never evicted;
+  - a session the tab lost mid-attach is still tracked.
+- *Saved state:*
+  - lease changes are saved at once, and lease refreshes at least every 60 s;
+  - closing a tab during a cold start no longer brings its lease back.
+- *Working tabs:*
+  - reading another agent's tab doesn't make it your working tab;
+  - the working-tab map is capped at 200 agents;
+  - `set_viewport_size` resizes the caller's own window;
+  - `navigate {newTab}` and `reload_extension` are not lease-checked.
+- *Agent keys:*
+  - a client's name is fixed by its first AUTH;
+  - each part of a key is sanitized separately, so long ids don't collide.
+- *Client mode:* relayed `mcp-<pid>[:agentId]` keys are kept, so an agent keeps its leases when its server becomes the primary bridge.
+
+Accepted as is, and stated here:
+- Leases coordinate cooperating agents of one OS user; they are **not** a security boundary. Any token holder can `claim_tab` with `force` or send an `mcp-…` key.
+- Synthetic (non-debugger) input is not queued per tab. Leases already stop two agents from sharing a tab, and one agent's calls run in order.
+- `focusTab:true` may still cover another agent's window.
+
+## 13. Editions: multi-agent mode is Enterprise-only (owner decision, 2026-12-10)
+
+**Decision.** The owner chose to sell multi-agent mode as an Enterprise feature. This is a deliberate exception to option A ("guardrails free"): multi-agent mode is coordination, not a safety feature. What stays in every edition:
+- multi-tab control: `tabId`, `list_tabs`, `open_tab` including `newWindow`;
+- multi-browser control: `list_browsers`, `switch_browser`, `browserId`;
+- per-tab debugger sessions and input queues;
+- all security fixes.
+
+**How.** The design in 6.5 was brought forward, in the MIT package for now.
+- **Verifier** (`src/license/index.js`):
+  - Ed25519 over canonical JSON; the vendor public key is embedded.
+  - Lookup order: `XTRADEVPILOT_LICENSE` (path or inline JSON), then `$XTRADEVPILOT_HOME/license.json`, then `<machine dir>/license.json`.
+  - Tiers: `enterprise` includes `multi-agent`; `team` includes it only if listed under `features`.
+  - Expiry turns the feature off after `graceDays`.
+- **Bridge** (`mcp-server/index.js`):
+  - With the `multi-agent` feature, commands carry `_agent` as in section 12.
+  - Without it, there is no `_agent` and the behaviour matches 2.8. `agentId` is ignored, with one log line.
+  - `claim_tab`, `release_tab` and `list_tab_leases` return `LICENSE_REQUIRED` and never reach the browser.
+  - New tool `license_status`; `AUTH_RESULT` adds `edition` and `multiAgent`.
+  - The license is re-read every 60 s, so installing one needs no restart.
+- **CLI:** `xtradevpilot license status [--json]` and `xtradevpilot license install <file>` (verifies, then copies to `$XTRADEVPILOT_HOME/license.json`).
+- **Issuing** (vendor only):
+  - `node scripts/issue-license.mjs --key <private.pem> --org … --tier enterprise --seats N --days N`.
+  - The signing key was generated on the owner's machine at `%USERPROFILE%\.xtradevpilot-license-signing\license-signing-key.pem`, outside the repo and restricted to the owner's account. It is never committed (`.gitignore` blocks `*.pem`, `*.key` and `*.license.json`).
+  - Losing the key means shipping a new public key in a release.
+
+**Honest limits.** The package is MIT and the check runs locally, so anyone can patch it out. The license gates convenience for paying customers, as planned in 5c; it is not DRM. Tests use a throwaway key through `XTRADEVPILOT_LICENSE_TEST_PUBKEY`, which is honoured only when `NODE_ENV=test`.
+
+**Open (owner):** move the verifier and the gated code into the private `@xtradevpilot/enterprise` package (section 6.1) before Team/Enterprise go on sale, so the MIT package stays free of commercial gating. Also decide whether `team` should include multi-agent.
+
+**Tests.**
+- `tests/unit/license.test.js` (7): canonical JSON, valid and tampered licenses, wrong key, unknown tier, grace period and expiry, lookup order.
+- Wire tests (81): a licensed bridge reports enterprise; an unlicensed bridge sends no `_agent`, refuses the lease tools with `LICENSE_REQUIRED`, and still runs multi-tab control.
+

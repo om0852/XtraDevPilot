@@ -3,6 +3,7 @@
 // WebSocket, drives the server over MCP stdio, and asserts on what the extension
 // actually receives. The real extension never dials this port, so it's isolated.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
@@ -23,7 +24,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TOKEN = 'wire-test-token-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 // A throwaway XTRADEVPILOT_HOME too (token file, protected-path checks).
 const XDP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-wire-'));
-const SERVER_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME };
+// Multi-agent mode is an Enterprise feature: the main test bridge gets a throwaway
+// license signed with a throwaway key (never the vendor key). A second, unlicensed
+// bridge later checks the Community behaviour.
+const { publicKey: LIC_PUB, privateKey: LIC_PRIV } = crypto.generateKeyPairSync('ed25519');
+const canonical = (v) => Array.isArray(v) ? '[' + v.map(canonical).join(',') + ']'
+  : (v && typeof v === 'object') ? '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}' : JSON.stringify(v);
+const licBody = { licenseId: 'lic_wire', org: 'Wire Test', tier: 'enterprise', seats: 1, features: [], issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString(), graceDays: 0 };
+const TEST_LICENSE = JSON.stringify({ ...licBody, sig: crypto.sign(null, Buffer.from(canonical(licBody)), LIC_PRIV).toString('base64') });
+const XDP_MACHINE = path.join(XDP_HOME, 'machine');
+const BASE_ENV = { ...process.env, XTRADEVPILOT_PORT: String(PORT), XTRADEVPILOT_TOKEN: TOKEN, XTRADEVPILOT_HOME: XDP_HOME, XTRADEVPILOT_MACHINE_DIR: XDP_MACHINE };
+delete BASE_ENV.XTRADEVPILOT_LICENSE;
+const SERVER_ENV = { ...BASE_ENV, NODE_ENV: 'test', XTRADEVPILOT_LICENSE: TEST_LICENSE, XTRADEVPILOT_LICENSE_TEST_PUBKEY: LIC_PUB.export({ type: 'spki', format: 'pem' }) };
 const srv = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], {
   cwd: ROOT, env: SERVER_ENV, stdio: ['pipe', 'pipe', 'pipe']
 });
@@ -288,10 +300,10 @@ try {
   check('default browser unaffected after a per-call browserId', /"ok": true/.test(after), after.slice(0, 120));
 
   // 10. Tab-scoped tools pass tabId through.
-  const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE' };
+  const TAB_TOOLS = { get_network_logs: 'GET_NETWORK_LOGS', get_console_logs: 'GET_CONSOLE_LOGS', get_storage: 'GET_STORAGE', get_web_vitals: 'GET_WEB_VITALS', run_security_audit: 'RUN_SECURITY_AUDIT', run_accessibility_audit: 'RUN_ACCESSIBILITY_AUDIT', inject_css: 'INJECT_CSS', clear_network_mocks: 'CLEAR_NETWORK_MOCKS', toggle_layout_debug_mode: 'TOGGLE_LAYOUT_DEBUG', mock_network_response: 'MOCK_NETWORK_RESPONSE', set_viewport_size: 'SET_VIEWPORT_SIZE' };
   const dropped = [];
   for (const [tool, action] of Object.entries(TAB_TOOLS)) {
-    await callTool(tool, { tabId: 7, cssString: 'a{}', urlPattern: '/x', responseBody: '{}' });
+    await callTool(tool, { tabId: 7, cssString: 'a{}', urlPattern: '/x', responseBody: '{}', width: 800, height: 600 });
     const m = lastOf(action);
     if (!m || m.tabId !== 7) dropped.push(tool);
   }
@@ -330,10 +342,110 @@ try {
   before2 = received.length;
   const viaClient = await rpc2('tools/call', { name: 'click_element', arguments: { selector: '#via-client' } }, 2);
   const cm = lastOf('CLICK_ELEMENT');
+  check('client-mode calls keep their own mcp-<pid> agent key', /^mcp-\d+$/.test((lastOf('CLICK_ELEMENT') || {})._agent || '') && (lastOf('CLICK_ELEMENT') || {})._agent !== `mcp-${srv.pid}`, (lastOf('CLICK_ELEMENT') || {})._agent);
   check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok": true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
   const stillUp = textOf(await callTool('get_tab_info', {}));
   check('original bridge still serves after a second server started', /"ok": true/.test(stillUp), stillUp.slice(0, 120));
   srv2.kill();
+
+  // 14. An older bridge bound to 0.0.0.0 (2.7.1 did that) on the same port must be noticed.
+  //     Windows lets a new 127.0.0.1 socket bind beside it, which silently split clients
+  //     between two bridges. Here a plain server stands in for the old bridge: it never
+  //     answers AUTH and is not an xtradevpilot process, so it must be left alone.
+  const PORT3 = PORT + 2;
+  const blocker = new WebSocket.Server({ port: PORT3, host: '0.0.0.0' });
+  await new Promise((r) => blocker.once('listening', r));
+  const srv3 = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: { ...SERVER_ENV, XTRADEVPILOT_PORT: String(PORT3) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let err3 = '';
+  srv3.stderr.on('data', (d) => { err3 += d; });
+  for (let t = 0; t < 60 && !/does not answer as a current bridge/.test(err3); t++) await sleep(100);
+  check('bridge detects an older bridge on 0.0.0.0 before binding', /does not answer as a current bridge/.test(err3), err3.slice(-400));
+  check('...and does not bind beside it', !/listening on 127\.0\.0\.1:/.test(err3), err3.slice(-400));
+  check('...and leaves a non-xtradevpilot program running', !!blocker.address(), err3.slice(-200));
+  srv3.kill();
+  await new Promise((r) => blocker.close(r));
+
+  // 15. Multi-agent mode: every command carries an agent key.
+  const toolsNow = (await rpc('tools/list', {})).result.tools;
+  check('every tool accepts agentId', toolsNow.every((t) => t.inputSchema && t.inputSchema.properties && t.inputSchema.properties.agentId), toolsNow.filter((t) => !t.inputSchema?.properties?.agentId).map((t) => t.name));
+  check('claim_tab / release_tab / list_tab_leases exist', ['claim_tab', 'release_tab', 'list_tab_leases'].every((n) => toolsNow.some((t) => t.name === n)), '');
+  check('open_tab has newWindow', !!toolsNow.find((t) => t.name === 'open_tab').inputSchema.properties.newWindow, '');
+  await callTool('click_element', { selector: '#plain' });
+  const plain = lastOf('CLICK_ELEMENT');
+  check('MCP call without agentId gets the server agent key', /^mcp-\d+$/.test(plain._agent || ''), plain._agent);
+  await callTool('click_element', { selector: '#sub', agentId: 'research 1' });
+  const sub = lastOf('CLICK_ELEMENT');
+  check('agentId refines the key (sanitized)', sub._agent === `${plain._agent}:research_1`, sub._agent);
+  check('agentId itself is not forwarded as a tool argument', !('agentId' in sub), Object.keys(sub));
+  await callTool('open_tab', { url: 'https://example.com', newWindow: true, agentId: 'w' });
+  check('open_tab passes newWindow', lastOf('OPEN_TAB').newWindow === true, lastOf('OPEN_TAB'));
+  await callTool('claim_tab', { tabId: 5, force: true, agentId: 'w' });
+  check('claim_tab -> CLAIM_TAB with tabId/force/agent', lastOf('CLAIM_TAB').tabId === 5 && lastOf('CLAIM_TAB').force === true && /:w$/.test(lastOf('CLAIM_TAB')._agent), lastOf('CLAIM_TAB'));
+  await callTool('release_tab', {});
+  check('release_tab -> RELEASE_TAB', !!lastOf('RELEASE_TAB'), '');
+  await callTool('list_tab_leases', {});
+  check('list_tab_leases -> LIST_TAB_LEASES', !!lastOf('LIST_TAB_LEASES'), '');
+  replyError = '[TAB_LEASED] Tab 5 is being driven by another agent (x).';
+  const leased = textOf(await callTool('click_element', { selector: '#x' }));
+  check('TAB_LEASED keeps its code and gets a hint', /"code": "TAB_LEASED"/.test(leased) && /open_tab/.test(leased), leased.slice(0, 200));
+
+  // Raw WebSocket clients are keyed by clientName and cannot pose as another agent.
+  const wsA = await openClient();
+  wsA.send(JSON.stringify({ type: 'AUTH', token: TOKEN, clientName: 'xtraos' }));
+  await nextMsg(wsA);
+  wsA.send(JSON.stringify({ id: 9101, action: 'CLICK_ELEMENT', selector: '#ws', _agent: 'helper 2' }));
+  await nextMsg(wsA);
+  const wsMsg = lastOf('CLICK_ELEMENT');
+  check('raw WS client agent key is namespaced by clientName', wsMsg._agent === 'ws:xtraos/helper_2', wsMsg._agent);
+  wsA.send(JSON.stringify({ id: 9103, action: 'CLICK_ELEMENT', selector: '#ws3', clientName: 'someone-else' }));
+  await nextMsg(wsA);
+  check('a client cannot rename itself after AUTH', lastOf('CLICK_ELEMENT')._agent === 'ws:xtraos', lastOf('CLICK_ELEMENT')._agent);
+  wsA.send(JSON.stringify({ id: 9102, action: 'CLICK_ELEMENT', selector: '#ws2' }));
+  await nextMsg(wsA);
+  check('raw WS client without its own agent gets ws:<clientName>', lastOf('CLICK_ELEMENT')._agent === 'ws:xtraos', lastOf('CLICK_ELEMENT')._agent);
+  wsA.close();
+
+  // 16. Editions. The licensed bridge reports enterprise; an unlicensed bridge runs
+  //     the Community edition: no agent keys, Enterprise tools refuse with LICENSE_REQUIRED,
+  //     plain multi-tab control still works.
+  const lic = JSON.parse(textOf(await callTool('license_status', {})));
+  check('licensed bridge reports enterprise + multiAgent', lic.edition === 'enterprise' && lic.multiAgent === true && lic.org === 'Wire Test', lic);
+
+  const PORT4 = PORT + 3;
+  const srv4 = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: { ...BASE_ENV, XTRADEVPILOT_PORT: String(PORT4) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf4 = ''; let err4 = '';
+  const waiters4 = new Map();
+  srv4.stderr.on('data', (d) => { err4 += d; });
+  srv4.stdout.on('data', (d) => {
+    buf4 += d; let i;
+    while ((i = buf4.indexOf('\n')) >= 0) {
+      const line = buf4.slice(0, i).trim(); buf4 = buf4.slice(i + 1);
+      try { const m = JSON.parse(line); if (m.id != null && waiters4.has(m.id)) { waiters4.get(m.id)(m); waiters4.delete(m.id); } } catch (e) {}
+    }
+  });
+  const rpc4 = (method, params, id) => new Promise((res, rej) => { waiters4.set(id, res); srv4.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); setTimeout(() => rej(new Error('rpc4 timeout ' + method)), 8000); });
+  for (let t = 0; t < 60 && !/listening on 127\.0\.0\.1:/.test(err4); t++) await sleep(100);
+  const received4 = [];
+  const ext4 = new WebSocket(`ws://127.0.0.1:${PORT4}`);
+  await new Promise((res, rej) => { ext4.once('open', res); ext4.once('error', rej); });
+  ext4.send(JSON.stringify({ role: 'extension', token: TOKEN, sessionId: 'wire-ce', meta: {} }));
+  ext4.on('message', (raw) => { const m = JSON.parse(raw); if (m.id && m.action) { received4.push(m); ext4.send(JSON.stringify({ id: m.id, result: { ok: true } })); } });
+  await sleep(150);
+  await rpc4('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire-ce', version: '1' } }, 1);
+  const ce = JSON.parse(textOf(await rpc4('tools/call', { name: 'license_status', arguments: {} }, 2)));
+  check('unlicensed bridge is the community edition', ce.edition === 'community' && ce.multiAgent === false, ce);
+  await rpc4('tools/call', { name: 'click_element', arguments: { selector: '#ce', agentId: 'sub-1', tabId: 3 } }, 3);
+  const ceMsg = received4.find((m) => m.action === 'CLICK_ELEMENT');
+  check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);
+  check('community: agentId use is logged once', /agentId ignored: multi-agent mode needs an Enterprise license/.test(err4), err4.slice(-300));
+  const ceClaim = textOf(await rpc4('tools/call', { name: 'claim_tab', arguments: { tabId: 3 } }, 4));
+  check('community: claim_tab -> LICENSE_REQUIRED, never reaches the browser', /"code": "LICENSE_REQUIRED"/.test(ceClaim) && !received4.some((m) => m.action === 'CLAIM_TAB'), ceClaim.slice(0, 200));
+  const ceLeases = textOf(await rpc4('tools/call', { name: 'list_tab_leases', arguments: {} }, 5));
+  check('community: list_tab_leases -> LICENSE_REQUIRED', /LICENSE_REQUIRED/.test(ceLeases), ceLeases.slice(0, 160));
+  await rpc4('tools/call', { name: 'open_tab', arguments: { url: 'https://example.com', newWindow: true } }, 6);
+  check('community: multi-tab control still works (open_tab newWindow)', received4.some((m) => m.action === 'OPEN_TAB' && m.newWindow === true && !('_agent' in m)), received4.map((m) => m.action));
+  ext4.close();
+  srv4.kill();
 
   authed.close(); badAuth.close();
   ws.close();

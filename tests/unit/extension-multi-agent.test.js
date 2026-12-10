@@ -1,0 +1,293 @@
+// Loads the real extension/background.js into a VM with a fake `chrome` API and checks
+// multi-agent mode: per-agent working tabs, tab leases, per-tab debugger sessions and
+// per-tab input queues. No browser needed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SRC = fs.readFileSync(path.join(ROOT, 'extension', 'background.js'), 'utf8');
+
+function makeChrome() {
+  const ev = () => { const ls = []; return { addListener: (f) => ls.push(f), _fire: (...a) => ls.forEach((f) => f(...a)), _ls: ls }; };
+  const tabs = new Map();
+  let nextTab = 100;
+  let activeId = null;
+  const store = { local: {}, session: {} };
+  const created = { tabs: [], windows: [], windowUpdates: [] };
+  const area = (name) => ({
+    get: (keys, cb) => { const out = {}; for (const k of [].concat(keys)) if (k in store[name]) out[k] = store[name][k]; cb(out); },
+    set: (obj, cb) => { Object.assign(store[name], obj); cb && cb(); }
+  });
+  const attached = new Set();
+  const pageStates = new Map();
+  const windowsInfo = new Map([[1, { id: 1, focused: true }], [2, { id: 2, focused: false }]]);
+  const log = { attach: [], detach: [] };
+  const chrome = {
+    runtime: { id: 'abcdefghijklmnopabcdefghijklmnop', lastError: undefined, getManifest: () => ({ version: 'test' }), onMessage: ev(), onStartup: ev(), onInstalled: ev(), getPlatformInfo: () => {} },
+    storage: { local: area('local'), session: area('session') },
+    tabs: {
+      onRemoved: ev(), onActivated: ev(), onUpdated: ev(),
+      get: (id, cb) => { const t = tabs.get(id); chrome.runtime.lastError = t ? undefined : { message: 'No tab' }; cb(t); chrome.runtime.lastError = undefined; },
+      query: (q, cb) => cb(q && q.active ? [tabs.get(activeId)].filter(Boolean) : [...tabs.values()]),
+      create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
+      update: (id, o, cb) => { const t = tabs.get(id); Object.assign(t, o); cb(t); },
+      sendMessage: (id, m, cb) => { if (m && m.action === 'PAGE_STATE') return cb && cb({ result: pageStates.get(id) || { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: null } }); return cb && cb(); }
+    },
+    windows: {
+      create: (o, cb) => { created.windows.push(o); const t = { id: nextTab++, url: o.url, status: 'loading', windowId: 2, active: true }; tabs.set(t.id, t); cb({ id: 2, tabs: [t] }); },
+      get: (id, cb) => cb(windowsInfo.get(id)),
+      update: (id, o, cb) => { created.windowUpdates.push([id, o]); cb && cb(); },
+      getCurrent: (cb) => cb(windowsInfo.get(1))
+    },
+    debugger: {
+      onDetach: ev(), onEvent: ev(),
+      attach: (target, v, cb) => { attached.add(target.tabId); log.attach.push(target.tabId); cb(); },
+      detach: (target, cb) => { attached.delete(target.tabId); log.detach.push(target.tabId); cb && cb(); },
+      sendCommand: (target, method, params, cb) => cb({})
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    scripting: { executeScript: () => Promise.resolve([]) }
+  };
+  const userTab = (url = 'https://mine.example') => { const t = { id: nextTab++, url, status: 'complete', windowId: 1, active: true }; tabs.set(t.id, t); activeId = t.id; return t; };
+  return { chrome, tabs, store, attached, log, created, pageStates, windowsInfo, userTab, setActive: (id) => { activeId = id; } };
+}
+
+async function load(seed) {
+  const env = makeChrome();
+  if (seed) { Object.assign(env.store.session, seed.session || {}); Object.assign(env.store.local, seed.local || {}); for (const t of seed.tabs || []) env.tabs.set(t.id, t); }
+  class FakeWS { constructor() { this.readyState = 0; } send() {} close() {} }
+  FakeWS.OPEN = 1; FakeWS.CONNECTING = 0;
+  const timers = [];
+  const ctx = vm.createContext({
+    chrome: env.chrome, console: { log() {}, error() {}, warn() {} }, WebSocket: FakeWS,
+    navigator: { userAgent: 'test', platform: 'test' },
+    setTimeout: (f, ms) => { const t = setTimeout(f, Math.min(ms, 5)); t.unref?.(); timers.push(t); return t; },
+    clearTimeout, setInterval: () => 0, clearInterval: () => {}, Promise, Date, Map, Set, JSON, Math, Error, URL, btoa, atob,
+    self: { navigator: { platform: 'test' } }
+  });
+  vm.runInContext(SRC, ctx, { filename: 'background.js' });
+  await new Promise((r) => setTimeout(r, 30));
+  return { ctx, env };
+}
+
+test('each agent gets its own working tab', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  const b = await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', _agent: 'B' });
+  assert.notEqual(a.tabId, b.tabId);
+  assert.equal((await ctx.resolveTargetTab({ _agent: 'A' })).id, a.tabId);
+  assert.equal((await ctx.resolveTargetTab({ _agent: 'B' })).id, b.tabId);
+  assert.equal(a.leasedTo, 'A');
+});
+
+test('a leased tab blocks other agents from changing it, but not from reading it', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await assert.rejects(ctx.checkLease('CLICK_ELEMENT', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+  await assert.rejects(ctx.checkLease('NAVIGATE', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+  await assert.rejects(ctx.checkLease('EXECUTE_SCRIPT', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+  await ctx.checkLease('GET_CLEAN_DOM', { _agent: 'B', tabId: a.tabId });
+  await ctx.checkLease('CAPTURE_SCREENSHOT', { _agent: 'B', tabId: a.tabId });
+  await ctx.checkLease('CLICK_ELEMENT', { _agent: 'A', tabId: a.tabId });
+  await ctx.checkLease('CLICK_ELEMENT', { tabId: a.tabId }); // legacy caller (no agent key): not enforced
+});
+
+test('an agent without its own tab does not fall into a tab another agent leased', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  env.setActive(a.tabId); // the user is looking at A's tab
+  await assert.rejects(ctx.checkLease('TYPE_TEXT', { _agent: 'C' }), /TAB_LEASED/);
+});
+
+test('claim_tab needs force to take another agent\'s tab; release_tab frees it', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await assert.rejects(ctx.handleAction('CLAIM_TAB', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+  const forced = await ctx.handleAction('CLAIM_TAB', { _agent: 'B', tabId: a.tabId, force: true });
+  assert.equal(forced.previousOwner, 'A');
+  await assert.rejects(ctx.checkLease('CLICK_ELEMENT', { _agent: 'A', tabId: a.tabId }), /TAB_LEASED/);
+  await assert.rejects(ctx.handleAction('RELEASE_TAB', { _agent: 'A', tabId: a.tabId }), /TAB_LEASED/);
+  const rel = await ctx.handleAction('RELEASE_TAB', { _agent: 'B', tabId: a.tabId });
+  assert.equal(rel.released, true);
+  await ctx.checkLease('CLICK_ELEMENT', { _agent: 'A', tabId: a.tabId });
+});
+
+test('list_tab_leases and list_tabs show owners; closing a tab drops its lease', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  const leases = await ctx.handleAction('LIST_TAB_LEASES', { _agent: 'B' });
+  assert.equal(leases.you, 'B');
+  assert.equal(JSON.stringify(leases.leases.map((l) => [l.tabId, l.agent, l.mine])), JSON.stringify([[a.tabId, 'A', false]]));
+  const tabs = await ctx.handleAction('LIST_TABS', { _agent: 'A' });
+  const t = tabs.find((x) => x.id === a.tabId);
+  assert.equal(t.leasedBy, 'A'); assert.equal(t.mine, true); assert.equal(t.working, true);
+  env.tabs.delete(a.tabId);
+  env.chrome.tabs.onRemoved._fire(a.tabId);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await ctx.handleAction('LIST_TAB_LEASES', {})).leases.length, 0);
+});
+
+test('open_tab newWindow opens a leased tab in its own window', async () => {
+  const { ctx } = await load();
+  const r = await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'W' });
+  assert.equal(r.windowId, 2);
+  assert.equal(r.leasedTo, 'W');
+});
+
+test('leases and working tabs survive a service-worker restart', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await new Promise((r) => setTimeout(r, 30)); // debounced save
+  // A fresh worker over the same session storage and tabs:
+  const { ctx: ctx2 } = await load({ session: env.store.session, tabs: [...env.tabs.values()] });
+  assert.equal((await ctx2.resolveTargetTab({ _agent: 'A' }, { updateSticky: false })).id, a.tabId);
+  await assert.rejects(ctx2.checkLease('CLICK_ELEMENT', { _agent: 'B', tabId: a.tabId }), /TAB_LEASED/);
+});
+
+test('debugger sessions are per tab: attaching tab 2 does not detach tab 1', async () => {
+  const { ctx, env } = await load();
+  await ctx.dbgEnsure(1);
+  await ctx.dbgEnsure(2);
+  assert.deepEqual([...env.attached].sort(), [1, 2]);
+  assert.equal(env.log.detach.length, 0);
+  await ctx.dbgEnsure(1); // reused, no second attach
+  assert.equal(env.log.attach.filter((x) => x === 1).length, 1);
+});
+
+test('debugger sessions are capped; the least recently used is detached', async () => {
+  const { ctx, env } = await load();
+  for (let i = 1; i <= 7; i++) await ctx.dbgEnsure(i);
+  assert.equal(env.attached.size, 6);
+  assert.ok(!env.attached.has(1));
+});
+
+test('input is serialized per tab, and different tabs run in parallel', async () => {
+  const { ctx } = await load();
+  const order = [];
+  const job = (name, ms) => () => new Promise((r) => { order.push(`${name}:start`); setTimeout(() => { order.push(`${name}:end`); r(name); }, ms); });
+  await Promise.all([
+    ctx.serializeInput(1, job('t1a', 40)),
+    ctx.serializeInput(1, job('t1b', 5)),
+    ctx.serializeInput(2, job('t2a', 5))
+  ]);
+  // Same tab: t1b only starts after t1a ends. Other tab: t2a starts before t1a ends.
+  assert.ok(order.indexOf('t1b:start') > order.indexOf('t1a:end'), order.join(' '));
+  assert.ok(order.indexOf('t2a:start') < order.indexOf('t1a:end'), order.join(' '));
+});
+
+test('concurrent attaches never exceed the session cap, and same-tab callers share one attach', async () => {
+  const { ctx, env } = await load();
+  await Promise.all([1, 2, 3, 4, 5, 6, 7, 8, 1, 2].map((id) => ctx.dbgEnsure(id)));
+  assert.ok(env.attached.size <= 6, `attached ${env.attached.size}`);
+  assert.equal(env.log.attach.filter((x) => x === 1).length <= 2, true);
+});
+
+test('export_har with clearAfterExport respects leases; plain export does not', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await ctx.checkLease('EXPORT_HAR', { _agent: 'B', tabId: a.tabId });
+  await assert.rejects(ctx.checkLease('EXPORT_HAR', { _agent: 'B', tabId: a.tabId, clearAfterExport: true }), /TAB_LEASED/);
+});
+
+test('checkLease returns the tab it checked, so the command is pinned to it', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  assert.equal(await ctx.checkLease('CLICK_ELEMENT', { _agent: 'A' }), a.tabId);
+  assert.equal(await ctx.checkLease('GET_DOM', { _agent: 'A' }), null);
+});
+
+test('reading another agent\'s tab does not make it your working tab', async () => {
+  const { ctx } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  const b = await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', _agent: 'B' });
+  await ctx.resolveTargetTab({ _agent: 'B', tabId: a.tabId }); // e.g. B screenshots A's tab
+  assert.equal((await ctx.resolveTargetTab({ _agent: 'B' }, { updateSticky: false })).id, b.tabId);
+});
+
+test('closing a tab while the worker is still loading saved state does not resurrect its lease', async () => {
+  const seedTab = { id: 900, url: 'https://x.example', windowId: 1 };
+  const session = { 'xdp.agents': { sticky: { A: 900 }, leases: { 900: { agent: 'A', at: Date.now() } } } };
+  const { ctx, env } = await load({ session, tabs: [seedTab] });
+  env.tabs.delete(900);
+  env.chrome.tabs.onRemoved._fire(900);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await ctx.handleAction('LIST_TAB_LEASES', {})).leases.length, 0);
+});
+
+
+// ------------------------------------------------------------ Do not disturb
+test('do-not-disturb: open_tab never activates the new tab, new windows open unfocused', async () => {
+  const { ctx, env } = await load();
+  await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', background: false, _agent: 'A' });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  assert.ok(env.created.tabs.every((o) => o.active === false), JSON.stringify(env.created.tabs));
+  assert.equal(env.created.windows[0].focused, false);
+});
+
+test('do-not-disturb: navigate without a working tab opens a background tab, never the user tab', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  const r = await ctx.handleAction('NAVIGATE', { url: 'https://agent.example', _agent: 'N' });
+  assert.equal(r.openedNewTab, true);
+  assert.notEqual(r.tabId, mine.id);
+  assert.equal(env.tabs.get(mine.id).url, 'https://mine.example');
+});
+
+test('do-not-disturb: USER_ACTIVE while the user is typing in the focused tab; fine once idle', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: 500 });
+  await assert.rejects(ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id }), /USER_ACTIVE/);
+  await ctx.checkUserActive('GET_DOM', { tabId: mine.id });            // reads are fine
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, vw: 800, vh: 600, userIdleMs: 9000 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id });      // user idle: allowed
+});
+
+test('do-not-disturb: background tabs and unfocused windows are never blocked', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' }); // background tab
+  env.pageStates.set(a.tabId, { v: 4, visible: false, focused: false, userIdleMs: 10 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: a.tabId, _agent: 'A' });
+});
+
+test('do-not-disturb: set_viewport_size refuses the user window, allows an agent window', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  await assert.rejects(ctx.handleAction('SET_VIEWPORT_SIZE', { tabId: mine.id, width: 800, height: 600 }), /USER_ACTIVE/);
+  const w = await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  await ctx.handleAction('SET_VIEWPORT_SIZE', { tabId: w.tabId, width: 800, height: 600, _agent: 'A' });
+  assert.deepEqual(env.created.windowUpdates.map((u) => u[0]), [2]);
+});
+
+test('do-not-disturb off (popup toggle): old behaviour comes back', async () => {
+  const { ctx, env } = await load({ local: { 'xdp.doNotDisturb': false } });
+  await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  assert.equal(env.created.tabs[0].active, true);
+  const mine = env.userTab();
+  env.pageStates.set(mine.id, { v: 4, visible: true, focused: true, userIdleMs: 100 });
+  await ctx.checkUserActive('CLICK_ELEMENT', { tabId: mine.id });
+});
+
+test('agent windows survive a worker restart (set_viewport_size still allowed there)', async () => {
+  const { ctx, env } = await load();
+  const w = await ctx.handleAction('OPEN_TAB', { url: 'https://w.example', newWindow: true, _agent: 'A' });
+  await new Promise((r) => setTimeout(r, 20));
+  const { ctx: ctx2, env: env2 } = await load({ session: env.store.session, tabs: [...env.tabs.values()] });
+  await ctx2.handleAction('SET_VIEWPORT_SIZE', { tabId: w.tabId, width: 800, height: 600, _agent: 'A' });
+  assert.deepEqual(env2.created.windowUpdates.map((u) => u[0]), [2]);
+});
+
+test('a new agent navigating with no working tab is not blocked by another agent tab', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  env.setActive(a.tabId); // the active tab belongs to agent A
+  assert.equal(await ctx.checkLease('NAVIGATE', { url: 'https://n.example', _agent: 'N' }), null);
+  const r = await ctx.handleAction('NAVIGATE', { url: 'https://n.example', _agent: 'N' });
+  assert.equal(r.openedNewTab, true);
+  assert.notEqual(r.tabId, a.tabId);
+});
