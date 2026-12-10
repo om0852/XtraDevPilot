@@ -187,7 +187,22 @@ function withTabEditRetry(fn, attempts = 15) {
     tryOnce(attempts);
   });
 }
-const createTab = (opts) => withTabEditRetry((cb) => chrome.tabs.create(opts, cb));
+// With every Chrome window closed (Chrome still running in the background) tabs.create
+// fails with "No current window": open a window for the agent instead (unfocused with
+// Do not disturb). It counts as an agent window, not the user's.
+const createTab = (opts) => withTabEditRetry((cb) => chrome.tabs.create(opts, cb)).catch((e) => {
+  if (!/no current window/i.test(e.message)) throw e;
+  return new Promise((resolve, reject) => {
+    chrome.windows.create({ url: opts.url, focused: doNotDisturb ? false : opts.active !== false, type: 'normal' }, (win) => {
+      if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+      const tab = win && win.tabs && win.tabs[0];
+      if (!tab) return reject(new Error('Could not open a new window.'));
+      agentWindows.add(win.id);
+      saveAgentState(true);
+      resolve({ ...tab, windowId: win.id });
+    });
+  });
+});
 const updateTab = (id, opts) => withTabEditRetry((cb) => chrome.tabs.update(id, opts, cb));
 
 function getTabById(id) {

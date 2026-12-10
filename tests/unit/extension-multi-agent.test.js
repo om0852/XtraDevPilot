@@ -334,3 +334,12 @@ test('close_tab from a caller with no agent id still respects leases', async () 
   const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
   await assert.rejects(ctx.handleAction('CLOSE_TAB', { tabId: a.tabId }), /TAB_LEASED/);
 });
+
+test('open_tab with every Chrome window closed opens an unfocused agent window', async () => {
+  const { ctx, env } = await load();
+  env.chrome.tabs.create = (o, cb) => { env.chrome.runtime.lastError = { message: 'No current window' }; cb(undefined); env.chrome.runtime.lastError = undefined; };
+  const r = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  assert.ok(r.tabId);
+  assert.equal(env.created.windows.length, 1);
+  assert.equal(env.created.windows[0].focused, false);
+});
