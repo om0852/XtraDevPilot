@@ -436,3 +436,30 @@ test('policy: an agent cannot stop with a reason that blocks resume', async () =
   const r = await ctx.handleAction('RESUME_AUTOMATION', {});
   assert.equal(r.resumed, true);
 });
+
+// ---------------------------------------------------------------- extension audit ring (6.3, 14.10 R6)
+test('audit ring: records are hash-chained, summarized, and exported in order', async () => {
+  const crypto = await import('node:crypto');
+  const { ctx } = await load();
+  await ctx.recordExtensionAudit({ tool: 'type_text', action: 'TYPE_TEXT', args: ctx.self.XdpRedactCore.redactArgs('type_text', { selector: '#p', text: 'topsecret-value' }, 'redacted', { extension: true }), outcome: 'ok' });
+  await ctx.recordExtensionAudit({ tool: 'get_dom_snapshot', action: 'GET_DOM', args: {}, outcome: 'ok' });
+  const { jsonl, lastSeq } = await ctx.exportAuditJsonl();
+  const lines = jsonl.trim().split('\n');
+  assert.equal(lastSeq, 2);
+  assert.equal(JSON.parse(lines[0]).prev, '0'.repeat(64));
+  assert.equal(JSON.parse(lines[1]).prev, crypto.createHash('sha256').update(lines[0]).digest('hex'));
+  assert.ok(!jsonl.includes('topsecret'), 'typed text is never stored');
+  assert.equal(JSON.parse(lines[0]).args.text.len, 15);
+});
+
+test('audit ring: after 5000 records the oldest chunk is overwritten', async () => {
+  const { ctx } = await load();
+  for (let i = 0; i < 5001; i++) ctx.recordExtensionAudit({ tool: 'get_tab_info', action: 'GET_TAB_INFO', outcome: 'ok' });
+  await ctx.recordExtensionAudit({ tool: 'list_tabs', action: 'LIST_TABS', outcome: 'ok' });
+  const { jsonl, lastSeq } = await ctx.exportAuditJsonl();
+  const seqs = jsonl.trim().split('\n').map((l) => JSON.parse(l).seq);
+  assert.equal(lastSeq, 5002);
+  assert.equal(seqs[0], 101, 'chunk 0 (seq 1-100) was overwritten by seq 5001');
+  assert.equal(seqs.at(-1), 5002);
+  assert.equal(seqs.length, 4902);
+});

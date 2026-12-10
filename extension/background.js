@@ -476,6 +476,108 @@ async function enforcePolicy(action, payload) {
   return d;
 }
 
+// ---------------------------------------------------------------------------
+// Extension audit chain (6.3, A.7 #1, 14.10 R6): every command from the bridge is recorded
+// here too, hash-chained, in a ring of 50 chunks x 100 lines in chrome.storage.local, and
+// synced to the bridge (AUDIT_SYNC). This keeps a record even of commands sent by a
+// modified or foreign bridge. Arguments are summarized; text, scripts and files never stored.
+// ---------------------------------------------------------------------------
+const AUDIT_SEQ_KEY = 'xdp.audit.seq', AUDIT_PREV_KEY = 'xdp.audit.prev', AUDIT_ACK_KEY = 'xdp.audit.lastAcked';
+const AUDIT_CHUNK = 100, AUDIT_CHUNKS = 50;
+const AUDIT_GENESIS = '0'.repeat(64);
+let auditEnabledByBridge = true;
+let auditState = null;            // { seq, prev, lastAcked }
+let auditChain = Promise.resolve();
+let auditSyncTimer = null;
+let auditSyncInFlight = false;
+const storageGet = (keys) => new Promise((r) => { try { chrome.storage.local.get(keys, (x) => r(x || {})); } catch (e) { r({}); } });
+const storageSet = (obj) => new Promise((r) => { try { chrome.storage.local.set(obj, () => r()); } catch (e) { r(); } });
+
+async function loadAuditState() {
+  if (auditState) return auditState;
+  const st = await storageGet([AUDIT_SEQ_KEY, AUDIT_PREV_KEY, AUDIT_ACK_KEY]);
+  auditState = { seq: st[AUDIT_SEQ_KEY] || 0, prev: st[AUDIT_PREV_KEY] || AUDIT_GENESIS, lastAcked: st[AUDIT_ACK_KEY] || 0 };
+  return auditState;
+}
+const chunkKey = (seq) => `xdp.audit.ring.${Math.floor((seq - 1) / AUDIT_CHUNK) % AUDIT_CHUNKS}`;
+
+// Serialized through a promise chain, so concurrent completions never lose a record.
+function recordExtensionAudit(fields) {
+  if (!PolicyCore || !auditEnabledByBridge) return Promise.resolve();
+  auditChain = auditChain.then(async () => {
+    const st = await loadAuditState();
+    const seq = st.seq + 1;
+    let rec = { v: 1, src: 'extension', installSessionId: BROWSER_SESSION_ID, ts: new Date().toISOString(), seq, prev: st.prev, ...fields };
+    rec = self.XdpRedactCore ? self.XdpRedactCore.capEvent(rec, 2048) : rec;
+    const line = JSON.stringify(rec);
+    const key = chunkKey(seq);
+    const cur = (await storageGet([key]))[key];
+    // The first line of a chunk starts it afresh (this overwrites the oldest chunk).
+    const chunk = (seq - 1) % AUDIT_CHUNK === 0 || !Array.isArray(cur) ? [] : cur;
+    chunk.push(line);
+    st.seq = seq; st.prev = PolicyCore.sha256Hex(line);
+    await storageSet({ [key]: chunk, [AUDIT_SEQ_KEY]: st.seq, [AUDIT_PREV_KEY]: st.prev });
+    scheduleAuditSync();
+  }).catch((e) => console.error('[DevPilot] audit record failed', e));
+  return auditChain;
+}
+
+async function auditLinesAfter(lastAcked, max) {
+  const st = await loadAuditState();
+  const out = [];
+  const keys = [];
+  for (let s = Math.max(lastAcked + 1, st.seq - AUDIT_CHUNK * AUDIT_CHUNKS + 1); s <= st.seq; s += AUDIT_CHUNK) keys.push(chunkKey(s));
+  keys.push(chunkKey(st.seq));
+  const got = await storageGet([...new Set(keys)]);
+  for (const k of [...new Set(keys)]) {
+    for (const line of got[k] || []) {
+      const m = /"seq":(\d+)/.exec(line);
+      if (m && Number(m[1]) > lastAcked) out.push([Number(m[1]), line]);
+    }
+  }
+  out.sort((a, b) => a[0] - b[0]);
+  return out.slice(0, max).map((x) => x[1]);
+}
+
+function scheduleAuditSync(delay = 1000) {
+  if (auditSyncTimer) return;
+  auditSyncTimer = setTimeout(() => { auditSyncTimer = null; sendAuditSync(); }, delay);
+}
+async function sendAuditSync() {
+  if (auditSyncInFlight || !socket || socket.readyState !== WebSocket.OPEN) return;
+  const st = await loadAuditState();
+  if (st.seq <= st.lastAcked) return;
+  const lines = await auditLinesAfter(st.lastAcked, 200);
+  if (!lines.length) return;
+  auditSyncInFlight = true;
+  try { socket.send(JSON.stringify({ type: 'AUDIT_SYNC', lines })); } catch (e) { auditSyncInFlight = false; }
+  setTimeout(() => { auditSyncInFlight = false; }, 10000); // no ack in 10 s: allow a retry
+}
+async function onAuditAck(lastAckedSeq) {
+  auditSyncInFlight = false;
+  const st = await loadAuditState();
+  if (typeof lastAckedSeq === 'number') { st.lastAcked = lastAckedSeq; await storageSet({ [AUDIT_ACK_KEY]: lastAckedSeq }); }
+  if (st.seq > st.lastAcked) scheduleAuditSync(50);
+}
+async function exportAuditJsonl() {
+  const st = await loadAuditState();
+  const lines = await auditLinesAfter(0, AUDIT_CHUNK * AUDIT_CHUNKS);
+  return { jsonl: lines.join('\n') + (lines.length ? '\n' : ''), lastSeq: st.seq };
+}
+
+// The tab a command acted on, for the reply's meta and the audit record.
+async function commandTabUrl(action, payload, result) {
+  try {
+    if ((action === 'OPEN_TAB' || action === 'NAVIGATE') && result && result.url) return result.url;
+    const tool = PolicyCore && PolicyCore.ACTION_TOOL[action];
+    if (!tool || tool === PolicyCore.INTERNAL || PolicyCore.TOOL_CATEGORY[tool] === 'meta') return null;
+    if (POLICY_URL_EXEMPT.has(action)) return null;
+    const tab = await resolveTargetTab(payload, { updateSticky: false });
+    return tab ? (tab.url || null) : null;
+  } catch (e) { return null; }
+}
+function originOfUrl(u) { try { const x = new URL(u); return x.origin === 'null' ? x.protocol : x.origin; } catch (e) { return null; } }
+
 // session.maxMinutes: counted from the first command after the last resume (6.2).
 async function checkSessionLimit(action) {
   if (!PolicyCore || !policyActive()) return;
@@ -558,14 +660,27 @@ function connectWebSocket() {
   socket.onmessage = async (event) => {
     try {
       const message = JSON.parse(event.data);
-      if ((message.type === 'HELLO_ACK' || message.type === 'POLICY_NODE_LAYERS') && Array.isArray(message.nodeLayers)) {
-        applyNodeLayers(message.nodeLayers);
+      if (message.type === 'HELLO_ACK' || message.type === 'POLICY_NODE_LAYERS') {
+        if (Array.isArray(message.nodeLayers)) applyNodeLayers(message.nodeLayers);
+        if (typeof message.auditEnabled === 'boolean') auditEnabledByBridge = message.auditEnabled;
+        if (message.type === 'HELLO_ACK') {
+          // The bridge knows what it already has; send the rest (A.4).
+          loadAuditState().then(async (st) => {
+            if (typeof message.lastAckedSeq === 'number') { st.lastAcked = Math.min(message.lastAckedSeq, st.seq); await storageSet({ [AUDIT_ACK_KEY]: st.lastAcked }); }
+            scheduleAuditSync(200);
+          });
+        }
         return;
       }
+      if (message.type === 'AUDIT_ACK') { onAuditAck(message.lastAckedSeq); return; }
       if (message.type === 'HELLO_REJECTED') { helloRejected = true; return; }
       if (!message.id || !message.action) return;
 
       const { id, action, ...payload } = message;
+      const cmdT0 = Date.now();
+      const cmdTool = PolicyCore ? PolicyCore.ACTION_TOOL[action] : null;
+      const auditThis = cmdTool !== (PolicyCore && PolicyCore.INTERNAL);
+      const auditArgs = PolicyCore && self.XdpRedactCore ? self.XdpRedactCore.redactArgs(cmdTool, payload, 'redacted', { extension: true }) : {};
 
       try {
         await policyReady;
@@ -581,10 +696,15 @@ function connectWebSocket() {
         await checkUserActive(action, payload);
         if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
         let result = await handleAction(action, payload);
-        socket.send(JSON.stringify({ id, result }));
+        const tabUrl = await commandTabUrl(action, payload, result);
+        socket.send(JSON.stringify({ id, result, ...(tabUrl ? { meta: { tabUrl } } : {}) }));
+        if (auditThis) recordExtensionAudit({ tool: cmdTool || null, action, agent: payload._agent || null, tabOrigin: tabUrl ? originOfUrl(tabUrl) : null, args: auditArgs, decision: 'allow', outcome: 'ok', errorCode: null, durationMs: Date.now() - cmdT0 });
       } catch (err) {
         const m = /^\[([A-Z_]+)\]/.exec(err.message || '');
-        socket.send(JSON.stringify({ id, error: err.message, ...(m ? { errorCode: m[1] } : {}) }));
+        const tabUrl = await commandTabUrl(action, payload, null);
+        socket.send(JSON.stringify({ id, error: err.message, ...(m ? { errorCode: m[1] } : {}), ...(tabUrl ? { meta: { tabUrl } } : {}) }));
+        const denied = m && /^(POLICY_DENIED|POLICY_UNAVAILABLE|CONFIRMATION_DENIED|UNKNOWN_ACTION)$/.test(m[1]);
+        if (auditThis) recordExtensionAudit({ tool: cmdTool || null, action, agent: payload._agent || null, tabOrigin: tabUrl ? originOfUrl(tabUrl) : null, args: auditArgs, decision: denied ? 'deny' : 'allow', rule: denied ? String(err.message).slice(0, 300) : null, outcome: 'error', errorCode: m ? m[1] : 'TOOL_ERROR', durationMs: Date.now() - cmdT0 });
       }
 
     } catch (e) {
@@ -2871,6 +2991,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try { chrome.storage.local.set({ [DND_KEY]: doNotDisturb }); } catch (e) {}
     sendResponse({ doNotDisturb });
     return false;
+  }
+  if (message && message.type === 'XDP_EXPORT_AUDIT') {
+    exportAuditJsonl().then(sendResponse, (e) => sendResponse({ error: String(e && e.message || e) }));
+    return true;
   }
   if (message && message.type === 'XDP_GET_STATE') {
     Promise.all([stopReady, dndReady, policyReady]).then(() => sendResponse({ ...stopState, stopReason: stopState.reason, doNotDisturb, userScripts: userScriptsReady(),
