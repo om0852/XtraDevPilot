@@ -503,8 +503,24 @@ function flashInteractionHighlight(element) {
   }, 800);
 }
 
+// Depth used to stop at 5 levels, which on real pages (Hacker News, Wikipedia) cut off
+// nearly all content. Now: up to 40 levels, wrappers collapsed, and a node budget so a
+// huge page stays bounded (the root then carries truncated:true).
+const AX_MAX_DEPTH = 40;
+const AX_NODE_BUDGET = 2500;
+let axBudget = AX_NODE_BUDGET;
+let axTruncated = false;
+function buildAccessibilityTreeRoot(element = document.body) {
+  axBudget = AX_NODE_BUDGET;
+  axTruncated = false;
+  const tree = buildAccessibilityTree(element, 0);
+  if (tree && axTruncated) tree.truncated = true;
+  return tree;
+}
+
 function buildAccessibilityTree(element = document.body, depth = 0) {
-  if (!element || depth > 5) return null;
+  if (!element || depth > AX_MAX_DEPTH) return null;
+  if (axBudget <= 0) { axTruncated = true; return null; }
   const tag = element.tagName ? element.tagName.toLowerCase() : '';
   if (['script', 'style', 'svg', 'noscript', 'iframe'].includes(tag)) return null;
 
@@ -531,9 +547,12 @@ function buildAccessibilityTree(element = document.body, depth = 0) {
   }
 
   if (!isInteractive && children.length === 0 && !label) return null;
+  // Hidden elements are not part of what a user (or agent) can act on.
+  if (!isInteractive && element.getAttribute && element.getAttribute('aria-hidden') === 'true') return null;
   // A plain wrapper (no role, id, label or text of its own) around one node adds nothing.
   if (!isInteractive && !label && !id && !element.hasAttribute('role') && children.length === 1 && depth > 0) return children[0];
 
+  axBudget--;
   return {
     node: `${tag}${id}`,
     role,
@@ -1424,7 +1443,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'GET_AX_TREE') {
     try {
       ensureMcpBadge();
-      const axTree = buildAccessibilityTree(document.body);
+      const axTree = buildAccessibilityTreeRoot(document.body);
       sendResponse({ result: axTree });
     } catch (e) {
       sendResponse({ error: e.message });
