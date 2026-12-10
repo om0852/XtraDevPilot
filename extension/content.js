@@ -2602,7 +2602,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           direction,
           scrollX: isWindow ? window.scrollX : target.scrollLeft,
           scrollY: isWindow ? window.scrollY : target.scrollTop,
-          maxScrollY: isWindow ? document.body.scrollHeight : target.scrollHeight
+          maxScrollY: isWindow
+            ? Math.max(0, Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) - window.innerHeight)
+            : Math.max(0, target.scrollHeight - target.clientHeight)
         }
       });
     } catch (e) {
@@ -2662,7 +2664,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
       }
 
-      sendResponse({ result: { count: data.length, data } });
+      // Schema.org JSON-LD (products, articles, events...) in auto mode on the whole page.
+      const result = { count: data.length, data };
+      if (!request.targetSelector && (!request.type || request.type === 'auto' || request.type === 'jsonld')) {
+        const jsonLd = [];
+        for (const sc of document.querySelectorAll('script[type="application/ld+json"]')) {
+          if (jsonLd.length >= 20) break;
+          try { const v = JSON.parse(sc.textContent || ''); if (Array.isArray(v)) jsonLd.push(...v.slice(0, 20 - jsonLd.length)); else jsonLd.push(v); } catch (e) {}
+        }
+        if (jsonLd.length) result.jsonLd = jsonLd;
+        if (request.type === 'jsonld') { result.data = jsonLd; result.count = jsonLd.length; }
+      }
+      sendResponse({ result });
     } catch (e) {
       sendResponse({ error: `Structured data extraction failed: ${e.message}` });
     }
@@ -2789,12 +2802,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           }
           if (!selector) selector = target.tagName.toLowerCase();
 
+          const tag = target.tagName.toLowerCase();
+          const inputType = (target.type || '').toLowerCase();
+          const toggle = tag === 'input' && (inputType === 'checkbox' || inputType === 'radio');
           if (e.type === 'click') {
-            window.__DEVPILOT_RECORDING__.events.push({
-              type: 'click',
-              selector,
-              timestamp: Date.now()
-            });
+            // A checkbox or radio is recorded once, as check/uncheck (its change event is
+            // skipped below); clicks on a select or file input add nothing a test needs.
+            if (tag === 'select' || (tag === 'input' && inputType === 'file')) return;
+            window.__DEVPILOT_RECORDING__.events.push(toggle
+              ? { type: target.checked ? 'check' : 'uncheck', selector, timestamp: Date.now() }
+              : { type: 'click', selector, timestamp: Date.now() });
+          } else if (e.type === 'change' && toggle) {
+            return;
+          } else if (e.type === 'change' && tag === 'select') {
+            window.__DEVPILOT_RECORDING__.events.push({ type: 'select', selector, value: target.multiple ? [...target.selectedOptions].map((o) => o.value) : target.value, timestamp: Date.now() });
+          } else if (e.type === 'change' && tag === 'input' && inputType === 'file') {
+            window.__DEVPILOT_RECORDING__.events.push({ type: 'files', selector, names: [...(target.files || [])].map((f) => f.name), timestamp: Date.now() });
           } else if (e.type === 'change' || (e.type === 'input' && target.tagName.toLowerCase() === 'textarea')) {
             // Never store what is typed into a password field: the generated test
             // reads it from an environment variable instead.
@@ -2842,6 +2865,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         for (const evt of rec.events) {
           if (evt.type === 'click') {
             script += `  await page.click(${lit(evt.selector)});\n`;
+          } else if (evt.type === 'check' || evt.type === 'uncheck') {
+            script += `  await page.${evt.type}(${lit(evt.selector)});\n`;
+          } else if (evt.type === 'select') {
+            const v = Array.isArray(evt.value) ? `[${evt.value.map(lit).join(', ')}]` : lit(evt.value);
+            script += `  await page.selectOption(${lit(evt.selector)}, ${v});\n`;
+          } else if (evt.type === 'files') {
+            // The test can't know where the files live: point it at your own copies.
+            script += `  await page.setInputFiles(${lit(evt.selector)}, [${(evt.names || []).map((n) => lit('path/to/' + n)).join(', ')}]);\n`;
           } else if (evt.type === 'type') {
             if (evt.secret) {
               secretN++;

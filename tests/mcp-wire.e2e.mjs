@@ -55,12 +55,12 @@ srv.stdout.on('data', (d) => {
   }
 });
 let rpcId = 100;
-function rpc(method, params) {
+function rpc(method, params, waitMs = 8000) {
   const id = rpcId++;
   srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  return new Promise((res, rej) => { waiters.set(id, res); setTimeout(() => rej(new Error('rpc timeout ' + method)), 8000); });
+  return new Promise((res, rej) => { waiters.set(id, res); setTimeout(() => rej(new Error('rpc timeout ' + method)), waitMs); });
 }
-const callTool = (name, args) => rpc('tools/call', { name, arguments: args });
+const callTool = (name, args, waitMs) => rpc('tools/call', { name, arguments: args }, waitMs);
 
 // --- fake extension ---
 const received = [];
@@ -380,6 +380,21 @@ try {
   check('agentId itself is not forwarded as a tool argument', !('agentId' in sub), Object.keys(sub));
   await callTool('open_tab', { url: 'https://example.com', newWindow: true, agentId: 'w' });
   check('open_tab passes newWindow', lastOf('OPEN_TAB').newWindow === true, lastOf('OPEN_TAB'));
+
+  // The extension opened the tab but answered too late: return that tab, not an error
+  // (an agent that sees the error opens a duplicate).
+  holdNext = (msg, sock) => {
+    holdNext = (m2, s2) => s2.send(JSON.stringify({ id: m2.id, result: [
+      { id: 7, url: 'https://slow.example/', working: false, mine: true },
+      { id: 8, url: 'https://slow.example/', status: 'loading', working: true, mine: true, leasedBy: 'k' }
+    ] }));
+  };
+  const slow = await callTool('open_tab', { url: 'https://slow.example', timeoutMs: 1 }, 15000);
+  const slowText = textOf(slow);
+  check('open_tab timeout: returns the tab that was opened instead of an error', /"tabId":\s*8/.test(slowText) && /do not open it again/.test(slowText) && !slow.result.isError, slowText);
+  holdNext = (msg) => { holdNext = (m2, s2) => s2.send(JSON.stringify({ id: m2.id, result: [{ id: 9, url: 'https://other.example/', working: true, mine: true }] })); };
+  const slow2 = await callTool('open_tab', { url: 'https://slow2.example', timeoutMs: 1 }, 15000);
+  check('open_tab timeout: no matching tab -> the timeout error stays', /TIMEOUT|Timeout/.test(textOf(slow2)), textOf(slow2));
   await callTool('claim_tab', { tabId: 5, force: true, agentId: 'w' });
   check('claim_tab -> CLAIM_TAB with tabId/force/agent', lastOf('CLAIM_TAB').tabId === 5 && lastOf('CLAIM_TAB').force === true && /:w$/.test(lastOf('CLAIM_TAB')._agent), lastOf('CLAIM_TAB'));
   await callTool('release_tab', {});

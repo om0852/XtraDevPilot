@@ -903,6 +903,16 @@ async function listBrowsers() {
   });
 }
 
+// After an open_tab timeout: the calling agent's working tab, if it shows the URL asked for.
+async function findOpenedTab(url) {
+  let tabs;
+  try { tabs = await askExtension('LIST_TABS', {}); } catch (e) { return null; }
+  if (!Array.isArray(tabs)) return null;
+  const want = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/\/$/, ''); } catch (e) { return String(u || ''); } };
+  const target = want(url);
+  return tabs.find((t) => t.working && t.mine !== false && (want(t.url) === target || want(t.pendingUrl) === target)) || null;
+}
+
 function computeTimeout(action, payload) {
   let timeoutMs = 15000;
   if (action === 'WAIT_FOR_CLICK') timeoutMs = 60000;
@@ -915,6 +925,12 @@ function computeTimeout(action, payload) {
   // Long-running input gestures (holds, paths, auto-scroll drags, typing).
   const LONG_INPUT = { MOUSE_ACTION: 30000, TOUCH_ACTION: 30000, PRESS_KEYS: 30000, DROP_FILES: 30000 };
   if (LONG_INPUT[action]) timeoutMs = Math.max(timeoutMs, LONG_INPUT[action] + (payload.timeoutMs || 0));
+  // open_tab / navigate wait in the extension for the page to load (12 s by default,
+  // 25 s at most). Leave room past that wait, so the extension's own answer (with
+  // "still loading" when it gives up) always arrives before this timeout.
+  if (action === 'OPEN_TAB' || action === 'NAVIGATE') {
+    timeoutMs = Math.max(timeoutMs, Math.min(Number(payload.timeoutMs) || 12000, 25000) + 8000);
+  }
   if (action === 'TYPE_TEXT' && payload.keystrokes) {
     const per = (payload.delayMs != null ? Number(payload.delayMs) : 35) + 60;
     timeoutMs = Math.max(timeoutMs, String(payload.text || '').length * per + 8000);
@@ -1511,7 +1527,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'get_network_logs',
-        description: 'Get recent network requests made by the active browser tab. Use this to debug failed API calls, 404s, or inspect payloads.',
+        description: 'Get recent network requests of the working tab (or tabId): API calls (fetch/XHR), page and frame loads, and every failed request of any type (HTTP 4xx/5xx or network error, e.g. a missing image or script). Use it to debug failed API calls and 404s; export_har has every request with headers.',
         inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
       },
       {
@@ -1553,12 +1569,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'extract_structured_data',
-        description: 'Extracts structured data from HTML tables, lists, or repeated card grids into clean JSON. Ideal for scraping dashboards, financial data, and product lists.',
+        description: 'Extracts structured data from HTML tables, lists, or repeated card grids into clean JSON. Ideal for scraping dashboards, financial data, and product lists. In auto mode on the whole page it also returns the page\'s schema.org JSON-LD as jsonLd; type "jsonld" returns only that.',
         inputSchema: {
           type: 'object',
           properties: {
             targetSelector: { type: 'string', description: 'CSS selector of the table, list, or container element' },
-            type: { type: 'string', enum: ['auto', 'table', 'cards', 'list'], description: 'Data structure type (default: auto)' },
+            type: { type: 'string', enum: ['auto', 'table', 'cards', 'list', 'jsonld'], description: 'Data structure type (default: auto)' },
             itemSelector: { type: 'string', description: 'Optional CSS selector for items within a card grid (e.g. ".product-card")' },
             tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
           }
@@ -2236,7 +2252,16 @@ async function handleToolCallInner(request, __t0, __audit) {
         result = await askExtension('CLOSE_TAB', { tabId: args.tabId, tabIds: args.tabIds, force: args.force });
         break;
       case 'open_tab':
-        result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
+        try {
+          result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
+        } catch (err) {
+          // The extension opens the tab before it waits for the page, so a timeout here
+          // usually means the tab exists. Return it instead of an error, or the agent
+          // retries and opens a second tab.
+          const found = /Timeout waiting for extension/.test(String(err && err.message)) ? await findOpenedTab(args.url) : null;
+          if (!found) throw err;
+          result = { tabId: found.id, url: found.url, status: found.status, leasedTo: found.leasedBy, note: 'The browser was slow to confirm, but the tab was opened: use this tabId and do not open it again.' };
+        }
         break;
       case 'claim_tab':
       case 'release_tab':
