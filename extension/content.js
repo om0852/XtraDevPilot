@@ -266,6 +266,30 @@ function findElementCss(selector, root = document) {
     } catch (e) {}
   }
 
+  // 7. Open shadow roots (web components): the plain selector inside each shadow tree.
+  //    Only reached when nothing matched above, so normal pages pay nothing.
+  const inShadow = queryOpenShadowRoots(root, selector);
+  if (inShadow) return inShadow;
+
+  return null;
+}
+
+// Depth-first search of open shadow roots below `root` for a CSS selector.
+function queryOpenShadowRoots(root, selector, depth = 0) {
+  if (depth > 8) return null;
+  const base = root.nodeType === 9 ? root.documentElement : root;
+  if (!base) return null;
+  const walker = (base.ownerDocument || document).createTreeWalker(base, NodeFilter.SHOW_ELEMENT);
+  let n = base;
+  while (n) {
+    const sr = n.shadowRoot;
+    if (sr) {
+      try { const hit = sr.querySelector(selector); if (hit) return hit; } catch (e) { return null; }
+      const deeper = queryOpenShadowRoots(sr, selector, depth + 1);
+      if (deeper) return deeper;
+    }
+    n = walker.nextNode();
+  }
   return null;
 }
 
@@ -745,6 +769,22 @@ async function simulateMouseAction(options = {}) {
 
   if (action === 'move') {
     updateVirtualCursor(baseInit.clientX, baseInit.clientY, 'move');
+    // Hover: real pointers fire over/enter on the new element and out/leave on the
+    // old one; hover menus listen for those, not for mousemove.
+    const prev = window.__xdpHoverEl;
+    if (prev && prev !== targetEl && prev.isConnected) {
+      prev.dispatchEvent(new PointerEvent('pointerout', { ...pointerInit, relatedTarget: targetEl }));
+      prev.dispatchEvent(new MouseEvent('mouseout', { ...baseInit, relatedTarget: targetEl }));
+      prev.dispatchEvent(new PointerEvent('pointerleave', { ...pointerInit, bubbles: false, relatedTarget: targetEl }));
+      prev.dispatchEvent(new MouseEvent('mouseleave', { ...baseInit, bubbles: false, relatedTarget: targetEl }));
+    }
+    if (prev !== targetEl) {
+      targetEl.dispatchEvent(new PointerEvent('pointerover', { ...pointerInit, relatedTarget: prev || null }));
+      targetEl.dispatchEvent(new MouseEvent('mouseover', { ...baseInit, relatedTarget: prev || null }));
+      targetEl.dispatchEvent(new PointerEvent('pointerenter', { ...pointerInit, bubbles: false }));
+      targetEl.dispatchEvent(new MouseEvent('mouseenter', { ...baseInit, bubbles: false }));
+      window.__xdpHoverEl = targetEl;
+    }
     targetEl.dispatchEvent(new PointerEvent('pointermove', pointerInit));
     targetEl.dispatchEvent(new MouseEvent('mousemove', baseInit));
     return { status: 'moved', x: baseInit.clientX, y: baseInit.clientY, target: targetEl.tagName };
@@ -1586,25 +1626,47 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const clientY = Math.round(rect.top + rect.height / 2);
           updateVirtualCursor(clientX, clientY, 'click');
 
+          // Synthetic path (background tabs): honour button, click count and modifiers,
+          // and fire the events real input would (contextmenu, dblclick). SVG elements
+          // have no .click(), so dispatch a click event instead.
+          const btnName = String(request.button || 'left');
+          const button = btnName === 'right' ? 2 : btnName === 'middle' ? 1 : 0;
+          const buttonsMask = button === 2 ? 2 : button === 1 ? 4 : 1;
+          const clicks = Math.max(1, Math.min(3, Number(request.clicks) || 1));
           const baseInit = {
             clientX,
             clientY,
             screenX: clientX,
             screenY: clientY,
-            button: 0,
-            buttons: 1,
+            button,
+            buttons: buttonsMask,
             bubbles: true,
             cancelable: true,
             composed: true,
-            view: window
+            view: window,
+            ctrlKey: !!request.ctrlKey,
+            shiftKey: !!request.shiftKey,
+            altKey: !!request.altKey,
+            metaKey: !!request.metaKey
           };
-
-          el.dispatchEvent(new PointerEvent('pointerdown', { ...baseInit, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
-          el.dispatchEvent(new MouseEvent('mousedown', baseInit));
-          if (typeof el.focus === 'function') el.focus();
-          el.dispatchEvent(new PointerEvent('pointerup', { ...baseInit, pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: 0 }));
-          el.dispatchEvent(new MouseEvent('mouseup', { ...baseInit, buttons: 0 }));
-          el.click();
+          el.dispatchEvent(new PointerEvent('pointerover', { ...baseInit, buttons: 0, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+          el.dispatchEvent(new MouseEvent('mouseover', { ...baseInit, buttons: 0 }));
+          for (let i = 1; i <= clicks; i++) {
+            el.dispatchEvent(new PointerEvent('pointerdown', { ...baseInit, detail: i, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            el.dispatchEvent(new MouseEvent('mousedown', { ...baseInit, detail: i }));
+            if (i === 1 && typeof el.focus === 'function') el.focus();
+            el.dispatchEvent(new PointerEvent('pointerup', { ...baseInit, detail: i, pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: 0 }));
+            el.dispatchEvent(new MouseEvent('mouseup', { ...baseInit, detail: i, buttons: 0 }));
+            if (button === 2) {
+              el.dispatchEvent(new MouseEvent('contextmenu', { ...baseInit, detail: i, buttons: 0 }));
+            } else if (button === 0) {
+              if (typeof el.click === 'function' && !request.ctrlKey && !request.shiftKey && !request.altKey && !request.metaKey && i === 1) el.click();
+              else el.dispatchEvent(new MouseEvent('click', { ...baseInit, detail: i, buttons: 0 }));
+            } else {
+              el.dispatchEvent(new MouseEvent('auxclick', { ...baseInit, detail: i, buttons: 0 }));
+            }
+          }
+          if (clicks >= 2 && button === 0) el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2, buttons: 0 }));
           sendResponse({ result: `Element ${request.selector} clicked successfully.` });
         } else {
           sendResponse({ error: `Element not found: ${request.selector}` });
@@ -1638,13 +1700,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (el) {
           flashInteractionHighlight(el);
           if (typeof el.scrollIntoView === 'function') {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.scrollIntoView({ behavior: document.visibilityState === 'visible' ? 'smooth' : 'auto', block: 'center' });
           }
           try {
             const r = el.getBoundingClientRect();
             updateVirtualCursor(Math.round(r.left + Math.min(r.width / 2, 40)), Math.round(r.top + r.height / 2), 'click');
           } catch (e) {}
-          setNativeValue(el, request.text);
+          // append:true keeps what is already there (the synthetic path used to replace it).
+          let text = request.text == null ? '' : String(request.text);
+          if (request.append) {
+            const current = el.isContentEditable ? (el.textContent || '') : (el.value != null ? String(el.value) : '');
+            text = current + text;
+          }
+          setNativeValue(el, text);
           sendResponse({ result: `Typed text into ${selector || (el.tagName ? el.tagName.toLowerCase() : 'activeElement')}` });
         } else {
           sendResponse({ error: `Element not found: ${selector}` });
@@ -2363,6 +2431,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         else if (direction === 'up') target.scrollTop -= amount;
         else if (direction === 'bottom') target.scrollTop = target.scrollHeight;
         else if (direction === 'top') target.scrollTop = 0;
+      }
+      // Chrome dispatches scroll events on the next animation frame, which never comes in
+      // a background tab, so infinite-scroll / lazy-load listeners never ran. Fire it.
+      if (document.visibilityState !== 'visible') {
+        (isWindow ? window : target).dispatchEvent(new Event('scroll', { bubbles: !isWindow }));
+        if (isWindow) document.dispatchEvent(new Event('scroll'));
       }
 
       sendResponse({

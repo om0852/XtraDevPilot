@@ -2084,7 +2084,41 @@ async function evaluateViaDebugger(payload) {
   }
 }
 
+// Actions safe to repeat when a navigation tears the page down mid-request
+// ("message channel closed"): they only read or wait.
+const RETRY_ON_NAVIGATION = new Set(['WAIT_FOR_ELEMENT', 'GET_DOM', 'GET_CLEAN_DOM', 'GET_AX_TREE', 'PAGE_STATE',
+  'EXTRACT_STRUCTURED_DATA', 'EXTRACT_JOB_DETAILS', 'ASSERT_ELEMENT_STATE', 'GET_STORAGE', 'GET_WEB_VITALS',
+  'RUN_ACCESSIBILITY_AUDIT', 'RUN_SECURITY_AUDIT', 'DOWNLOAD_PAGE_HTML']);
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => chrome.tabs.get(tabId, (t) => {
+      if (chrome.runtime.lastError || !t) return resolve(false);
+      if (t.status === 'complete') return resolve(true);
+      if (Date.now() > deadline) return resolve(false);
+      setTimeout(check, 150);
+    });
+    check();
+  });
+}
+
 async function askContentScript(action, payload = {}) {
+  try {
+    return await askContentScriptOnce(action, payload);
+  } catch (err) {
+    const msg = String((err && err.message) || err);
+    if (!RETRY_ON_NAVIGATION.has(action) || !/message channel closed|message port closed|back\/forward cache/i.test(msg)) throw err;
+    // The page navigated while we were asking it: wait for the new page, then ask again.
+    const tab = await resolveTargetTab({ ...payload, _noSticky: true });
+    const budget = Math.max(1000, Number(payload.timeoutMs) || 10000);
+    await waitForTabComplete(tab.id, budget);
+    await sleep(150);
+    return await askContentScriptOnce(action, { ...payload, tabId: tab.id });
+  }
+}
+
+async function askContentScriptOnce(action, payload = {}) {
   // Resolve the working tab up front (explicit tabId > sticky tab > active tab),
   // so no command silently follows whatever tab the user switched to.
   const resolvedTab = await resolveTargetTab(payload);
