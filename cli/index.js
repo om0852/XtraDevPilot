@@ -9,11 +9,15 @@ import { scanEndpoints } from '../src/reconstruction/endpoint-scanner.js';
 import { buildReaEvidenceBundle, exportReaEvidenceToFile } from '../src/bridge/rea-exporter.js';
 import { saveSources } from '../src/io/files.js';
 import { redactHarHeaders } from '../src/redact/index.js';
-import { resolveWithin } from '../src/util/safe-path.js';
 import { loadLicense, verifyLicense, userLicensePath } from '../src/license/index.js';
+import * as policy from '../src/policy/index.js';
+import { createAuditLog, auditDir } from '../src/audit/index.js';
 
-const readPath = (p) => resolveWithin(undefined, p, { mode: 'read' });
-const writePath = (p) => resolveWithin(undefined, p, { mode: 'write' });
+// Agent-supplied paths: the built-in deny list plus the files.readRoots / writeRoots of the
+// machine and user policy (offline the CLI cannot see the browser's managed policy; the
+// machine policy is authoritative there, 14.8 M7).
+const readPath = (p) => policy.checkPath(p, 'read');
+const writePath = (p) => policy.checkPath(p, 'write');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -247,6 +251,82 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
   }
 
   // License: works without a browser or bridge.
+  if (command === 'policy') {
+    const sub = (positional[1] || 'show').toLowerCase();
+    const isJsonOut = !!flags.json;
+    if (sub === 'validate') {
+      const file = positional[2];
+      if (!file) { console.error(fmt.error('Usage: xtradevpilot policy validate <policy.json> [--json]')); return 2; }
+      let doc;
+      try { doc = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')); } catch (e) {
+        if (isJsonOut) fmt.printJson({ valid: false, error: `not valid JSON: ${e.message}` });
+        else console.error(fmt.error(`Not valid JSON: ${e.message}`));
+        return 2;
+      }
+      const v = policy.validatePolicy(doc, 'user');
+      if (isJsonOut) fmt.printJson(v.ok ? { valid: true, effective: policy.core.effective([policy.core.defaultLayer(), v.layer]) } : { valid: false, error: v.error });
+      else if (v.ok) console.log(fmt.success(`${file} is a valid policy.`));
+      else console.error(fmt.error(v.error));
+      return v.ok ? 0 : 2;
+    }
+    if (sub === 'show') {
+      // The running bridge knows the browsers' managed policies too; otherwise show local layers.
+      let report = null;
+      const pc = new BridgeClient(parseInt(flags.port || process.env.XTRADEVPILOT_PORT, 10) || 42819, '127.0.0.1', undefined, { token: typeof flags.token === 'string' ? flags.token : undefined });
+      try { report = await pc.call('GET_POLICY', {}, 4000); } catch (e) {}
+      try { if (typeof pc.close === 'function') pc.close(); else if (pc.ws) pc.ws.close(); } catch (e) {}
+      if (!report) {
+        const node = policy.loadNodePolicy({ force: true });
+        report = { layers: node.docs, hash: node.hash, errors: node.errors.map((e) => e.error), files: policy.policyFiles(), effective: { node: policy.core.effective(node.layers) }, source: 'local files (no bridge running)' };
+      }
+      if (isJsonOut) fmt.printJson(report);
+      else {
+        console.log(fmt.info(`Policy layers: ${report.layers.length ? report.layers.map((l) => l.source).join(', ') : 'none (built-in defaults only)'}`));
+        if (report.files) console.log(fmt.dim(`Machine file: ${report.files.machine}\nUser file:    ${report.files.user}`));
+        for (const e of report.errors || []) console.error(fmt.error(e));
+        console.log(JSON.stringify(report.effective, null, 2));
+      }
+      return report.errors && report.errors.length ? 2 : 0;
+    }
+    console.error(fmt.error('Usage: xtradevpilot policy show|validate <file> [--json]'));
+    return 2;
+  }
+
+  if (command === 'audit') {
+    const sub = (positional[1] || 'tail').toLowerCase();
+    const isJsonOut = !!flags.json;
+    const dir = auditDir();
+    const log = createAuditLog({ dir, readOnly: true });
+    if (sub === 'tail') {
+      const n = Math.max(1, Math.min(10000, parseInt(flags.n || flags.lines || '20', 10) || 20));
+      const records = log.tail(n, { extension: typeof flags.extension === 'string' ? flags.extension : undefined });
+      if (isJsonOut) fmt.printJson(records);
+      else for (const r of records) {
+        const what = r.event ? `[${r.event}]` : `${r.tool || r.action || '?'} ${r.outcome || ''}${r.errorCode ? ' ' + r.errorCode : ''}`;
+        console.log(`${r.ts}  #${r.seq}  ${what}${r.decision === 'deny' ? '  DENIED ' + (r.rule || '') : ''}${r.tabOrigin ? '  ' + r.tabOrigin : ''}${r.client ? '  (' + r.client.name + ')' : ''}`);
+      }
+      return 0;
+    }
+    if (sub === 'verify') {
+      let names = [];
+      try { names = fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl')); } catch (e) {}
+      if (!names.length) {
+        if (isJsonOut) fmt.printJson({ ok: false, reason: 'no audit files', dir });
+        else console.error(fmt.error(`No audit files in ${dir}.`));
+        return 4;
+      }
+      const v = log.verify({ from: typeof flags.from === 'string' ? flags.from : undefined });
+      if (isJsonOut) fmt.printJson({ ...v, dir });
+      else for (const c of v.chains) {
+        if (c.brokenAt) console.error(fmt.error(`${c.chain}: BROKEN at ${c.brokenAt.file}${c.brokenAt.seq ? ' seq ' + c.brokenAt.seq : ''} (${c.brokenAt.reason})`));
+        else console.log(fmt.success(`${c.chain}: ${c.checked} records, chain intact`));
+      }
+      return v.ok ? 0 : 3;
+    }
+    console.error(fmt.error('Usage: xtradevpilot audit tail [-n 20] [--json] [--extension <id>] | audit verify [--from YYYY-MM-DD] [--json]'));
+    return 2;
+  }
+
   if (command === 'license') {
     const sub = (positional[1] || 'status').toLowerCase();
     const isJsonOut = !!flags.json;
@@ -647,7 +727,7 @@ Always leverage Xtra DevPilot for browser automation, DOM inspection, form filli
         const fileName = path.basename(resolvedPath);
         const selector = flags.selector || flags.s || 'input[type="file"]';
 
-        const res = await client.call('UPLOAD_FILE', { selector, base64, fileName, mimeType: 'application/octet-stream', tabId });
+        const res = await client.call('UPLOAD_FILE', { selector, base64, fileName, mimeType: 'application/octet-stream', tabId, _srcPaths: [resolvedPath] });
         if (isJson) fmt.printJson({ status: 'success', file: resolvedPath, result: res });
         else console.log(fmt.success(`Uploaded ${fileName} to '${selector}'`));
         return 0;

@@ -86,6 +86,11 @@ export class BridgeClient {
         const onMessage = (data) => {
           let msg;
           try { msg = JSON.parse(messageText(data)); } catch (e) { return; }
+          if (msg.type === 'AUTH_RESULT' || msg.type === 'POLICY_LAYERS') {
+            // Actions that may wait for a policy confirmation get 80 s (14.10 R7).
+            if (Array.isArray(msg.confirmActions)) this.confirmActions = new Set(msg.confirmActions);
+            if (msg.type === 'POLICY_LAYERS') return;
+          }
           if (msg.type === 'AUTH_RESULT') {
             if (msg.ok) done();
             else done(new Error(`[UNAUTHORIZED] The bridge rejected the pairing token. Set XTRADEVPILOT_TOKEN or check ~/.xtradevpilot/bridge-token.`));
@@ -140,7 +145,8 @@ export class BridgeClient {
     await this.connect();
 
     const id = this.messageIdCounter++;
-    const effTimeout = payload.timeoutMs ? Math.max(timeoutMs, payload.timeoutMs + 5000) : timeoutMs;
+    let effTimeout = payload.timeoutMs ? Math.max(timeoutMs, payload.timeoutMs + 5000) : timeoutMs;
+    if (this.confirmActions && this.confirmActions.has(action)) effTimeout = Math.max(effTimeout, 80000);
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

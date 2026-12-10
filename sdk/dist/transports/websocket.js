@@ -58,8 +58,11 @@ class WebSocketTransport extends base_js_1.BaseTransport {
         'extract_structured_data': 'EXTRACT_STRUCTURED_DATA',
         'assert_element_state': 'ASSERT_ELEMENT_STATE'
     };
+    authWaiter = null;
     explicitToken;
     token = '';
+    // Wire actions that may wait for a policy confirmation (from AUTH_RESULT / POLICY_LAYERS).
+    confirmActions = new Set();
     constructor(logger, host = '127.0.0.1', port = 42819, timeoutMs = 10000, token) {
         super(logger);
         this.host = host;
@@ -104,7 +107,21 @@ class WebSocketTransport extends base_js_1.BaseTransport {
                     clearTimeout(connectionTimeout);
                     this.isConnected = true;
                     this.logger.info(`Successfully connected to WebSocket bridge at ${url}`);
-                    resolve();
+                    // AUTH as well (design 14.10 R7): the reply carries the actions that need a
+                    // confirmation. Bridges older than 2.8 never answer, so don't wait for more than 1.5 s.
+                    let settled = false;
+                    const finish = () => { if (!settled) {
+                        settled = true;
+                        resolve();
+                    } };
+                    this.authWaiter = finish;
+                    try {
+                        this.ws.send(JSON.stringify({ type: 'AUTH', token: this.token, clientName: 'xtradevpilot-sdk', protocol: 2 }));
+                    }
+                    catch {
+                        finish();
+                    }
+                    setTimeout(finish, 1500);
                 });
                 this.ws.on('message', (data) => {
                     this.handleMessage(data.toString());
@@ -135,6 +152,16 @@ class WebSocketTransport extends base_js_1.BaseTransport {
             const data = JSON.parse(rawMessage);
             if (data.type === 'PING')
                 return;
+            if (data.type === 'AUTH_RESULT' || data.type === 'POLICY_LAYERS') {
+                if (Array.isArray(data.confirmActions))
+                    this.confirmActions = new Set(data.confirmActions);
+                if (data.type === 'AUTH_RESULT' && this.authWaiter) {
+                    const w = this.authWaiter;
+                    this.authWaiter = null;
+                    w();
+                }
+                return;
+            }
             if (data.id && this.pendingRequests.has(data.id)) {
                 const { resolve, reject } = this.pendingRequests.get(data.id);
                 this.pendingRequests.delete(data.id);
@@ -158,11 +185,12 @@ class WebSocketTransport extends base_js_1.BaseTransport {
         const rawAction = translated.action;
         payload = translated.payload;
         const id = this.messageIdCounter++;
+        const waitMs = this.confirmActions.has(rawAction) ? Math.max(this.timeoutMs, 80000) : this.timeoutMs;
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
                 this.pendingRequests.delete(id);
                 reject(new index_js_1.TimeoutError(`Action '${action}' timed out waiting for Chrome response.`));
-            }, this.timeoutMs);
+            }, waitMs);
             this.pendingRequests.set(id, {
                 resolve: (val) => {
                     clearTimeout(timeout);
@@ -216,7 +244,9 @@ class WebSocketTransport extends base_js_1.BaseTransport {
                     selector: rest.selector || 'input[type="file"]',
                     base64: buf.toString('base64'),
                     fileName: path_1.default.basename(abs),
-                    mimeType: WebSocketTransport.MIME[path_1.default.extname(abs).toLowerCase()] || 'application/octet-stream'
+                    mimeType: WebSocketTransport.MIME[path_1.default.extname(abs).toLowerCase()] || 'application/octet-stream',
+                    // the bridge checks this against policy files.readRoots (14.10 R1)
+                    _srcPaths: [abs]
                 }
             };
         }
