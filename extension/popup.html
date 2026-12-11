@@ -7,46 +7,46 @@
     :root {
       color-scheme: dark light;
       --bg: #141218;
-      --surface: #1d1b20;
-      --surface-2: #2b292f;
-      --surface-3: #36343a;
-      --border: #36343a;
-      --border-strong: #494551;
-      --text: #e6e0e9;
-      --muted: #a8a1b0;
+      --surface: #1b1920;
+      --surface-2: #26232c;
+      --surface-3: #332f3a;
+      --border: #302c36;
+      --border-strong: #4a4552;
+      --text: #ece6f0;
+      --muted: #9d96a6;
       --primary: #cfbcff;
-      --on-primary: #381e72;
-      --primary-soft: rgba(207, 188, 255, 0.12);
+      --on-primary: #2a1460;
+      --primary-soft: rgba(207, 188, 255, 0.10);
       --ok: #6ee7a8;
-      --ok-soft: rgba(110, 231, 168, 0.12);
-      --danger: #ffb4ab;
-      --danger-strong: #f2665a;
-      --danger-soft: rgba(255, 180, 171, 0.12);
+      --ok-soft: rgba(110, 231, 168, 0.10);
+      --danger: #ff8a7f;
+      --danger-strong: #e5544a;
+      --danger-soft: rgba(255, 138, 127, 0.10);
       --warn: #e7c365;
-      --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-      --tab-on: #4a4458;
+      --shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+      --r: 3px;
+      --mono: "Cascadia Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #fdf7ff;
+        --bg: #f7f3fa;
         --surface: #ffffff;
-        --surface-2: #f3edf7;
-        --surface-3: #e8e0ee;
-        --border: #e6e0e9;
-        --border-strong: #cac4d0;
+        --surface-2: #f0eaf5;
+        --surface-3: #e4dcec;
+        --border: #e2dbe8;
+        --border-strong: #c3bacd;
         --text: #1d1b20;
-        --muted: #625b71;
+        --muted: #635b70;
         --primary: #6750a4;
         --on-primary: #ffffff;
-        --primary-soft: rgba(103, 80, 164, 0.1);
-        --ok: #1b7a4b;
-        --ok-soft: rgba(27, 122, 75, 0.1);
+        --primary-soft: rgba(103, 80, 164, 0.08);
+        --ok: #18794a;
+        --ok-soft: rgba(24, 121, 74, 0.09);
         --danger: #b3261e;
         --danger-strong: #b3261e;
-        --danger-soft: rgba(179, 38, 30, 0.08);
+        --danger-soft: rgba(179, 38, 30, 0.07);
         --warn: #8a6700;
-        --shadow: 0 8px 24px rgba(29, 27, 32, 0.16);
-        --tab-on: #ffffff;
+        --shadow: 0 10px 28px rgba(29, 27, 32, 0.16);
       }
     }
 
@@ -59,113 +59,114 @@
       overflow-x: hidden;
     }
     button { font: inherit; color: inherit; }
-    svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+    /* Icons: drawn for this popup, square caps and sharp joins; the accent parts are filled. */
+    svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: square; stroke-linejoin: miter; }
+    svg.i .a { fill: var(--primary); stroke: none; }
+    svg.i .a-line { stroke: var(--primary); }
+    :focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 
     /* Header */
-    .header { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
-    .logo { width: 28px; height: 28px; border-radius: 7px; }
-    .brand { flex: 1; min-width: 0; }
+    .header { display: flex; align-items: center; gap: 10px; padding: 14px 14px 12px; }
+    .logo { width: 26px; height: 26px; border-radius: 2px; }
+    .brand { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
     .brand-name { font-size: 14px; font-weight: 650; letter-spacing: -0.2px; }
-    .brand-version { font-size: 11px; color: var(--muted); }
+    .brand-version { font: 11px var(--mono); color: var(--muted); }
     .pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 7px;
+      font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: 0.6px;
+      padding: 4px 8px; border-radius: 2px;
       background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
     }
-    .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .pill .dot { width: 6px; height: 6px; background: currentColor; }
     .pill.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
-    .pill.ok .dot { box-shadow: 0 0 0 3px var(--ok-soft); }
+    .pill.ok .dot { animation: blink 2.4s steps(1) infinite; }
+    @keyframes blink { 90% { opacity: 0.25; } }
     .link-btn {
       background: none; border: none; cursor: pointer; color: var(--primary);
       font-size: 11px; font-weight: 600; padding: 4px 2px;
     }
     .link-btn:hover { text-decoration: underline; }
 
-    /* Status card */
+    /* Status card: a left rule shows the state, no icon tile */
     .status-card {
-      margin: 0 12px; padding: 12px; border-radius: 14px;
-      background: var(--surface); border: 1px solid var(--border);
+      margin: 0 12px; padding: 12px 12px 12px 14px; border-radius: var(--r);
+      background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--primary);
     }
     .status-card.stopped { border-color: var(--danger); background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--surface); }
-    .status-top { display: flex; align-items: center; gap: 10px; }
-    .status-icon {
-      width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
-      background: var(--primary-soft); color: var(--primary);
-    }
-    .stopped .status-icon { background: var(--danger-soft); color: var(--danger); }
-    .status-icon svg { width: 18px; height: 18px; }
-    .status-title { font-weight: 650; font-size: 13px; }
-    .status-sub { font-size: 11.5px; color: var(--muted); }
+    .status-title { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 13px; }
+    .status-title::before { content: ""; width: 8px; height: 8px; background: var(--ok); flex: none; }
+    .stopped .status-title::before { background: var(--danger); }
+    .status-sub { font-size: 11.5px; color: var(--muted); margin: 2px 0 0 16px; }
     .stop-btn {
-      margin-top: 10px; width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
-      padding: 9px 12px; border-radius: 10px; cursor: pointer; font-weight: 650;
-      background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger);
-      transition: filter 0.15s, background 0.15s;
+      margin-top: 11px; width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 9px 12px; border-radius: var(--r); cursor: pointer; font-weight: 650;
+      background: transparent; color: var(--danger); border: 1px solid var(--danger);
+      transition: background 0.12s, color 0.12s;
     }
+    .stop-btn svg.i { width: 14px; height: 14px; }
+    .stop-btn svg.i rect, .stop-btn svg.i path { fill: currentColor; stroke: none; }
     .stop-btn:hover { background: var(--danger-strong); color: #fff; border-color: var(--danger-strong); }
     .stop-btn.resume { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
-    .stop-btn.resume:hover { filter: brightness(1.08); background: var(--primary); color: var(--on-primary); }
-    .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-    .stat { background: var(--surface-2); border-radius: 10px; padding: 7px 10px; display: flex; align-items: baseline; justify-content: space-between; }
-    .stat-value { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .stop-btn.resume:hover { filter: brightness(1.08); }
+    .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-top: 11px; background: var(--border); border: 1px solid var(--border); border-radius: 2px; overflow: hidden; }
+    .stat { background: var(--surface); padding: 7px 10px; display: flex; align-items: baseline; justify-content: space-between; }
+    .stat-value { font: 600 14px var(--mono); font-variant-numeric: tabular-nums; }
     .stat-label { font-size: 11px; color: var(--muted); }
 
-    /* Tabs */
-    .tabs { display: flex; gap: 4px; margin: 12px 12px 0; padding: 3px; border-radius: 10px; background: var(--surface-2); }
+    /* Tabs: underline, not a rounded segmented pill */
+    .tabs { display: flex; margin: 12px 12px 0; border-bottom: 1px solid var(--border); }
     .tab {
-      flex: 1; padding: 6px 0; border: none; border-radius: 8px; cursor: pointer;
-      background: transparent; color: var(--muted); font-weight: 600; font-size: 12px;
+      flex: 1; padding: 8px 0 7px; border: none; border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer;
+      background: transparent; color: var(--muted); font-weight: 600; font-size: 12px; letter-spacing: 0.2px;
     }
-    .tab[aria-selected="true"] { background: var(--tab-on); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.25); }
+    .tab:hover { color: var(--text); }
+    .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--primary); }
     .panel { padding: 10px 12px 4px; display: none; }
     .panel.active { display: block; }
 
     /* Rows (Control tab) */
-    .list { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-    .row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; width: 100%; text-align: left; background: none; border: none; }
+    .list { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); }
+    .row { display: flex; align-items: center; gap: 12px; padding: 11px 12px; width: 100%; text-align: left; background: none; border: none; }
     .row + .row { border-top: 1px solid var(--border); }
     button.row { cursor: pointer; }
     button.row:hover { background: var(--surface-2); }
-    .row-icon { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: var(--surface-2); color: var(--primary); flex: none; }
+    .row > svg.i { color: var(--muted); }
     .row-text { flex: 1; min-width: 0; }
     .row-title { font-weight: 600; font-size: 12.5px; }
     .row-sub { font-size: 11px; color: var(--muted); }
-    .chip { font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
+    .chip { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: 0.5px; padding: 3px 6px; border-radius: 2px; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
     .chip.ok { background: var(--ok-soft); color: var(--ok); }
     .chip.warn { color: var(--warn); }
     .chip.danger { background: var(--danger-soft); color: var(--danger); }
 
-    /* Switch */
-    .switch { position: relative; width: 36px; height: 20px; flex: none; }
+    /* Switch: square track and knob */
+    .switch { position: relative; width: 34px; height: 18px; flex: none; }
     .switch input { opacity: 0; width: 100%; height: 100%; position: absolute; inset: 0; margin: 0; cursor: pointer; z-index: 1; }
-    .switch .track { position: absolute; inset: 0; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background 0.15s; }
-    .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform 0.15s, background 0.15s; }
+    .switch .track { position: absolute; inset: 0; border-radius: 2px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background 0.12s; }
+    .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 1px; background: var(--muted); transition: transform 0.12s, background 0.12s; }
     .switch input:checked + .track { background: var(--primary); border-color: var(--primary); }
     .switch input:checked + .track::after { transform: translateX(16px); background: var(--on-primary); }
     .switch input:disabled { cursor: not-allowed; }
     .switch input:disabled + .track { opacity: 0.5; }
-    .switch input:focus-visible + .track { outline: 2px solid var(--primary); outline-offset: 2px; }
+    .switch input:focus-visible + .track { outline: 2px solid var(--primary); outline-offset: 1px; }
 
     /* Tool tiles */
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: var(--r); overflow: hidden; }
     .tile {
-      display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-align: left;
-      padding: 10px; border-radius: 12px; cursor: pointer;
-      background: var(--surface); border: 1px solid var(--border);
-      transition: border-color 0.15s, background 0.15s;
+      display: flex; align-items: flex-start; gap: 10px; text-align: left;
+      padding: 12px 10px; cursor: pointer; border: none; background: var(--surface);
+      box-shadow: inset 2px 0 0 transparent; transition: background 0.12s, box-shadow 0.12s;
     }
-    .tile:hover { border-color: var(--primary); background: var(--surface-2); }
-    .tile .row-icon { width: 28px; height: 28px; }
+    .tile:hover { background: var(--surface-2); box-shadow: inset 2px 0 0 var(--primary); }
+    .tile > svg.i { margin-top: 1px; }
     .tile-title { font-weight: 600; font-size: 12.5px; }
     .tile-sub { font-size: 11px; color: var(--muted); }
-    .tile.recording { border-color: var(--danger); background: var(--danger-soft); }
-    .tile.recording .row-icon { color: var(--danger); background: transparent; }
-    .tile.recording .row-icon svg { animation: pulse 1.2s ease-in-out infinite; }
-    @keyframes pulse { 50% { opacity: 0.35; } }
+    .tile.recording { background: var(--danger-soft); box-shadow: inset 2px 0 0 var(--danger); }
+    .tile.recording svg.i { color: var(--danger); }
+    .tile.recording svg.i .a { fill: var(--danger); animation: blink 1s steps(1) infinite; }
 
     /* Footer */
-    .footer { display: flex; justify-content: center; gap: 14px; padding: 10px 0 12px; }
+    .footer { display: flex; justify-content: center; gap: 16px; padding: 10px 0 12px; }
     .footer .link-btn { color: var(--muted); font-weight: 500; }
     .footer .link-btn:hover { color: var(--text); }
 
@@ -176,22 +177,23 @@
     }
     #codeDrawer.open { display: flex; }
     .sheet {
-      width: 100%; background: var(--surface); border-top: 1px solid var(--border-strong);
-      border-radius: 16px 16px 0 0; padding: 12px; box-shadow: var(--shadow);
+      width: 100%; background: var(--surface); border-top: 2px solid var(--primary);
+      padding: 12px; box-shadow: var(--shadow);
     }
     .sheet-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
     #drawerTitle { flex: 1; font-weight: 600; font-size: 12px; }
-    .icon-btn { background: none; border: none; cursor: pointer; color: var(--muted); padding: 4px; border-radius: 6px; display: grid; place-items: center; }
+    .icon-btn { background: none; border: none; cursor: pointer; color: var(--muted); padding: 3px; border-radius: 2px; display: grid; place-items: center; }
     .icon-btn:hover { background: var(--surface-2); color: var(--text); }
+    .icon-btn svg.i { width: 16px; height: 16px; }
     #drawerText {
       width: 100%; height: 210px; resize: none; outline: none;
-      background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px; font: 11px/1.45 ui-monospace, "Cascadia Code", Consolas, monospace;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 2px;
+      padding: 8px; font: 11px/1.45 var(--mono);
     }
     #drawerText:focus { border-color: var(--primary); }
     .sheet-actions { display: flex; gap: 8px; margin-top: 8px; justify-content: flex-end; }
     .btn {
-      padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12px;
+      padding: 7px 14px; border-radius: var(--r); cursor: pointer; font-weight: 600; font-size: 12px;
       border: 1px solid var(--border-strong); background: var(--surface-2);
     }
     .btn:hover { border-color: var(--primary); }
@@ -201,9 +203,9 @@
     /* Toast */
     #toast {
       position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 20;
-      padding: 9px 12px; border-radius: 10px; font-size: 12px; font-weight: 500;
-      background: var(--text); color: var(--bg); box-shadow: var(--shadow);
-      opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.18s, transform 0.18s;
+      padding: 9px 12px; border-radius: var(--r); font-size: 12px; font-weight: 500;
+      background: var(--text); color: var(--bg); box-shadow: var(--shadow); border-left: 3px solid var(--primary);
+      opacity: 0; transform: translateY(6px); pointer-events: none; transition: opacity 0.15s, transform 0.15s;
     }
     #toast.show { opacity: 1; transform: none; }
     #codeDrawer.open ~ #toast { top: 12px; bottom: auto; }
@@ -225,17 +227,10 @@
   </header>
 
   <section id="statusCard" class="status-card" aria-live="polite">
-    <div class="status-top">
-      <div class="status-icon">
-        <svg viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
-      </div>
-      <div>
-        <div class="status-title" id="automationTitle">Agents can run</div>
-        <div class="status-sub" id="automationSub">Stop halts every agent action in every tab.</div>
-      </div>
-    </div>
+    <div class="status-title" id="automationTitle">Agents can run</div>
+    <div class="status-sub" id="automationSub">Stop halts every agent action in every tab.</div>
     <button id="stopAllBtn" class="stop-btn">
-      <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" id="stopShape"/><path d="M8 5v14l11-7z" id="playShape" class="hidden"/></svg>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" id="stopShape"/><path d="M7 4l13 8-13 8z" id="playShape" class="hidden"/></svg>
       <span id="stopBtnText">Stop browser automation</span>
     </button>
     <div class="stats">
@@ -252,7 +247,8 @@
   <section class="panel active" id="panel-control" role="tabpanel" aria-labelledby="tab-control">
     <div class="list">
       <div class="row" title="When on, agents never take your focus, open tabs in the background, and stay out of the tab you are using.">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></div>
+        <!-- a browser tab with a no-entry bar -->
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 20V8h7l2-3h11v15z"/><rect class="a" x="7" y="12" width="10" height="3"/></svg>
         <div class="row-text">
           <label class="row-title" for="dndToggle">Do not disturb</label>
           <div class="row-sub" id="dndState">Agents stay out of my tab</div>
@@ -260,7 +256,8 @@
         <span class="switch"><input type="checkbox" id="dndToggle" role="switch" disabled><span class="track"></span></span>
       </div>
       <button class="row" id="userScriptsBtn" title="Lets execute_script work on strict pages (ChatGPT, Gemini, Hacker News…) without the debugger.">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/></svg></div>
+        <!-- square brackets with a slash -->
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v16h4M16 4h4v16h-4"/><path class="a-line" d="M14 7l-4 10"/></svg>
         <div class="row-text">
           <div class="row-title">Script fallback</div>
           <div class="row-sub">For sites with a strict CSP</div>
@@ -268,7 +265,8 @@
         <span class="chip" id="userScriptsState">…</span>
       </button>
       <button class="row" id="exportAuditBtn" title="Download this browser's record of every agent action (JSONL, hash-chained).">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-6M9 15l3 3 3-3"/></svg></div>
+        <!-- a ledger with chained entries -->
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4"/><rect class="a" x="8" y="10" width="3" height="3"/><rect class="a" x="8" y="15" width="3" height="3"/><path d="M13 11.5h3M13 16.5h3"/></svg>
         <div class="row-text">
           <div class="row-title">Export audit log</div>
           <div class="row-sub">Every agent action, hash-chained</div>
@@ -281,27 +279,27 @@
   <section class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools">
     <div class="grid">
       <button class="tile" id="recordPlaywrightBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3z"/><rect class="a" x="9" y="9" width="6" height="6"/></svg>
         <div><div class="tile-title" id="recordBtnText">Record test</div><div class="tile-sub" id="recordBadge">Playwright script</div></div>
       </button>
       <button class="tile" id="scrapeTableBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect class="a" x="3" y="4" width="18" height="5"/><path d="M3 4h18v16H3zM3 14.5h18M10 9v11"/></svg>
         <div><div class="tile-title">Scrape table</div><div class="tile-sub">Copy as JSON</div></div>
       </button>
       <button class="tile" id="autofillBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v10H2z"/><rect class="a" x="5" y="10" width="2" height="4"/><path d="M10 12h8" stroke-dasharray="2 2"/></svg>
         <div><div class="tile-title">Autofill form</div><div class="tile-sub">Your saved profile</div></div>
       </button>
       <button class="tile" id="editProfileBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h20v14H2z"/><rect class="a" x="5" y="9" width="5" height="6"/><path d="M13 10h6M13 14h4"/></svg>
         <div><div class="tile-title">Edit profile</div><div class="tile-sub">Stored on this device</div></div>
       </button>
       <button class="tile" id="toggleLayoutBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v5H2M17 2v5h5M7 22v-5H2M17 22v-5h5"/><rect class="a" x="10" y="10" width="4" height="4"/></svg>
         <div><div class="tile-title">Layout debugger</div><div class="tile-sub">Outline every box</div></div>
       </button>
       <button class="tile" id="selectElementBtn">
-        <div class="row-icon"><svg viewBox="0 0 24 24"><path d="M4 4l7 17 2.5-7.5L21 11z"/></svg></div>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/><rect class="a" x="10" y="10" width="4" height="4"/></svg>
         <div><div class="tile-title">Inspect element</div><div class="tile-sub">Send to your IDE agent</div></div>
       </button>
     </div>
@@ -316,7 +314,7 @@
     <div class="sheet">
       <div class="sheet-head">
         <div id="drawerTitle">Output</div>
-        <button class="icon-btn" id="closeDrawerBtn" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+        <button class="icon-btn" id="closeDrawerBtn" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
       </div>
       <textarea id="drawerText" readonly spellcheck="false"></textarea>
       <div class="sheet-actions">
