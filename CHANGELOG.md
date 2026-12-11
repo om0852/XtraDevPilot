@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.12.2 (2026-12-11): QA sweep fixes (agents stay out of your tab, security, input validation)
 
 Fixes from a QA sweep in a real Chrome: five parallel test agents covering performance, security, token cost, invalid input, and unexpected agent and user behaviour.
 
