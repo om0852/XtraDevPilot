@@ -690,3 +690,10 @@ test('get_storage and download_sources read without a working tab (Do not distur
   await ctx.checkUserActive('GET_STORAGE', { _agent: 'A' });
   await ctx.checkUserActive('DOWNLOAD_SOURCES', { _agent: 'A' });
 });
+
+test('do-not-disturb: a read on the active tab does not make it the agent working tab', async () => {
+  const { ctx, env } = await load();
+  env.userTab();
+  await ctx.resolveTargetTab({ _agent: 'A' });            // e.g. get_storage / get_dom without a tab
+  await assert.rejects(ctx.checkUserActive('CLICK_ELEMENT', { _agent: 'A' }), /NO_WORKING_TAB/);
+});

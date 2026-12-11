@@ -280,7 +280,9 @@ async function resolveTargetTab(payload = {}, { updateSticky = true } = {}) {
   }
   const active = await queryActiveTab();
   if (!active) throw new Error('No active tab found.');
-  if (updateSticky) setStickyTab(active.id, agent);
+  // With Do not disturb, reading the user's active tab never makes it the agent's working
+  // tab: otherwise the agent's next click or script would land in the user's tab.
+  if (updateSticky && !doNotDisturb) setStickyTab(active.id, agent);
   return active;
 }
 
