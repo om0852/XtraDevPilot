@@ -2600,8 +2600,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       sendResponse({
         result: {
           direction,
-          scrollX: isWindow ? window.scrollX : target.scrollLeft,
-          scrollY: isWindow ? window.scrollY : target.scrollTop,
+          // Rounded: with page zoom the browser reports fractions (1520.83 at a 1521 bottom).
+          scrollX: Math.round(isWindow ? window.scrollX : target.scrollLeft),
+          scrollY: Math.round(isWindow ? window.scrollY : target.scrollTop),
           maxScrollY: isWindow
             ? Math.max(0, Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) - window.innerHeight)
             : Math.max(0, target.scrollHeight - target.clientHeight)
@@ -2615,6 +2616,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'EXTRACT_STRUCTURED_DATA') {
     try {
+      if (request.dataType) request.type = request.dataType; // see the bridge: "type" is lost in relays
       const root = request.targetSelector ? findElement(request.targetSelector) : document;
       if (!root) {
         sendResponse({ error: `Target selector '${request.targetSelector}' not found.` });

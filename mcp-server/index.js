@@ -2319,6 +2319,9 @@ async function handleToolCallInner(request, __t0, __audit) {
         result = await askExtension('EXTRACT_STRUCTURED_DATA', {
           targetSelector: args.targetSelector,
           type: args.type,
+          // A primary bridge drops "type" when it relays a client-mode command (the key
+          // names control messages on that socket); dataType survives the relay.
+          dataType: args.type,
           itemSelector: args.itemSelector,
           tabId: args.tabId
         });

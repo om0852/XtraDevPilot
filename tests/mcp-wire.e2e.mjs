@@ -344,6 +344,9 @@ try {
   const cm = lastOf('CLICK_ELEMENT');
   check('client-mode calls keep their own mcp-<pid> agent key', /^mcp-\d+$/.test((lastOf('CLICK_ELEMENT') || {})._agent || '') && (lastOf('CLICK_ELEMENT') || {})._agent !== `mcp-${srv.pid}`, (lastOf('CLICK_ELEMENT') || {})._agent);
   check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok":s*true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
+  await rpc2('tools/call', { name: 'extract_structured_data', arguments: { type: 'jsonld' } }, 3);
+  const rel = lastOf('EXTRACT_STRUCTURED_DATA');
+  check('client mode: extract_structured_data type survives the relay (as dataType)', rel && rel.dataType === 'jsonld', rel);
   const stillUp = textOf(await callTool('get_tab_info', {}));
   check('original bridge still serves after a second server started', /"ok":s*true/.test(stillUp), stillUp.slice(0, 120));
   srv2.kill();
@@ -380,6 +383,10 @@ try {
   check('agentId itself is not forwarded as a tool argument', !('agentId' in sub), Object.keys(sub));
   await callTool('open_tab', { url: 'https://example.com', newWindow: true, agentId: 'w' });
   check('open_tab passes newWindow', lastOf('OPEN_TAB').newWindow === true, lastOf('OPEN_TAB'));
+
+  // "type" is dropped when a primary relays a client-mode command; dataType carries it.
+  await callTool('extract_structured_data', { type: 'jsonld' });
+  check('extract_structured_data sends dataType (survives client-mode relays)', lastOf('EXTRACT_STRUCTURED_DATA').dataType === 'jsonld', lastOf('EXTRACT_STRUCTURED_DATA'));
 
   // The extension opened the tab but answered too late: return that tab, not an error
   // (an agent that sees the error opens a duplicate).
