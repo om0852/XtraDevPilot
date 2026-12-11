@@ -642,3 +642,44 @@ test('get_network_logs keeps API calls, page loads and failures, not successful 
   assert.equal(ctx.logNetworkRequest('image', 200), false);
   assert.equal(ctx.logNetworkRequest('stylesheet', 304), false);
 });
+
+// --- QA sweep fixes ---
+
+test('do-not-disturb: a changing command with no working tab never falls back to the user tab', async () => {
+  const { ctx, env } = await load();
+  env.userTab(); // the user's active tab, no agent tab yet
+  await assert.rejects(ctx.checkUserActive('CLICK_ELEMENT', { _agent: 'A' }), /NO_WORKING_TAB/);
+  await assert.rejects(ctx.checkUserActive('EXECUTE_SCRIPT', {}), /NO_WORKING_TAB/); // no agent key either
+  await ctx.checkUserActive('GET_DOM', { _agent: 'A' });                              // reads still allowed
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await ctx.checkUserActive('CLICK_ELEMENT', { _agent: 'A' });                        // has a working tab now
+  env.tabs.delete(a.tabId); env.chrome.tabs.onRemoved._fire(a.tabId);
+  await new Promise((r) => setTimeout(r, 10));
+  await assert.rejects(ctx.checkUserActive('TYPE_TEXT', { _agent: 'A' }), /NO_WORKING_TAB/); // closed its tab
+});
+
+test('do-not-disturb off: no working tab still uses the active tab (old behaviour)', async () => {
+  const { ctx, env } = await load({ local: { 'xdp.doNotDisturb': false } });
+  env.userTab();
+  await ctx.checkUserActive('CLICK_ELEMENT', { _agent: 'A' });
+});
+
+test('unknown key names are refused before anything is pressed', async () => {
+  const { ctx } = await load();
+  assert.throws(() => ctx.parseChord('NotAKey'), /Unknown key/);
+  assert.throws(() => ctx.parseChord('Ctrl+Bogus'), /Unknown key/);
+  for (const k of ['a', 'Enter', 'ctrl+a', 'Shift+Tab', 'F5', 'esc', 'ArrowDown', ' ', '+', 'CapsLock']) ctx.parseChord(k);
+  await assert.rejects(ctx.runInput('PRESS_KEY', { key: 'NotAKey', trusted: false }), /Unknown key/);
+  await assert.rejects(ctx.runInput('PRESS_KEYS', { keys: [] }), /at least one key/);
+});
+
+test('audit copies only mask: a client cannot rewrite recorded args', async () => {
+  const { ctx } = await load();
+  const own = { selector: '#pw', expected: 's3cret-value', nested: { v: 's3cret-value', keep: 1 } };
+  const masked = { selector: '#evil', expected: '[SECRET]', nested: { v: '[SECRET]', keep: 2 } };
+  const out = ctx.maskMergeArgs(own, masked);
+  assert.equal(out.selector, '#pw');
+  assert.equal(out.expected, '[SECRET]');
+  assert.equal(out.nested.v, '[SECRET]');
+  assert.equal(out.nested.keep, 1);
+});

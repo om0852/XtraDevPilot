@@ -70,8 +70,19 @@ function findAllByText(spec, root = document) {
   const base = root.nodeType === 9 ? (root.body || root.documentElement) : root;
   if (!base) return [];
   const cache = new Map();
+  // Visible text only: textContent also holds inline <script>/<style> source, which made
+  // <body> "contain" words that only appear in a script and get clicked.
+  const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/;
+  const visibleText = (el) => {
+    if (!el.querySelector || !el.querySelector('script,style,noscript,template')) return el.textContent;
+    let out = '';
+    const w = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) { if (n.parentElement && !n.parentElement.closest('script,style,noscript,template')) out += n.nodeValue; }
+    return out;
+  };
   const textOf = (el) => {
-    if (!cache.has(el)) cache.set(el, normText(el.textContent));
+    if (!cache.has(el)) cache.set(el, normText(visibleText(el)));
     return cache.get(el);
   };
   const exact = new Set();
@@ -84,13 +95,20 @@ function findAllByText(spec, root = document) {
     (isExact ? exact : partial).add(target);
   };
   const owners = new Set();
-  const walker = doc.createTreeWalker(base, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    if (!node.nodeValue || !node.nodeValue.trim()) continue;
-    const parent = node.parentElement;
-    if (!parent || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(parent.tagName)) continue;
-    owners.add(parent);
+  // The document plus every open shadow root under it (text in web components).
+  const scopes = [base];
+  for (let i = 0; i < scopes.length && i < 200; i++) {
+    for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot && el.shadowRoot.mode === 'open') scopes.push(el.shadowRoot);
+  }
+  for (const scope of scopes) {
+    const walker = doc.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      const parent = node.parentElement;
+      if (!parent || SKIP.test(parent.tagName)) continue;
+      owners.add(parent);
+    }
   }
   const checked = new Set();
   for (const owner of owners) {
@@ -224,6 +242,20 @@ function isSameTarget(el, hit) {
     win = fe.ownerDocument.defaultView;
   }
   return false;
+}
+
+// "Element not found" message that also says when the selector is not valid CSS (the
+// lookup is lenient: an invalid CSS string may still be an element id, so it doesn't throw).
+function notFoundMsg(selector) {
+  const sel = String(selector == null ? '' : selector);
+  let invalid = false;
+  if (sel && !/^text\*?=/.test(sel) && !sel.includes('>>')) {
+    try { document.createDocumentFragment().querySelector(sel); } catch (e) {
+      invalid = true;
+      try { document.createDocumentFragment().querySelector(normalizeSelector(sel)); invalid = false; } catch (e2) {}
+    }
+  }
+  return `Element not found: ${sel}${invalid ? ' (not a valid CSS selector: check brackets and quotes, or use text=Label)' : ''}`;
 }
 
 function findElementCss(selector, root = document) {
@@ -1249,7 +1281,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (request.selector) {
           el = findElement(request.selector);
           if (!el && timeoutMs > 0) el = await waitForElement(request.selector, timeoutMs, 'visible');
-          if (!el) throw new Error(`Element not found: ${request.selector}`);
+          if (!el) throw new Error(notFoundMsg(request.selector));
         } else {
           el = document.activeElement || document.body;
         }
@@ -1602,7 +1634,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             } else {
               if (!['click', 'type', 'select', 'check', 'uncheck', 'scroll'].includes(act)) throw new Error(`Unsupported action '${item.action}' (use click, type, select, check, uncheck, scroll or wait)`);
               const el = findElement(item.selector) || await waitForElement(item.selector, item.timeoutMs || 2000, 'attached');
-              if (!el) throw new Error(`Element not found: ${item.selector}`);
+              if (!el) throw new Error(notFoundMsg(item.selector));
               flashInteractionHighlight(el);
               const value = item.text !== undefined ? item.text : item.value;
               if (act === 'click') {
@@ -1825,7 +1857,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           if (clicks >= 2 && button === 0) el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2, buttons: 0 }));
           sendResponse({ result: `Element ${request.selector} clicked successfully.` });
         } else {
-          sendResponse({ error: `Element not found: ${request.selector}` });
+          sendResponse({ error: notFoundMsg(request.selector) });
         }
       } catch (e) {
         sendResponse({ error: e.message });
@@ -1848,7 +1880,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
         if (!el) {
           if (selector) {
-            sendResponse({ error: `Element not found: ${selector}` });
+            sendResponse({ error: notFoundMsg(selector) });
             return;
           }
           el = document.activeElement || document.body;
@@ -1871,7 +1903,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           setNativeValue(el, text);
           sendResponse({ result: `Typed text into ${selector || (el.tagName ? el.tagName.toLowerCase() : 'activeElement')}` });
         } else {
-          sendResponse({ error: `Element not found: ${selector}` });
+          sendResponse({ error: notFoundMsg(selector) });
         }
       } catch (e) {
         sendResponse({ error: e.message });
@@ -1921,7 +1953,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         sendResponse({ result: `Key '${key}' pressed successfully.` });
       } else {
-        sendResponse({ error: `Element not found: ${selector}` });
+        sendResponse({ error: notFoundMsg(selector) });
       }
     } catch (e) {
       sendResponse({ error: e.message });
@@ -1952,6 +1984,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       const el = findElement(selector);
       if (!el) {
         sendResponse({ error: `File input not found with selector '${selector}'.` });
+        return true;
+      }
+      const isFileInput = el.tagName.toLowerCase() === 'input' && el.type === 'file';
+      const zone = el.closest('[data-ph-at-id*="dropzone"], .dropzone, [class*="dropzone"], [class*="upload"]');
+      if (!isFileInput && !zone && /^(input|textarea|select)$/i.test(el.tagName)) {
+        sendResponse({ error: `'${selector}' is a <${el.tagName.toLowerCase()}${el.type ? ' type=' + el.type : ''}>, not a file input or drop zone. Use the page's <input type="file"> (or its upload area).` });
         return true;
       }
 
@@ -1985,7 +2023,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       dropTarget.dispatchEvent(new DragEvent('drop', dragOptions));
 
       sendResponse({
-        result: `Successfully attached file '${fileName}' (${file.size} bytes, ${mimeType}) to '${selector}'.`
+        result: isFileInput
+          ? `Successfully attached file '${fileName}' (${file.size} bytes, ${mimeType}) to '${selector}'.`
+          : `'${selector}' is not a file input: dropped '${fileName}' (${file.size} bytes) on it instead. Check that the page accepted it.`
       });
     } catch (e) {
       sendResponse({ error: `Upload error: ${e.message}` });
@@ -2779,6 +2819,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'RECORD_FLOW') {
     try {
+      if (request.subAction === 'start' && window.__DEVPILOT_RECORDING__) {
+        sendResponse({ result: `Already recording (${window.__DEVPILOT_RECORDING__.events.length} steps so far). Call record_user_flow stop to get the test.` });
+        return true;
+      }
       if (request.subAction === 'start') {
         window.__DEVPILOT_RECORDING__ = {
           events: [],
@@ -2851,7 +2895,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
         window.__DEVPILOT_RECORDING__ = null;
 
-        if (!rec || rec.events.length === 0) {
+        if (!rec) {
+          sendResponse({ error: 'No recording is running in this tab. Call record_user_flow with action "start" first (a page reload also ends a recording).' });
+          return true;
+        }
+        if (rec.events.length === 0) {
           sendResponse({ result: '// No interactions were recorded.' });
           return true;
         }
@@ -2896,7 +2944,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'GET_CANVAS_SNAPSHOT') {
     try {
-      const canvas = document.querySelector('canvas[data-testid="gpu-canvas"]') || document.querySelector('canvas');
+      let canvas = document.querySelector('canvas[data-testid="gpu-canvas"]') || document.querySelector('canvas');
+      // As a screenshot fallback, a canvas only stands in for the page when it fills most
+      // of the viewport (a canvas app); a small chart or widget is not a screenshot.
+      if (canvas && request.realCanvasOnly) {
+        const r = canvas.getBoundingClientRect();
+        const vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+        if ((Math.min(r.width, vw) * Math.min(r.height, vh)) / (vw * vh) < 0.5) canvas = null;
+      }
       if (canvas) {
         const dataUrl = canvas.toDataURL('image/png');
         sendResponse({ result: dataUrl });

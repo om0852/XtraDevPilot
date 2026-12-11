@@ -496,7 +496,7 @@ async function startWebSocketServer(retryCount = 0) {
                 : { via: 'ws', name: ws.clientName || 'unknown' };
               auditCall({ client: relayedClient, relayedBy: fromClientMode ? ws.clientName : undefined, browserId: data.browserId ?? currentBrowserId ?? null,
                 agent: typeof data._agent === 'string' ? data._agent : null, tool: tool === policy.core.INTERNAL ? null : tool, action: data.action,
-                args: Object.fromEntries(Object.entries(data).filter(([k]) => !RELAY_STRIP.has(k))), decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
+                args: maskMerge(Object.fromEntries(Object.entries(data).filter(([k]) => !RELAY_STRIP.has(k) && k !== '_auditArgs')), fromClientMode ? data._auditArgs : null), decision: relayAudit.decision, rule: relayAudit.rule, outcome: relayAudit.outcome, errorCode: relayAudit.errorCode,
                 durationMs: Date.now() - relayT0, tabUrl: relayCtx.tabUrl || null, managedKey: managedKeyFor(data.browserId),
                 extra: { ...(relayAudit.pii && PII.total(relayAudit.pii) ? { pii: relayAudit.pii } : {}), ...(relayAudit.scrubbed ? { scrubbed: relayAudit.scrubbed } : {}) } });
             }
@@ -578,7 +578,7 @@ function probeBridge(port, timeoutMs = 1500) {
       let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
       if (msg.type === 'AUTH_RESULT') {
         clearTimeout(timer);
-        if (msg.ok && msg.policy && Array.isArray(msg.policy.layers)) applyRemoteManaged(msg.policy.layers);
+        if (msg.ok && msg.policy && Array.isArray(msg.policy.layers)) { applyRemoteManaged(msg.policy.layers); notePrimaryLayers(msg.policy.layers); }
         if (msg.ok) finish(sock);
         else { try { sock.close(); } catch (e) {} finish(null); }
       }
@@ -605,7 +605,7 @@ function enterClientMode(sock) {
   sock.removeAllListeners('close');
   sock.on('message', (raw) => {
     let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
-    if (msg.type === 'POLICY_LAYERS' && Array.isArray(msg.layers)) { applyRemoteManaged(msg.layers); return; }
+    if (msg.type === 'POLICY_LAYERS' && Array.isArray(msg.layers)) { applyRemoteManaged(msg.layers); notePrimaryLayers(msg.layers); return; }
     if (msg.id == null || !clientPending.has(msg.id)) return;
     const p = clientPending.get(msg.id);
     clientPending.delete(msg.id);
@@ -903,6 +903,31 @@ async function listBrowsers() {
   });
 }
 
+const SCRIPT_RESULT_MAX = 200000;
+
+// URLs for open_tab / navigate. Without a scheme Chrome resolved "127.0.0.1:47140/app" or
+// "not a url" against the extension's own address and reported success.
+const URL_SCHEMES = new Set(['http:', 'https:', 'file:', 'about:', 'chrome:', 'edge:', 'data:', 'view-source:', 'blob:', 'chrome-extension:']);
+function normalizeUrl(raw) {
+  const u = String(raw == null ? '' : raw).trim();
+  if (!u) throw new Error('[INVALID_URL] The url is empty.');
+  const hostPort = /^(localhost|\[[0-9a-f:]+\]|[a-z0-9-]+(\.[a-z0-9-]+)*):\d{1,5}(\/|\?|#|$)/i.test(u);
+  const scheme = !hostPort && /^([a-z][a-z0-9+.-]*):/i.exec(u);
+  if (scheme) {
+    const s = scheme[1].toLowerCase() + ':';
+    if (s === 'javascript:') throw new Error('[INVALID_URL] javascript: URLs are not navigations; use execute_script.');
+    if (!URL_SCHEMES.has(s)) throw new Error(`[INVALID_URL] Chrome cannot open ${s} URLs: ${u.slice(0, 120)}`);
+    if (s === 'http:' || s === 'https:') { try { if (!new URL(u).hostname) throw new Error(); } catch (e) { throw new Error(`[INVALID_URL] Not a valid URL: ${u.slice(0, 120)}`); } }
+    return u;
+  }
+  if (/\s/.test(u) || !/^[^/?#]+\.[^/?#]+|^localhost|^\[/i.test(u) && !hostPort) throw new Error(`[INVALID_URL] Not a URL (give the full address, e.g. https://example.com): ${u.slice(0, 120)}`);
+  const host = u.split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
+  const local = host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.test') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[');
+  const full = (local ? 'http://' : 'https://') + u;
+  try { new URL(full); } catch (e) { throw new Error(`[INVALID_URL] Not a valid URL: ${u.slice(0, 120)}`); }
+  return full;
+}
+
 // After an open_tab timeout: the calling agent's working tab, if it shows the URL asked for.
 async function findOpenedTab(url) {
   let tabs;
@@ -969,7 +994,41 @@ function sendViaClientMode(action, payload, timeoutMs) {
   });
 }
 
+// Audit copies: where this bridge knows a value is a secret (it resolved it for
+// fill_credential), the args travel with a masked copy (_auditArgs). The primary bridge
+// and the extension audit with it, so a secret the agent passes back (say as has_value's
+// expected value) never lands raw in their logs. It can only mask: see maskMerge.
+function withAuditCopy(payload) {
+  const own = {};
+  for (const [k, v] of Object.entries(payload)) if (!k.startsWith('_')) own[k] = v;
+  const sc = vault.scrubValue(own);
+  return sc.count ? { ...payload, _auditArgs: sc.value } : payload;
+}
+// Takes the masked copy's value only where it replaced a secret; everything else stays
+// as recorded, so a client cannot rewrite the audit, only hide secrets in it.
+function maskMerge(own, masked) {
+  if (!masked || typeof masked !== 'object') return own;
+  if (Array.isArray(own)) return own.map((v, i) => (typeof masked[i] === 'string' && masked[i].includes('[SECRET]') ? masked[i] : maskMerge(v, masked[i])));
+  if (!own || typeof own !== 'object') return own;
+  const out = {};
+  for (const [k, v] of Object.entries(own)) {
+    const m = masked[k];
+    out[k] = typeof m === 'string' && m.includes('[SECRET]') ? m : (v && typeof v === 'object' ? maskMerge(v, m) : v);
+  }
+  return out;
+}
+
+// Right after start (or a hand-over of port 42819) the first call came before the
+// extension or the primary bridge was connected and failed with BRIDGE_DISCONNECTED.
+// Wait a little for a connection instead.
+async function waitForConnection(ms = 4000) {
+  const ready = () => (clientModeSocket ? clientModeSocket.readyState === WebSocket.OPEN : [...browserSessions.values()].some((s) => s.ws.readyState === 1));
+  for (const end = Date.now() + ms; !ready() && Date.now() < end;) await new Promise((r) => setTimeout(r, 100));
+}
+
 async function askExtension(action, payload = {}) {
+  payload = withAuditCopy(payload);
+  await waitForConnection();
   const ctx = callContext.getStore();
   const ctxBrowser = ctx?.browserId;
   if (payload.browserId === undefined && ctxBrowser !== undefined) payload = { ...payload, browserId: ctxBrowser };
@@ -1076,9 +1135,8 @@ function withAgentId(tools) {
   });
 }
 
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
-    tools: withAgentId([
+function toolDefinitions() {
+  return withAgentId([
       {
         name: 'list_browsers',
         description: 'Lists all connected browser windows/profiles connected to the single bridge port 42819 with their active tab and session IDs.',
@@ -1782,9 +1840,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         description: '[Team/Enterprise] Show which agent holds which tab and each agent\'s working tab, so parallel agents can coordinate. Includes your own agent key.',
         inputSchema: { type: 'object', properties: {} }
       }
-    ]),
-  };
-});
+  ]);
+}
+
+let toolDefCache = null;
+const toolSchema = (name) => { if (!toolDefCache) toolDefCache = new Map(toolDefinitions().map((t) => [t.name, t.inputSchema || {}])); return toolDefCache.get(name); };
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolDefinitions() }));
 
 // Maps a raw error message to a stable, machine-readable code + a fix hint so the
 // calling agent can recover instead of parsing a stack trace.
@@ -1795,7 +1857,7 @@ const CODE_HINTS = {
   PII_BLOCKED: 'The policy blocks results that contain personal data (pii.mode block). Read less (a selector, get_ax_tree) or ask your admin.',
   CREDENTIAL_DENIED: 'No policy rule lets this credential be used on this site; ask your admin (credentials.allow), or check the ref.',
   CREDENTIAL_UNAVAILABLE: 'The vault CLI is missing, locked or failed; run `xtradevpilot vault test <ref>` on this machine.',
-  POLICY_UNAVAILABLE: 'Managed policy could not be read; ask your admin, or reload the extension.',
+  POLICY_UNAVAILABLE: 'The policy could not be read or applied (see the message); ask your admin, reload the extension, or use the same policy file for every bridge.',
   CONFIRMATION_DENIED: 'The user declined or did not answer within 60 s.',
   AUTOMATION_STOPPED: 'The user pressed Stop; ask them to resume (or call resume_automation if allowed).',
   OUTDATED_EXTENSION: 'Reload or update the Chrome extension to match the server version.',
@@ -1805,7 +1867,13 @@ const CODE_HINTS = {
   EXTENSION_CONFLICT: 'Another extension has a frame in this page, so Chrome blocks debugger features (screenshots). Set its site access to On click.',
   TAB_LEASED: 'Another agent is driving that tab. Open your own with open_tab (pass your agentId), or check list_tab_leases.',
   UNAUTHORIZED: 'Missing or wrong pairing token (~/.xtradevpilot/bridge-token or XTRADEVPILOT_TOKEN).',
-  BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.'
+  BRIDGE_DISCONNECTED: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.',
+  INVALID_ARGS: 'Fix the arguments as the message says (see the tool schema); retrying unchanged will fail again.',
+  INVALID_URL: 'Pass a full URL such as https://example.com or http://localhost:3000.',
+  INVALID_SELECTOR: 'The selector is not valid CSS. Fix it, or use text=Label / text*=part.',
+  NO_WORKING_TAB: 'Call open_tab (with your agentId) to get your own tab, or pass the tabId of a tab you opened.',
+  ELEMENT_NOT_FOUND: 'No element matches. Check it with get_clean_dom_snapshot, or wait_for_element first if the page is still loading.',
+  NAVIGATION_FAILED: 'The page did not load (see the network error). Check the URL or the server.'
 };
 
 function classifyError(message) {
@@ -1820,6 +1888,10 @@ function classifyError(message) {
     return { code: 'BRIDGE_DISCONNECTED', hint: 'Open a page in Chrome with the extension loaded, then retry. Check list_browsers.' };
   if (/no active tab/i.test(m))
     return { code: 'NO_ACTIVE_TAB', hint: 'Pass an explicit tabId (from list_tabs) or focus a tab.' };
+  if (/not a valid (css )?selector|failed to execute 'queryselector/i.test(m))
+    return { code: 'INVALID_SELECTOR', hint: CODE_HINTS.INVALID_SELECTOR };
+  if (/element not found|no element (matches|found)|could not find (an )?element/i.test(m))
+    return { code: 'ELEMENT_NOT_FOUND', hint: CODE_HINTS.ELEMENT_NOT_FOUND };
   if (/tab (with )?id .* not found|no tab with id/i.test(m))
     return { code: 'TAB_NOT_FOUND', hint: 'The tabId is stale. Call list_tabs for current ids.' };
   if (/tab is hidden|not visible/i.test(m))
@@ -1830,7 +1902,7 @@ function classifyError(message) {
     return { code: 'RESTRICTED_PAGE', hint: 'chrome:// and store pages cannot be scripted. Switch to a normal web page.' };
   if (/content security policy|unsafe-eval|trusted.?type/i.test(m))
     return { code: 'CSP_BLOCKED', hint: 'The page blocks eval. Read it with get_clean_dom_snapshot / extract_structured_data, or close DevTools / other debugging extensions on this tab and retry.' };
-  return { code: 'TOOL_ERROR', hint: 'Unexpected error. Retry; if it persists, check list_browsers / console logs.' };
+  return { code: 'TOOL_ERROR', hint: 'Read the message: if it names a bad input, fix that; otherwise retry once, and if it persists check list_browsers / console logs.' };
 }
 
 server.setRequestHandler(CallToolRequestSchema, (request) => {
@@ -1868,9 +1940,60 @@ async function handleToolCall(request) {
   }
 }
 
+// Checks a call against its tool schema before anything runs: required arguments, types
+// and enums. Numeric strings ("123") and "true"/"false" are converted rather than refused.
+function validateArgs(name, args) {
+  const schema = toolSchema(name);
+  if (!schema) return;
+  const props = schema.properties || {};
+  for (const r of schema.required || []) {
+    if (args[r] === undefined || args[r] === null) throw new Error(`[INVALID_ARGS] ${name} needs "${r}".`);
+  }
+  for (const [k, v] of Object.entries(args)) {
+    const p = props[k];
+    if (!p || v === undefined || v === null || !p.type) continue;
+    let val = v;
+    if ((p.type === 'number' || p.type === 'integer') && typeof val === 'string' && val.trim() && Number.isFinite(Number(val))) val = Number(val);
+    if (p.type === 'boolean' && (val === 'true' || val === 'false')) val = val === 'true';
+    const ok = p.type === 'number' ? typeof val === 'number' && Number.isFinite(val)
+      : p.type === 'integer' ? Number.isInteger(val)
+      : p.type === 'string' ? typeof val === 'string'
+      : p.type === 'boolean' ? typeof val === 'boolean'
+      : p.type === 'array' ? Array.isArray(val)
+      : p.type === 'object' ? typeof val === 'object' && !Array.isArray(val)
+      : true;
+    if (!ok) throw new Error(`[INVALID_ARGS] ${name}: "${k}" must be a ${p.type}, got ${JSON.stringify(v).slice(0, 60)}.`);
+    if (Array.isArray(p.enum) && !p.enum.includes(val)) throw new Error(`[INVALID_ARGS] ${name}: "${k}" must be one of ${p.enum.join(', ')}, got ${JSON.stringify(v).slice(0, 60)}.`);
+    args[k] = val;
+  }
+  for (const k of ['tabId', 'browserId']) {
+    if (args[k] != null && !(Number.isInteger(args[k]) && args[k] >= 0)) throw new Error(`[INVALID_ARGS] ${name}: "${k}" must be a whole number from list_tabs/list_browsers, got ${JSON.stringify(args[k]).slice(0, 40)}.`);
+  }
+  if (Array.isArray(args.tabIds) && args.tabIds.some((t) => !(Number.isInteger(t) && t >= 0))) throw new Error(`[INVALID_ARGS] ${name}: "tabIds" must hold whole numbers.`);
+}
+
+// Client mode: the browser enforces the PRIMARY bridge's policy (site and scheme rules,
+// screenshot masking). If this bridge loaded a different policy file, its rules would
+// silently not apply there, so refuse instead (fail closed).
+const POLICY_MISMATCH_EXEMPT = new Set(['get_policy', 'get_bridge_status', 'license_status', 'list_browsers']);
+let primaryNodePolicyHash = null;
+function notePrimaryLayers(layers) {
+  try { primaryNodePolicyHash = policy.core.policyHash((layers || []).filter((l) => !/^managed:/.test(l.source || ''))); } catch (e) {}
+}
+function policyMismatch() {
+  if (!clientModeSocket || primaryNodePolicyHash == null) return null;
+  const mine = policy.core.policyHash(policy.loadNodePolicy().docs);
+  return mine === primaryNodePolicyHash ? null : { mine, primary: primaryNodePolicyHash };
+}
+
 async function handleToolCallInner(request, __t0, __audit) {
   try {
     const args = request.params.arguments || {};
+    validateArgs(request.params.name, args);
+    if (!POLICY_MISMATCH_EXEMPT.has(request.params.name) && policyMismatch()) {
+      __audit.decision = 'deny'; __audit.rule = 'policy-mismatch';
+      throw new Error(`[POLICY_UNAVAILABLE] This bridge runs in client mode, and its policy differs from the policy of the bridge that owns port ${WSS_PORT}; the browser enforces that bridge's policy, so this bridge's rules would not apply. Use the same policy file for both (XTRADEVPILOT_POLICY_FILE / ~/.xtradevpilot/policy.json), or stop the other bridge.`);
+    }
     // Policy gate (design 14.3): tool and category rules here; domains in the extension.
     if (policy.core.TOOL_CATEGORY[request.params.name]) {
       // Browsers get a just-edited policy before this call reaches them, not on the next 2 s tick
@@ -1901,6 +2024,7 @@ async function handleToolCallInner(request, __t0, __audit) {
     switch (request.params.name) {
       case 'get_policy':
         result = clientModeSocket ? await askExtension('GET_POLICY', {}) : policyReport();
+        if (policyMismatch()) result = { ...result, warning: 'This bridge (client mode) loaded a different policy than the primary bridge shown here. Its tool calls are refused until both use the same policy file.' };
         break;
       case 'get_bridge_status':
         result = clientModeSocket ? await askExtension('GET_BRIDGE_STATUS', {}) : await bridgeStatus();
@@ -2186,6 +2310,8 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       }
       case 'mock_network_response':
+        // An empty pattern matched every request (url.includes('')).
+        if (typeof args.urlPattern !== 'string' || !args.urlPattern.trim()) throw new Error('[INVALID_ARGS] mock_network_response needs a non-empty urlPattern (part of the URL to match, e.g. "/api/users").');
         result = await askExtension('MOCK_NETWORK_RESPONSE', { 
           urlPattern: args.urlPattern, 
           responseBody: args.responseBody, 
@@ -2253,12 +2379,12 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       case 'open_tab':
         try {
-          result = await askExtension('OPEN_TAB', { url: args.url, background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
+          result = await askExtension('OPEN_TAB', { url: normalizeUrl(args.url), background: args.background, newWindow: args.newWindow, emulateVisible: args.emulateVisible, waitUntil: args.waitUntil, timeoutMs: args.timeoutMs });
         } catch (err) {
           // The extension opens the tab before it waits for the page, so a timeout here
           // usually means the tab exists. Return it instead of an error, or the agent
           // retries and opens a second tab.
-          const found = /Timeout waiting for extension/.test(String(err && err.message)) ? await findOpenedTab(args.url) : null;
+          const found = /Timeout waiting for extension/.test(String(err && err.message)) ? await findOpenedTab(normalizeUrl(args.url)) : null;
           if (!found) throw err;
           result = { tabId: found.id, url: found.url, status: found.status, leasedTo: found.leasedBy, note: 'The browser was slow to confirm, but the tab was opened: use this tabId and do not open it again.' };
         }
@@ -2289,7 +2415,7 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       }
       case 'navigate':
-        result = await askExtension('NAVIGATE', { url: args.url, tabId: args.tabId, waitUntil: args.waitUntil });
+        result = await askExtension('NAVIGATE', { url: normalizeUrl(args.url), tabId: args.tabId, waitUntil: args.waitUntil });
         break;
       case 'get_storage':
         result = await askExtension('GET_STORAGE', { tabId: args.tabId });
@@ -2303,6 +2429,11 @@ async function handleToolCallInner(request, __t0, __audit) {
           script: scriptToRun,
           tabId: args.tabId
         });
+        // A huge return value (a 10 MB string) went straight into the agent's context.
+        {
+          const txt = typeof result === 'string' ? result : JSON.stringify(result);
+          if (txt && txt.length > SCRIPT_RESULT_MAX) result = { truncated: true, totalChars: txt.length, value: txt.slice(0, SCRIPT_RESULT_MAX), note: `Result cut to ${SCRIPT_RESULT_MAX} of ${txt.length} characters. Return less (a slice, a count, specific fields).` };
+        }
         break;
       }
       case 'scroll_page':
