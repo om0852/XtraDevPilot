@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `extract_structured_data` ignored its `type` (`jsonld`, `cards`, `list`, `table`) in every client-mode session, meaning any second Claude session sharing the bridge. The primary bridge strips `type` from relayed commands, so the bridge now also sends it as `dataType`. This works with older primaries too.
+- `scroll_page` rounds `scrollX`/`scrollY`. With page zoom, Chrome reported fractions (1520.83 at a 1521 px bottom).
+
 ## 2.12.1 (2026-12-11): fixes from a live multi-agent sweep, new popup
 
 First npm release since 2.10.0, so it also ships everything in 2.11.0 and 2.12.0 below.
