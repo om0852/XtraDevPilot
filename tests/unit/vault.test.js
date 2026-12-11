@@ -53,3 +53,13 @@ test('review fixes: refs cannot start with - or @; a short secret never cuts int
   assert.equal(scrub('password123 and pass and my+secret').text, '[SECRET] and [SECRET] and [SECRET]');
   _resetForTests();
 });
+
+test('scrubValue masks a numeric secret value too (a PIN passed as a number)', () => {
+  _resetForTests();
+  registerSecret('482913');
+  const r = scrubValue({ expected: 482913, other: 5, text: 'pin 482913' });
+  assert.equal(r.value.expected, '[SECRET]');
+  assert.equal(r.value.other, 5);
+  assert.ok(!JSON.stringify(r.value).includes('482913'));
+  _resetForTests();
+});

@@ -683,3 +683,10 @@ test('audit copies only mask: a client cannot rewrite recorded args', async () =
   assert.equal(out.nested.v, '[SECRET]');
   assert.equal(out.nested.keep, 1);
 });
+
+test('get_storage and download_sources read without a working tab (Do not disturb)', async () => {
+  const { ctx, env } = await load();
+  env.userTab();
+  await ctx.checkUserActive('GET_STORAGE', { _agent: 'A' });
+  await ctx.checkUserActive('DOWNLOAD_SOURCES', { _agent: 'A' });
+});

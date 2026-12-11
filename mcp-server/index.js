@@ -911,6 +911,7 @@ const URL_SCHEMES = new Set(['http:', 'https:', 'file:', 'about:', 'chrome:', 'e
 function normalizeUrl(raw) {
   const u = String(raw == null ? '' : raw).trim();
   if (!u) throw new Error('[INVALID_URL] The url is empty.');
+  if (/^[a-z]:[\\/]/i.test(u)) return 'file:///' + u.replace(/\\/g, '/'); // C:\x or C:/x
   const hostPort = /^(localhost|\[[0-9a-f:]+\]|[a-z0-9-]+(\.[a-z0-9-]+)*):\d{1,5}(\/|\?|#|$)/i.test(u);
   const scheme = !hostPort && /^([a-z][a-z0-9+.-]*):/i.exec(u);
   if (scheme) {
@@ -920,9 +921,13 @@ function normalizeUrl(raw) {
     if (s === 'http:' || s === 'https:') { try { if (!new URL(u).hostname) throw new Error(); } catch (e) { throw new Error(`[INVALID_URL] Not a valid URL: ${u.slice(0, 120)}`); } }
     return u;
   }
-  if (/\s/.test(u) || !/^[^/?#]+\.[^/?#]+|^localhost|^\[/i.test(u) && !hostPort) throw new Error(`[INVALID_URL] Not a URL (give the full address, e.g. https://example.com): ${u.slice(0, 120)}`);
+  if (/\s/.test(u)) throw new Error(`[INVALID_URL] Not a URL (give the full address, e.g. https://example.com): ${u.slice(0, 120)}`);
   const host = u.split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
-  const local = host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.test') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[');
+  const singleLabel = /^[a-z0-9-]+$/i.test(host) && host !== 'localhost';
+  // A bare word ("grafana") is too ambiguous; with a port or a path it is an intranet host.
+  if (singleLabel && !hostPort && !/[/?#]/.test(u)) throw new Error(`[INVALID_URL] Not a URL (give the full address, e.g. https://example.com or http://${u}/): ${u.slice(0, 120)}`);
+  if (!host.includes('.') && !singleLabel && host !== 'localhost' && !host.startsWith('[')) throw new Error(`[INVALID_URL] Not a URL (give the full address, e.g. https://example.com): ${u.slice(0, 120)}`);
+  const local = host === 'localhost' || singleLabel || host.endsWith('.localhost') || host.endsWith('.test') || host.endsWith('.local') || host.endsWith('.internal') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[');
   const full = (local ? 'http://' : 'https://') + u;
   try { new URL(full); } catch (e) { throw new Error(`[INVALID_URL] Not a valid URL: ${u.slice(0, 120)}`); }
   return full;
@@ -1959,7 +1964,7 @@ function validateArgs(name, args) {
       : p.type === 'integer' ? Number.isInteger(val)
       : p.type === 'string' ? typeof val === 'string'
       : p.type === 'boolean' ? typeof val === 'boolean'
-      : p.type === 'array' ? Array.isArray(val)
+      : p.type === 'array' ? Array.isArray(val) || typeof val === 'string' // handlers split a comma list
       : p.type === 'object' ? typeof val === 'object' && !Array.isArray(val)
       : true;
     if (!ok) throw new Error(`[INVALID_ARGS] ${name}: "${k}" must be a ${p.type}, got ${JSON.stringify(v).slice(0, 60)}.`);
@@ -1990,6 +1995,10 @@ async function handleToolCallInner(request, __t0, __audit) {
   try {
     const args = request.params.arguments || {};
     validateArgs(request.params.name, args);
+    if (!POLICY_MISMATCH_EXEMPT.has(request.params.name) && policyMismatch()) {
+      // Right after an edit of the shared file the primary's update can lag up to ~2 s.
+      for (let i = 0; i < 12 && policyMismatch(); i++) await new Promise((r) => setTimeout(r, 250));
+    }
     if (!POLICY_MISMATCH_EXEMPT.has(request.params.name) && policyMismatch()) {
       __audit.decision = 'deny'; __audit.rule = 'policy-mismatch';
       throw new Error(`[POLICY_UNAVAILABLE] This bridge runs in client mode, and its policy differs from the policy of the bridge that owns port ${WSS_PORT}; the browser enforces that bridge's policy, so this bridge's rules would not apply. Use the same policy file for both (XTRADEVPILOT_POLICY_FILE / ~/.xtradevpilot/policy.json), or stop the other bridge.`);

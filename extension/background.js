@@ -142,6 +142,10 @@ try {
   });
 } catch (e) {}
 
+// Reads that are not in LEASE_READ_ONLY (leases treat them as tab-owned) but change
+// nothing: they may still default to the active tab without a working tab.
+const NO_TAB_READS = new Set(['GET_STORAGE', 'DOWNLOAD_SOURCES', 'GET_CANVAS_SNAPSHOT']);
+
 // Not checked for USER_ACTIVE: they don't touch the page the user is working in.
 const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
   'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'CONFIRM_REQUEST', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
@@ -154,7 +158,7 @@ async function checkUserActive(action, payload) {
   if (!doNotDisturb || DND_EXEMPT.has(action) || isReadOnly(action, payload)) return;
   // An agent with no working tab (it never opened one, or it closed it) would fall back
   // to the user's active tab: with Do not disturb, refuse instead of acting there.
-  if (payload.tabId == null) {
+  if (payload.tabId == null && !NO_TAB_READS.has(action)) {
     const sticky = getSticky(agentKey(payload));
     if (sticky == null || !(await getTabById(sticky))) {
       throw new Error('[NO_WORKING_TAB] You have no working tab, and Do-not-disturb keeps automation out of the tab the user is using. Call open_tab first, or pass the tabId of a tab you opened.');
@@ -916,6 +920,7 @@ function connectWebSocket() {
       const auditThis = cmdTool !== (PolicyCore && PolicyCore.INTERNAL);
       // The bridge sends a masked copy (_auditArgs) when an arg holds a secret it knows.
       const auditSrc = payload._auditArgs ? maskMergeArgs(payload, payload._auditArgs) : payload;
+      delete payload._auditArgs; // audit only: never forwarded to a page
       const auditArgs = PolicyCore && self.XdpRedactCore ? self.XdpRedactCore.redactArgs(cmdTool, auditSrc, 'redacted', { extension: true }) : {};
 
       try {
@@ -1661,23 +1666,30 @@ async function executeInMainWorld(payload) {
         // Plain JSON only survives the trip back. DOM nodes become "<tag#id.class>",
         // cycles "[Circular]", functions "[Function name]" (they used to come back as {}
         // or "[object Object]").
-        const seen = new WeakSet();
         const desc = (n) => n.nodeType === 1 ? `<${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\s+/).slice(0, 3).join('.') : ''}>` : n.nodeType === 3 ? `#text "${String(n.nodeValue).slice(0, 80)}"` : `[${n.nodeName}]`;
-        const json = JSON.stringify(value, function (k, v) {
+        // A cycle is an object that contains itself (an ancestor), not one seen twice.
+        const plain = (v, stack) => {
           if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`;
           if (typeof v === 'bigint') return v.toString() + 'n';
-          if (v && typeof v === 'object') {
-            if (typeof Node !== 'undefined' && v instanceof Node) return desc(v);
-            if (typeof Window !== 'undefined' && v instanceof Window) return '[Window]';
-            if (v instanceof Map) return { '[Map]': [...v.entries()].slice(0, 1000) };
-            if (v instanceof Set) return { '[Set]': [...v].slice(0, 1000) };
-            if (typeof NodeList !== 'undefined' && (v instanceof NodeList || v instanceof HTMLCollection)) return [...v].map(desc);
-            if (seen.has(v)) return '[Circular]';
-            seen.add(v);
-          }
-          return v;
-        });
-        return { ok: true, value: json === undefined ? null : JSON.parse(json) };
+          if (typeof v === 'number' && !Number.isFinite(v)) return String(v);
+          if (v === undefined || typeof v === 'symbol') return undefined;
+          if (!v || typeof v !== 'object') return v;
+          if (typeof Node !== 'undefined' && v instanceof Node) return desc(v);
+          if (typeof Window !== 'undefined' && v instanceof Window) return '[Window]';
+          if (stack.includes(v)) return '[Circular]';
+          if (stack.length > 60) return '[Too deep]';
+          if (typeof v.toJSON === 'function' && !(v instanceof Map) && !(v instanceof Set)) { try { return plain(v.toJSON(), stack); } catch (e) {} }
+          const next = stack.concat([v]);
+          if (typeof NodeList !== 'undefined' && (v instanceof NodeList || v instanceof HTMLCollection)) return [...v].slice(0, 1000).map(desc);
+          if (v instanceof Map) return { '[Map]': [...v.entries()].slice(0, 1000).map((e) => [plain(e[0], next), plain(e[1], next)]) };
+          if (v instanceof Set) return { '[Set]': [...v].slice(0, 1000).map((x) => plain(x, next)) };
+          if (Array.isArray(v) || ArrayBuffer.isView(v)) return Array.from(v, (x) => { const r = plain(x, next); return r === undefined ? null : r; });
+          const out = {};
+          for (const k of Object.keys(v)) { const r = plain(v[k], next); if (r !== undefined) out[k] = r; }
+          return out;
+        };
+        const pv = plain(value, []);
+        return { ok: true, value: pv === undefined ? null : pv };
       } catch (e) {
         return { ok: false, error: String((e && (e.name === 'EvalError' ? 'EvalError: ' + e.message : e.message)) || e) };
       }
