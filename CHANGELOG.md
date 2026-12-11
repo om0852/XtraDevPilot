@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.12.1 (2026-12-11): fixes from a live multi-agent sweep, new popup
+
+First npm release since 2.10.0, so it also ships everything in 2.11.0 and 2.12.0 below.
 
 - **New extension popup.** Dark and light themes that follow the system, in the website's purple.
   - A status card shows whether agents can run, with Stop/Resume, the stop reason and log counts.

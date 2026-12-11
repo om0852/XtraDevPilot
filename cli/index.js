@@ -160,9 +160,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (flags.version || flags.v) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-      console.log(pkg.version || '2.12.0');
+      console.log(pkg.version || '2.12.1');
     } catch {
-      console.log('2.12.0');
+      console.log('2.12.1');
     }
     return 0;
   }
