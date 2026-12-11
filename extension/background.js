@@ -76,6 +76,16 @@ function leaseTab(tabId, agent) {
 }
 
 // Never blocked by a lease: they only look.
+// Commands that set the working tab themselves even though they count as read-only for leases.
+const TAB_STICKY_ACTIONS = new Set(['OPEN_TAB', 'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB']);
+// Runs on every bridge command before it is handled.
+function prepareCommand(action, payload, t0) {
+  // Reading a tab by id (a snapshot, a screenshot, tab info) must not make it the
+  // agent's working tab: only commands that act on a tab move it.
+  if (payload.tabId != null && LEASE_READ_ONLY.has(action) && !TAB_STICKY_ACTIONS.has(action)) payload._noSticky = true;
+  payload._t0 = t0;
+  return payload;
+}
 const LEASE_READ_ONLY = new Set([
   'GET_TAB_INFO', 'LIST_TABS', 'GET_DOM', 'GET_CLEAN_DOM', 'GET_AX_TREE', 'CAPTURE_SCREENSHOT',
   'GET_CANVAS_SNAPSHOT', 'GET_NETWORK_LOGS', 'GET_CONSOLE_LOGS', 'GET_WEB_VITALS', 'EXPORT_HAR',
@@ -231,9 +241,10 @@ async function resolveTargetTab(payload = {}, { updateSticky = true } = {}) {
   if (payload && payload.tabId != null) {
     const t = await getTabById(payload.tabId);
     if (!t) throw new Error(`Tab with ID ${payload.tabId} not found.`);
-    // Reading another agent's leased tab must not make it your working tab.
+    // Another agent's leased tab never becomes your working tab, also for commands
+    // without an agent key (the legacy key): reading it is fine, adopting it is not.
     const lease = activeLease(t.id);
-    if (updateSticky && !(agent && lease && lease.agent !== agent)) setStickyTab(t.id, agent);
+    if (updateSticky && !(lease && lease.agent !== agent)) setStickyTab(t.id, agent);
     return t;
   }
   const sticky = getSticky(agent);
@@ -880,6 +891,7 @@ function connectWebSocket() {
 
       const { id, action, ...payload } = message;
       const cmdT0 = Date.now();
+      prepareCommand(action, payload, cmdT0);
       const cmdTool = PolicyCore ? PolicyCore.ACTION_TOOL[action] : null;
       const auditThis = cmdTool !== (PolicyCore && PolicyCore.INTERNAL);
       const auditArgs = PolicyCore && self.XdpRedactCore ? self.XdpRedactCore.redactArgs(cmdTool, payload, 'redacted', { extension: true }) : {};
@@ -1000,7 +1012,11 @@ async function handleAction(action, payload = {}) {
       // half-loaded page.
       const settle = async (res) => {
         if (payload.waitUntil === 'none' || !res || res.tabId == null) return res;
-        const done = await waitForTabComplete(res.tabId, Math.min(Number(payload.timeoutMs) || 12000, 25000));
+        // The budget counts from when the command arrived, so a slow tabs.create (busy
+        // browser, several agents opening tabs at once) can't push the answer past the
+        // bridge timeout: a late answer made the agent think the tab never opened.
+        const budget = Math.min(Number(payload.timeoutMs) || 12000, 25000) - (Date.now() - (payload._t0 || Date.now()));
+        const done = budget > 0 ? await waitForTabComplete(res.tabId, budget) : false;
         const t = await getTabById(res.tabId);
         return { ...res, url: (t && t.url) || res.url, status: done ? 'complete' : ((t && t.status) || res.status), ...(done ? {} : { note: 'still loading after the wait; call wait_for_element before reading' }) };
       };
@@ -1093,6 +1109,7 @@ async function handleAction(action, payload = {}) {
               id: t.id,
               title: tabAllowed(t) ? t.title : '[blocked by policy]',
               url: tabAllowed(t) ? t.url : '[blocked by policy]',
+              ...(t.pendingUrl && tabAllowed(t) ? { pendingUrl: t.pendingUrl } : {}),
               active: t.active,
               working: t.id === mySticky,
               status: t.status,
@@ -1603,7 +1620,12 @@ async function executeInMainWorld(payload) {
             fn = new Function(`return (async () => { return (${src}\n); })()`);
           } catch (e) {
             if (e && e.name !== 'SyntaxError') throw e;
-            fn = new Function(`return (async () => { ${src}\n})()`);
+            // A statement list: a direct eval inside the function returns the value of
+            // its last statement ("a = 1; a + 1" gives 2) and keeps var declarations
+            // local. eval code can't use await, so scripts with await run as a body.
+            fn = /\bawait\b/.test(src)
+              ? new Function(`return (async () => { ${src}\n})()`)
+              : new Function('__xdpSrc', 'return (async () => await eval(__xdpSrc))()').bind(null, src);
           }
         }
         const value = await fn();
@@ -2788,6 +2810,16 @@ async function evaluateViaDebugger(payload) {
     expression, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true,
     ...(contextId != null ? { contextId } : {})
   });
+  const runEvalRepl = async (expression) => {
+    try {
+      return await send('Runtime.evaluate', {
+        expression, replMode: true, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: true,
+        ...(contextId != null ? { contextId } : {})
+      });
+    } catch (e) {
+      return runEval(stmtWrap); // older Chrome without replMode
+    }
+  };
 
   // When another extension has a frame in this tab, Chrome refuses a plain
   // Runtime.evaluate ("Cannot access a chrome-extension:// URL of different extension").
@@ -2817,7 +2849,9 @@ async function evaluateViaDebugger(payload) {
     let evalRes;
     try {
       evalRes = await runEval(exprWrap);
-      if (evalRes && evalRes.exceptionDetails && !hasReturn) evalRes = await runEval(stmtWrap);
+      // A statement list is not an expression: evaluate it as a REPL would, which gives
+      // the value of its last statement (and allows top-level await).
+      if (evalRes && evalRes.exceptionDetails && !hasReturn) evalRes = await runEvalRepl(code);
     } catch (e) {
       evalRes = await runEval(stmtWrap);
     }
@@ -3010,6 +3044,14 @@ function buildHarLog(tabId, tabTitle, tabUrl, entries) {
 }
 
 // Intercept network requests natively in the background (with full HAR tracking)
+// get_network_logs keeps API calls (fetch/XHR), page and frame loads, and every failed
+// request (error or HTTP 4xx/5xx) of any type, such as a missing image. Successful
+// images, scripts and styles stay out of it; export_har has the full list.
+function logNetworkRequest(type, status) {
+  if (type === 'xmlhttprequest' || type === 'fetch' || type === 'main_frame' || type === 'sub_frame') return true;
+  return !status || status >= 400;
+}
+
 if (chrome.webRequest) {
   // onBeforeRequest
   try {
@@ -3079,12 +3121,13 @@ if (chrome.webRequest) {
   // onCompleted
   try {
     const handleCompleted = (details) => {
-      if (details.tabId >= 0 && (details.type === 'xmlhttprequest' || details.type === 'fetch')) {
+      if (details.tabId >= 0 && logNetworkRequest(details.type, details.statusCode)) {
         if (!networkLogsByTab[details.tabId]) networkLogsByTab[details.tabId] = [];
         networkLogsByTab[details.tabId].push({
           url: details.url,
           method: details.method,
           status: details.statusCode,
+          type: details.type,
           time: details.timeStamp
         });
         if (networkLogsByTab[details.tabId].length > 100) networkLogsByTab[details.tabId].shift();
@@ -3123,12 +3166,13 @@ if (chrome.webRequest) {
   // onErrorOccurred
   try {
     chrome.webRequest.onErrorOccurred.addListener((details) => {
-      if (details.tabId >= 0 && (details.type === 'xmlhttprequest' || details.type === 'fetch')) {
+      if (details.tabId >= 0 && logNetworkRequest(details.type, 0)) {
         if (!networkLogsByTab[details.tabId]) networkLogsByTab[details.tabId] = [];
         networkLogsByTab[details.tabId].push({
           url: details.url,
           method: details.method,
           status: 0,
+          type: details.type,
           error: details.error,
           time: details.timeStamp
         });

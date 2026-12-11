@@ -43,8 +43,12 @@ export function scanEndpoints(inputDirOrFile) {
   // Approximate registrable domain (eTLD+1) for first/third-party comparison.
   function regDomain(host) {
     if (!host) return '';
-    const parts = host.split('.').filter(Boolean);
-    return parts.length <= 2 ? host : parts.slice(-2).join('.');
+    // An IP address or a single-label name (localhost) is its own "domain"; the port
+    // is not part of it.
+    const name = host.replace(/:\d+$/, '');
+    if (/^\[.*\]$/.test(name) || /^\d{1,3}(\.\d{1,3}){3}$/.test(name) || !name.includes('.')) return name;
+    const parts = name.split('.').filter(Boolean);
+    return parts.length <= 2 ? name : parts.slice(-2).join('.');
   }
 
   function registerEndpoint(urlPath, method = 'GET', sourceFile = '', details = {}) {

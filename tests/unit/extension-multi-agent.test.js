@@ -593,3 +593,52 @@ test('screenshots: PII masking turns on before the capture and off after; canvas
   assert.equal(order[0], 'on');
   assert.equal(order[order.length - 1], 'off');
 });
+
+// --- 2.12.1 live-sweep fixes ---
+
+test('reading a tab by id does not move your working tab; acting on it does', async () => {
+  const { ctx } = await load();
+  const a1 = await ctx.handleAction('OPEN_TAB', { url: 'https://a1.example', _agent: 'A' });
+  const a2 = await ctx.handleAction('OPEN_TAB', { url: 'https://a2.example', _agent: 'A' });
+  for (const action of ['GET_CLEAN_DOM', 'CAPTURE_SCREENSHOT', 'GET_TAB_INFO']) {
+    const p = ctx.prepareCommand(action, { _agent: 'A', tabId: a1.tabId }, Date.now());
+    assert.equal((await ctx.resolveTargetTab(p)).id, a1.tabId);
+    assert.equal((await ctx.resolveTargetTab({ _agent: 'A' })).id, a2.tabId, action + ' moved the working tab');
+  }
+  const p = ctx.prepareCommand('CLICK_ELEMENT', { _agent: 'A', tabId: a1.tabId }, Date.now());
+  await ctx.resolveTargetTab(p);
+  assert.equal((await ctx.resolveTargetTab({ _agent: 'A' })).id, a1.tabId);
+});
+
+test('a caller with no agent id never adopts another agent\'s leased tab as its working tab', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  await ctx.resolveTargetTab({}); // legacy working tab = the user tab
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A' });
+  await ctx.resolveTargetTab({ tabId: a.tabId }); // e.g. an internal call with a tabId
+  assert.equal((await ctx.resolveTargetTab({})).id, mine.id);
+});
+
+test('open_tab answers within its budget even when the tab is still loading', async () => {
+  const { ctx, env } = await load();
+  const create = env.chrome.tabs.create;
+  env.chrome.tabs.create = (o, cb) => create(o, (t) => { t.status = 'loading'; cb(t); });
+  env.chrome.tabs.get = (id, cb) => cb(env.tabs.get(id));
+  const t0 = Date.now();
+  const r = await ctx.handleAction('OPEN_TAB', { url: 'https://slow.example', _agent: 'A', _t0: Date.now() - 20000 });
+  assert.ok(Date.now() - t0 < 1000, 'waited past its budget');
+  assert.equal(r.leasedTo, 'A');
+  assert.match(r.note, /still loading/);
+});
+
+test('get_network_logs keeps API calls, page loads and failures, not successful assets', async () => {
+  const { ctx } = await load();
+  assert.equal(ctx.logNetworkRequest('fetch', 200), true);
+  assert.equal(ctx.logNetworkRequest('xmlhttprequest', 500), true);
+  assert.equal(ctx.logNetworkRequest('main_frame', 200), true);
+  assert.equal(ctx.logNetworkRequest('sub_frame', 200), true);
+  assert.equal(ctx.logNetworkRequest('image', 404), true);
+  assert.equal(ctx.logNetworkRequest('script', 0), true);
+  assert.equal(ctx.logNetworkRequest('image', 200), false);
+  assert.equal(ctx.logNetworkRequest('stylesheet', 304), false);
+});
