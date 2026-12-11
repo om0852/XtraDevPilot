@@ -937,7 +937,9 @@ function connectWebSocket() {
         const decision = await enforcePolicy(action, payload);
         const leasedTab = await checkLease(action, payload);
         await checkUserActive(action, payload);
-        if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
+        // Pin the tab the lease check resolved. Pinning never moves a working tab: with Do
+        // not disturb that default can be the user's active tab, which must not be adopted.
+        if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) { payload.tabId = leasedTab; if (doNotDisturb) payload._noSticky = true; }
         if (decision && decision.confirm) {
           await confirmIfNeeded(decision, action, payload);
           await enforcePolicy(action, payload); // the tab may have navigated while the user decided
