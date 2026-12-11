@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+Fixes from a QA sweep in a real Chrome: five parallel test agents covering performance, security, token cost, invalid input, and unexpected agent and user behaviour.
+
+- **Critical: agents no longer act in the user's tab by accident.** With Do not disturb on, a changing command (click, type, script) without a `tabId` from an agent that has no working tab now fails with `NO_WORKING_TAB` instead of running in the user's active tab. That covers an agent that never opened a tab and one that closed its own. A read without a tab also never makes the user's tab an agent's working tab. In the sweep, a test agent hit the owner's own tab this way.
+- **Security**
+  - A client-mode bridge whose policy file differs from the primary's refuses tool calls (`POLICY_UNAVAILABLE`). Before, its site and scheme rules and its screenshot masking were silently not applied, because the browser only enforces the primary's policy.
+  - Protected paths now include the license signing folder and common credential stores: `.aws`, `.gnupg`, `.azure`, `.kube`, `.docker`, `.npmrc`, `.git-credentials`.
+  - A secret the bridge knows is masked in the audit logs of the primary bridge and the extension, even when the agent passes it back as an argument. Numeric secrets are masked too.
+- **Input validation**
+  - Arguments are checked against each tool's schema, with new `INVALID_ARGS` errors. Numeric strings are still accepted.
+  - URLs without a scheme are completed (`127.0.0.1:3000/x` becomes `http://…`, `example.com` becomes `https://…`), and invalid ones are refused with `INVALID_URL`. Before, they opened as `chrome-extension://…` pages and reported success.
+  - Unknown keys and empty network-mock patterns are refused.
+- **No more false successes**
+  - `open_tab` and `navigate` report a failed load, such as a redirect loop or an HTTP error.
+  - `upload_file` refuses plain text fields.
+  - `click_text` ignores the source of inline scripts and searches open shadow roots.
+  - `capture_screenshot` no longer saves a small `<canvas>` as the page.
+  - `record_user_flow` says when nothing is recording.
+- **Smaller fixes**
+  - `execute_script` describes DOM nodes, marks only real cycles, and caps results at 200k characters.
+  - `wait_for_element` keeps its timeout across a navigation.
+  - A new client waits up to 4 s for a connection instead of failing with `BRIDGE_DISCONNECTED`.
+  - Invalid CSS selectors are named as invalid, and error hints no longer say "retry" for bad input.
+
 - `extract_structured_data` ignored its `type` (`jsonld`, `cards`, `list`, `table`) in every client-mode session, meaning any second Claude session sharing the bridge. The primary bridge strips `type` from relayed commands, so the bridge now also sends it as `dataType`. This works with older primaries too.
 - `scroll_page` rounds `scrollX`/`scrollY`. With page zoom, Chrome reported fractions (1520.83 at a 1521 px bottom).
 
