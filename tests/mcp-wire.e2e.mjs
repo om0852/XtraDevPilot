@@ -344,9 +344,30 @@ try {
   const cm = lastOf('CLICK_ELEMENT');
   check('client-mode calls keep their own mcp-<pid> agent key', /^mcp-\d+$/.test((lastOf('CLICK_ELEMENT') || {})._agent || '') && (lastOf('CLICK_ELEMENT') || {})._agent !== `mcp-${srv.pid}`, (lastOf('CLICK_ELEMENT') || {})._agent);
   check('client-mode tool call reaches the browser through the live bridge', received.length > before2 && cm && cm.selector === '#via-client' && /"ok":s*true/.test(textOf(viaClient)), textOf(viaClient).slice(0, 120));
+  await rpc2('tools/call', { name: 'extract_structured_data', arguments: { type: 'jsonld' } }, 3);
+  const rel = lastOf('EXTRACT_STRUCTURED_DATA');
+  check('client mode: extract_structured_data type survives the relay (as dataType)', rel && rel.dataType === 'jsonld', rel);
   const stillUp = textOf(await callTool('get_tab_info', {}));
   check('original bridge still serves after a second server started', /"ok":s*true/.test(stillUp), stillUp.slice(0, 120));
   srv2.kill();
+
+  // 13b. A client with a different policy file than the primary is refused (fail closed):
+  //      the browser enforces the primary's policy, so its own rules would not apply.
+  const otherPolicy = path.join(XDP_HOME, '..', 'other-policy.json');
+  fs.writeFileSync(otherPolicy, JSON.stringify({ schemaVersion: 1, tools: { deny: ['execute_script'] } }));
+  const srvP = spawn(process.execPath, [path.join(ROOT, 'mcp-server', 'index.js')], { cwd: ROOT, env: { ...SERVER_ENV, XTRADEVPILOT_POLICY_FILE: otherPolicy }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let bufP = ''; let errP = ''; const waitersP = new Map();
+  srvP.stderr.on('data', (d) => { errP += d; });
+  srvP.stdout.on('data', (d) => { bufP += d; let i; while ((i = bufP.indexOf('\n')) >= 0) { const line = bufP.slice(0, i).trim(); bufP = bufP.slice(i + 1); try { const m = JSON.parse(line); if (m.id != null && waitersP.has(m.id)) { waitersP.get(m.id)(m); waitersP.delete(m.id); } } catch (e) {} } });
+  const rpcP = (method, params, id) => new Promise((res, rej) => { waitersP.set(id, res); srvP.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); setTimeout(() => rej(new Error('rpcP timeout ' + method)), 8000); });
+  for (let t = 0; t < 40 && !/client mode/.test(errP); t++) await sleep(100);
+  await rpcP('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire3', version: '1' } }, 1);
+  await sleep(300);
+  const mism = await rpcP('tools/call', { name: 'click_element', arguments: { selector: '#x' } }, 2);
+  check('client with a different policy file -> POLICY_UNAVAILABLE (fail closed)', /POLICY_UNAVAILABLE/.test(textOf(mism)), textOf(mism).slice(0, 200));
+  const diag = await rpcP('tools/call', { name: 'get_bridge_status', arguments: {} }, 3);
+  check('policy mismatch still allows diagnostics (get_bridge_status)', !/POLICY_UNAVAILABLE/.test(textOf(diag)), textOf(diag).slice(0, 120));
+  srvP.kill();
 
   // 14. An older bridge bound to 0.0.0.0 (2.7.1 did that) on the same port must be noticed.
   //     Windows lets a new 127.0.0.1 socket bind beside it, which silently split clients
@@ -380,6 +401,31 @@ try {
   check('agentId itself is not forwarded as a tool argument', !('agentId' in sub), Object.keys(sub));
   await callTool('open_tab', { url: 'https://example.com', newWindow: true, agentId: 'w' });
   check('open_tab passes newWindow', lastOf('OPEN_TAB').newWindow === true, lastOf('OPEN_TAB'));
+
+  // QA sweep: arguments are checked against the schema before anything runs.
+  const noUrl = textOf(await callTool('open_tab', {}));
+  check('open_tab without url -> INVALID_ARGS', /INVALID_ARGS/.test(noUrl) && /needs .{0,4}url/.test(noUrl), noUrl.slice(0, 160));
+  const badTab = textOf(await callTool('get_tab_info', { tabId: 'abc' }));
+  check('tabId "abc" -> INVALID_ARGS', /INVALID_ARGS/.test(badTab), badTab.slice(0, 160));
+  await callTool('get_tab_info', { tabId: '42' });
+  check('numeric string tabId is converted', lastOf('GET_TAB_INFO').tabId === 42, lastOf('GET_TAB_INFO'));
+  const badEnum = textOf(await callTool('scroll_page', { direction: 'sideways' }));
+  check('enum value outside the list -> INVALID_ARGS', /INVALID_ARGS/.test(badEnum), badEnum.slice(0, 160));
+  await callTool('open_tab', { url: '127.0.0.1:47140/app', background: true });
+  check('a URL without a scheme gets http:// for local hosts', lastOf('OPEN_TAB').url === 'http://127.0.0.1:47140/app', lastOf('OPEN_TAB').url);
+  for (const bad of ['not a url', 'ftp://x', 'javascript:alert(1)']) {
+    const r = textOf(await callTool('navigate', { url: bad }));
+    check(`navigate ${JSON.stringify(bad)} -> INVALID_URL`, /INVALID_URL/.test(r), r.slice(0, 160));
+  }
+  const emptyMock = textOf(await callTool('mock_network_response', { urlPattern: '', responseBody: '{}' }));
+  check('mock_network_response with an empty pattern -> INVALID_ARGS', /INVALID_ARGS/.test(emptyMock), emptyMock.slice(0, 160));
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: 'x'.repeat(300000) }));
+  const bigScript = textOf(await callTool('execute_script', { script: '1' }));
+  check('execute_script result over 200k chars is cut, with a note', bigScript.length < 210000 && /"truncated":\s*true/.test(bigScript) && /300000/.test(bigScript), bigScript.slice(-200));
+
+  // "type" is dropped when a primary relays a client-mode command; dataType carries it.
+  await callTool('extract_structured_data', { type: 'jsonld' });
+  check('extract_structured_data sends dataType (survives client-mode relays)', lastOf('EXTRACT_STRUCTURED_DATA').dataType === 'jsonld', lastOf('EXTRACT_STRUCTURED_DATA'));
 
   // The extension opened the tab but answered too late: return that tab, not an error
   // (an agent that sees the error opens a duplicate).
@@ -508,7 +554,7 @@ try {
   const typed = recent.filter((r) => r.tool === 'type_text').pop();
   check('audit: an MCP tool call is recorded with the MCP client name', typed && typed.client && typed.client.via === 'mcp' && /wire/.test(typed.client.name), typed);
   check('audit: typed text is never stored, only its length and hash', typed && typed.args && typed.args.text && typed.args.text.len === 16 && !JSON.stringify(recent).includes('hunter2'), typed && typed.args);
-  const deniedRec = recent.find((r) => r.tool === 'click_element' && r.decision === 'deny');
+  const deniedRec = recent.find((r) => r.tool === 'click_element' && r.decision === 'deny' && r.rule !== 'policy-mismatch');
   check('audit: a policy refusal is recorded as decision deny with its rule', deniedRec && /allowCategories/.test(deniedRec.rule || ''), deniedRec);
   const relayedRec = recent.find((r) => r.client && r.client.via === 'ws' && r.action === 'TYPE_TEXT');
   check('audit: relayed WS commands are recorded too', !!relayedRec, recent.slice(-5));

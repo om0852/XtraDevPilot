@@ -74,7 +74,14 @@ export function machineDir() {
 
 // Places an agent may never read or write through the bridge.
 export function builtInDenyList() {
-  return [xtradevpilotHome(), path.join(os.homedir(), '.ssh'), machineDir()];
+  const home = os.homedir();
+  const list = [xtradevpilotHome(), path.join(home, '.ssh'), machineDir(),
+    // The license signing key (owner tooling) and common credential stores.
+    path.join(home, '.xtradevpilot-license-signing'),
+    path.join(home, '.aws'), path.join(home, '.gnupg'), path.join(home, '.azure'), path.join(home, '.kube'),
+    path.join(home, '.docker'), path.join(home, '.npmrc'), path.join(home, '.git-credentials')];
+  if (process.env.XTRADEVPILOT_LICENSE_SIGNING_DIR) list.push(path.resolve(process.env.XTRADEVPILOT_LICENSE_SIGNING_DIR));
+  return list;
 }
 
 /**

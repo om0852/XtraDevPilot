@@ -85,3 +85,10 @@ test('resolveWithin follows a dangling symlink into a protected folder', (t) => 
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test('the license signing key folder and credential stores are protected', () => {
+  for (const p of ['~/.xtradevpilot-license-signing/license-signing-key.pem', '~/.aws/credentials', '~/.npmrc', '~/.git-credentials', '~/.docker/config.json']) {
+    assert.throws(() => resolveWithin(undefined, p, { mode: 'read' }), PathPolicyError, p);
+    assert.throws(() => resolveWithin(undefined, p, { mode: 'write' }), PathPolicyError, p);
+  }
+});

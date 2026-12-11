@@ -127,6 +127,7 @@ export function scrubValue(value) {
   let count = 0;
   const walk = (v) => {
     if (typeof v === 'string') { const r = scrub(v); count += r.count; return r.text; }
+    if (typeof v === 'number' && secrets.has(String(v))) { count += 1; return '[SECRET]'; } // a numeric PIN or code
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === 'object') { const o = {}; for (const [k, x] of Object.entries(v)) { const rk = scrub(k); count += rk.count; o[rk.text] = walk(x); } return o; }
     return v;

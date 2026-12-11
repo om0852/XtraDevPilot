@@ -78,6 +78,18 @@ function leaseTab(tabId, agent) {
 // Never blocked by a lease: they only look.
 // Commands that set the working tab themselves even though they count as read-only for leases.
 const TAB_STICKY_ACTIONS = new Set(['OPEN_TAB', 'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB']);
+// Takes the bridge's masked value only where it replaced a secret ("[SECRET]").
+function maskMergeArgs(own, masked) {
+  if (!masked || typeof masked !== 'object' || !own || typeof own !== 'object') return own;
+  const out = Array.isArray(own) ? [] : {};
+  for (const [k, v] of Object.entries(own)) {
+    if (k === '_auditArgs') continue;
+    const m = masked[k];
+    out[k] = typeof m === 'string' && m.includes('[SECRET]') ? m : (v && typeof v === 'object' ? maskMergeArgs(v, m) : v);
+  }
+  return out;
+}
+
 // Runs on every bridge command before it is handled.
 function prepareCommand(action, payload, t0) {
   // Reading a tab by id (a snapshot, a screenshot, tab info) must not make it the
@@ -130,6 +142,10 @@ try {
   });
 } catch (e) {}
 
+// Reads that are not in LEASE_READ_ONLY (leases treat them as tab-owned) but change
+// nothing: they may still default to the active tab without a working tab.
+const NO_TAB_READS = new Set(['GET_STORAGE', 'DOWNLOAD_SOURCES', 'GET_CANVAS_SNAPSHOT']);
+
 // Not checked for USER_ACTIVE: they don't touch the page the user is working in.
 const DND_EXEMPT = new Set(['OPEN_TAB', 'NAVIGATE', 'SET_VIEWPORT_SIZE', 'MANAGE_COOKIES', 'RELOAD_EXTENSION',
   'CLAIM_TAB', 'RELEASE_TAB', 'CLOSE_TAB', 'CONFIRM_REQUEST', 'LIST_TAB_LEASES', 'STOP_AUTOMATION', 'RESUME_AUTOMATION', 'GET_AUTOMATION_STATE', 'GET_DND']);
@@ -140,6 +156,14 @@ function getWindow(id) {
 
 async function checkUserActive(action, payload) {
   if (!doNotDisturb || DND_EXEMPT.has(action) || isReadOnly(action, payload)) return;
+  // An agent with no working tab (it never opened one, or it closed it) would fall back
+  // to the user's active tab: with Do not disturb, refuse instead of acting there.
+  if (payload.tabId == null && !NO_TAB_READS.has(action)) {
+    const sticky = getSticky(agentKey(payload));
+    if (sticky == null || !(await getTabById(sticky))) {
+      throw new Error('[NO_WORKING_TAB] You have no working tab, and Do-not-disturb keeps automation out of the tab the user is using. Call open_tab first, or pass the tabId of a tab you opened.');
+    }
+  }
   let tab;
   try { tab = await resolveTargetTab(payload, { updateSticky: false }); } catch (e) { return; }
   if (!tab || !tab.active) return;
@@ -256,7 +280,9 @@ async function resolveTargetTab(payload = {}, { updateSticky = true } = {}) {
   }
   const active = await queryActiveTab();
   if (!active) throw new Error('No active tab found.');
-  if (updateSticky) setStickyTab(active.id, agent);
+  // With Do not disturb, reading the user's active tab never makes it the agent's working
+  // tab: otherwise the agent's next click or script would land in the user's tab.
+  if (updateSticky && !doNotDisturb) setStickyTab(active.id, agent);
   return active;
 }
 
@@ -894,7 +920,10 @@ function connectWebSocket() {
       prepareCommand(action, payload, cmdT0);
       const cmdTool = PolicyCore ? PolicyCore.ACTION_TOOL[action] : null;
       const auditThis = cmdTool !== (PolicyCore && PolicyCore.INTERNAL);
-      const auditArgs = PolicyCore && self.XdpRedactCore ? self.XdpRedactCore.redactArgs(cmdTool, payload, 'redacted', { extension: true }) : {};
+      // The bridge sends a masked copy (_auditArgs) when an arg holds a secret it knows.
+      const auditSrc = payload._auditArgs ? maskMergeArgs(payload, payload._auditArgs) : payload;
+      delete payload._auditArgs; // audit only: never forwarded to a page
+      const auditArgs = PolicyCore && self.XdpRedactCore ? self.XdpRedactCore.redactArgs(cmdTool, auditSrc, 'redacted', { extension: true }) : {};
 
       try {
         await policyReady;
@@ -908,7 +937,9 @@ function connectWebSocket() {
         const decision = await enforcePolicy(action, payload);
         const leasedTab = await checkLease(action, payload);
         await checkUserActive(action, payload);
-        if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) payload.tabId = leasedTab;
+        // Pin the tab the lease check resolved. Pinning never moves a working tab: with Do
+        // not disturb that default can be the user's active tab, which must not be adopted.
+        if (leasedTab != null && payload.tabId == null && !TAB_PIN_EXEMPT.has(action)) { payload.tabId = leasedTab; if (doNotDisturb) payload._noSticky = true; }
         if (decision && decision.confirm) {
           await confirmIfNeeded(decision, action, payload);
           await enforcePolicy(action, payload); // the tab may have navigated while the user decided
@@ -1018,7 +1049,13 @@ async function handleAction(action, payload = {}) {
         const budget = Math.min(Number(payload.timeoutMs) || 12000, 25000) - (Date.now() - (payload._t0 || Date.now()));
         const done = budget > 0 ? await waitForTabComplete(res.tabId, budget) : false;
         const t = await getTabById(res.tabId);
-        return { ...res, url: (t && t.url) || res.url, status: done ? 'complete' : ((t && t.status) || res.status), ...(done ? {} : { note: 'still loading after the wait; call wait_for_element before reading' }) };
+        // A failed load (redirect loop, DNS error, refused) or an HTTP error still ends as
+        // "complete" (Chrome shows its error page): say so instead of reporting success.
+        const since = (payload._t0 || Date.now()) - 50;
+        const loads = (networkLogsByTab[res.tabId] || []).filter((r) => r.type === 'main_frame' && (r.time || 0) >= since);
+        const last = loads[loads.length - 1];
+        const failed = last && (last.error || last.status >= 400) ? (last.error ? { status: 'error', error: last.error, note: `The page did not load (${last.error}).` } : { httpStatus: last.status, note: `The server answered HTTP ${last.status}.` }) : null;
+        return { ...res, url: (t && t.url) || res.url, status: done ? 'complete' : ((t && t.status) || res.status), ...(done ? {} : { note: 'still loading after the wait; call wait_for_element before reading' }), ...(failed || {}) };
       };
       return settle(await new Promise((resolve, reject) => {
         const url = payload.url || 'about:blank';
@@ -1630,13 +1667,33 @@ async function executeInMainWorld(payload) {
         }
         const value = await fn();
         if (value === undefined) return { ok: true, value: null };
-        // Only structured-cloneable data survives the trip back; DOM nodes, functions
-        // and window objects become a short description instead of a DataCloneError.
-        try {
-          return { ok: true, value: JSON.parse(JSON.stringify(value)) };
-        } catch (e) {
-          return { ok: true, value: Object.prototype.toString.call(value) };
-        }
+        // Plain JSON only survives the trip back. DOM nodes become "<tag#id.class>",
+        // cycles "[Circular]", functions "[Function name]" (they used to come back as {}
+        // or "[object Object]").
+        const desc = (n) => n.nodeType === 1 ? `<${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\s+/).slice(0, 3).join('.') : ''}>` : n.nodeType === 3 ? `#text "${String(n.nodeValue).slice(0, 80)}"` : `[${n.nodeName}]`;
+        // A cycle is an object that contains itself (an ancestor), not one seen twice.
+        const plain = (v, stack) => {
+          if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`;
+          if (typeof v === 'bigint') return v.toString() + 'n';
+          if (typeof v === 'number' && !Number.isFinite(v)) return String(v);
+          if (v === undefined || typeof v === 'symbol') return undefined;
+          if (!v || typeof v !== 'object') return v;
+          if (typeof Node !== 'undefined' && v instanceof Node) return desc(v);
+          if (typeof Window !== 'undefined' && v instanceof Window) return '[Window]';
+          if (stack.includes(v)) return '[Circular]';
+          if (stack.length > 60) return '[Too deep]';
+          if (typeof v.toJSON === 'function' && !(v instanceof Map) && !(v instanceof Set)) { try { return plain(v.toJSON(), stack); } catch (e) {} }
+          const next = stack.concat([v]);
+          if (typeof NodeList !== 'undefined' && (v instanceof NodeList || v instanceof HTMLCollection)) return [...v].slice(0, 1000).map(desc);
+          if (v instanceof Map) return { '[Map]': [...v.entries()].slice(0, 1000).map((e) => [plain(e[0], next), plain(e[1], next)]) };
+          if (v instanceof Set) return { '[Set]': [...v].slice(0, 1000).map((x) => plain(x, next)) };
+          if (Array.isArray(v) || ArrayBuffer.isView(v)) return Array.from(v, (x) => { const r = plain(x, next); return r === undefined ? null : r; });
+          const out = {};
+          for (const k of Object.keys(v)) { const r = plain(v[k], next); if (r !== undefined) out[k] = r; }
+          return out;
+        };
+        const pv = plain(value, []);
+        return { ok: true, value: pv === undefined ? null : pv };
       } catch (e) {
         return { ok: false, error: String((e && (e.name === 'EvalError' ? 'EvalError: ' + e.message : e.message)) || e) };
       }
@@ -1981,6 +2038,9 @@ const SPECIAL_KEYS = {
   Insert: { code: 'Insert', vk: 45 }
 };
 
+// Named keys accepted besides SPECIAL_KEYS (sent with their name as the key value).
+const EXTRA_KEYS = new Set(['CapsLock', 'NumLock', 'ScrollLock', 'Pause', 'PrintScreen', 'ContextMenu']);
+
 const IS_MAC = /mac/i.test((self.navigator && ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform)) || '');
 
 function keyDescriptor(key, shift) {
@@ -2034,6 +2094,9 @@ function parseChord(spec, base = {}) {
     out.key = /[a-z]/i.test(k) ? (out.shiftKey ? k.toUpperCase() : k.toLowerCase()) : k;
   } else {
     out.key = KEY_ALIASES[k.toLowerCase()] || (/^f\d{1,2}$/i.test(k) ? k.toUpperCase() : k);
+    if (!SPECIAL_KEYS[out.key] && !/^F([1-9]|1[0-2])$/.test(out.key) && !EXTRA_KEYS.has(out.key)) {
+      throw noFallbackError(`Unknown key "${k}" in "${s}". Use a single character, or a key name such as Enter, Tab, Escape, Backspace, Delete, ArrowUp, Home, PageDown, Space, F1-F12.`);
+    }
   }
   return out;
 }
@@ -2625,6 +2688,14 @@ function isTrustedOnly(action, payload) {
 // synthetic path unless trusted:true or keystrokes:true. trusted:false forces the
 // old path (where one exists).
 async function runInput(action, payload = {}) {
+  // Reject unknown keys before any path runs (the synthetic path never parsed them and
+  // reported "pressed successfully" for "NotAKey").
+  if (action === 'PRESS_KEY') parseChord(payload.key || 'Enter', payload);
+  if (action === 'PRESS_KEYS') {
+    const ks = Array.isArray(payload.keys) ? payload.keys.map(String) : String(payload.keys || '').split(',').map((k) => k.trim()).filter(Boolean);
+    if (!ks.length) throw noFallbackError('press_keys needs at least one key.');
+    ks.forEach((k) => parseChord(k));
+  }
   const trustedOnly = isTrustedOnly(action, payload);
   const wantTrusted = trustedOnly || (action === 'TYPE_TEXT' ? payload.trusted === true : payload.trusted !== false);
   const mouseKind = action === 'MOUSE_ACTION' ? resolveMouseAction(payload) : null;
@@ -2885,17 +2956,20 @@ function waitForTabComplete(tabId, timeoutMs) {
 }
 
 async function askContentScript(action, payload = {}) {
+  const started = Date.now();
   try {
     return await askContentScriptOnce(action, payload);
   } catch (err) {
     const msg = String((err && err.message) || err);
     if (!RETRY_ON_NAVIGATION.has(action) || !/message channel closed|message port closed|back\/forward cache/i.test(msg)) throw err;
-    // The page navigated while we were asking it: wait for the new page, then ask again.
+    // The page navigated while we were asking it: wait for the new page, then ask again,
+    // within what is left of the caller's timeout (it used to start over: 8 s became 12 s).
     const tab = await resolveTargetTab({ ...payload, _noSticky: true });
-    const budget = Math.max(1000, Number(payload.timeoutMs) || 10000);
-    await waitForTabComplete(tab.id, budget);
+    const total = Math.max(1000, Number(payload.timeoutMs) || 10000);
+    const left = () => Math.max(300, total - (Date.now() - started));
+    await waitForTabComplete(tab.id, left());
     await sleep(150);
-    return await askContentScriptOnce(action, { ...payload, tabId: tab.id });
+    return await askContentScriptOnce(action, { ...payload, tabId: tab.id, ...(payload.timeoutMs ? { timeoutMs: left() } : {}) });
   }
 }
 
