@@ -1215,7 +1215,9 @@ const server = new Server(
       'With Do not disturb on (the default) you cannot act in the tab the user is using unless you pass its tabId.',
       'Read pages cheaply with get_ax_tree or get_clean_dom_snapshot (rootSelector for one part); get_dom_snapshot is large.',
       'Selectors: CSS, or text=Label / text*=part; iframe#id >>> inner for same-origin iframes; append " >> nth=N" for the Nth match; open shadow roots are searched.',
-      'Close the tabs you opened when you are done. Errors carry a code and a hint.'
+      'Close the tabs you opened when you are done. Errors carry a code and a hint.',
+      // Only with a multi-agent license, when agentId is listed (with no text of its own).
+      ...(multiAgentEnabled() ? ['Parallel agents sharing this server: each passes its own agentId on every call, to get its own working tab and tab leases.'] : [])
     ].join(' '),
   }
 );
@@ -1224,7 +1226,8 @@ const server = new Server(
 // connection pass different agentIds to get separate working tabs and tab leases.
 // It is only listed when the license enables multi-agent mode: without it the id is
 // ignored, and listing it on every tool cost each session ~1,800 tokens.
-const AGENT_PROP = { type: 'string', description: 'Your agent id; parallel agents use different ids.' };
+// Explained once in the server instructions.
+const AGENT_PROP = { type: 'string' };
 
 function withAgentId(tools) {
   if (!multiAgentEnabled()) return tools;
@@ -1590,6 +1593,19 @@ function toolDefinitions() {
           },
           required: ['filePaths']
         },
+      },
+      {
+        name: 'handle_dialogs',
+        description: 'How alert/confirm/prompt dialogs on a tab are answered from now on. Agent tabs dismiss them by default; every dialog and popup is reported in pageEvents of the next result.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            accept: { type: 'boolean', description: 'true accepts (confirm returns true, prompt returns promptText), false dismisses' },
+            promptText: { type: 'string', description: 'Answer for prompt() when accepting' },
+            tabId: TAB_PROP
+          },
+          required: ['accept']
+        }
       },
       {
         name: 'highlight_element',
@@ -2167,6 +2183,9 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       case 'batch_execute':
         result = await askExtension('BATCH_EXECUTE', { actions: args.actions, stopOnError: args.stopOnError, tabId: args.tabId });
+        break;
+      case 'handle_dialogs':
+        result = await askExtension('HANDLE_DIALOGS', { accept: args.accept, promptText: args.promptText, tabId: args.tabId });
         break;
       case 'highlight_element':
         result = await askExtension('HIGHLIGHT_ELEMENT', { 

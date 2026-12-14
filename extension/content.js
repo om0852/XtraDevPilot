@@ -1,6 +1,10 @@
 // Listen for intercepted console logs
 window.addEventListener('message', (event) => {
   if (event.source !== window) return;
+  if (event.data && event.data.type === 'DEVPILOT_PAGE_EVENT' && event.data.event && typeof event.data.event === 'object') {
+    try { chrome.runtime.sendMessage({ type: 'PAGE_EVENT', event: event.data.event }); } catch (e) { }
+    return;
+  }
   if (event.data && event.data.type === 'DEVPILOT_CONSOLE_LOG') {
     chrome.runtime.sendMessage({
       type: 'CONSOLE_LOG',
@@ -8,6 +12,14 @@ window.addEventListener('message', (event) => {
     });
   }
 });
+
+// The dialog policy for this tab (agent tabs answer dialogs without showing them).
+function postDialogPolicy(policy) {
+  try { window.postMessage({ type: 'DEVPILOT_DIALOG_POLICY', policy: policy || null }, '*'); } catch (e) { }
+}
+try {
+  chrome.runtime.sendMessage({ type: 'GET_DIALOG_POLICY' }, (r) => { void chrome.runtime.lastError; if (r && r.policy) postDialogPolicy(r.policy); });
+} catch (e) { }
 
 // --- Helper Functions for Resilient DOM Interaction ---
 
@@ -1073,6 +1085,11 @@ async function simulateMouseAction(options = {}) {
 
 // Respond to IDE Bridge requests
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === 'SET_DIALOG_POLICY') {
+    postDialogPolicy(request.policy);
+    sendResponse({ result: { ok: true } });
+    return false;
+  }
   // ---- fill_credential (trust pack 6.2, 6.5 items 8/11/12, 6.6 item 10, 6.7 item 6)
   if (request.action === 'FILL_SECRET') {
     try {

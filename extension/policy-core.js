@@ -24,7 +24,7 @@
     click_element: 'input', click_text: 'input', type_text: 'input', press_key: 'input', press_keys: 'input',
     mouse_action: 'input', touch_action: 'input', batch_execute: 'input', batch_fill_form: 'input',
     smart_select_combobox: 'input', wait_for_user_click: 'input', highlight_element: 'input',
-    upload_file: 'input', drop_files: 'input',
+    upload_file: 'input', drop_files: 'input', handle_dialogs: 'input',
     // script
     execute_script: 'script', inject_css: 'script', toggle_layout_debug_mode: 'script',
     // network
@@ -62,7 +62,7 @@
     PRESS_KEYS: 'press_keys', MOUSE_ACTION: 'mouse_action', TOUCH_ACTION: 'touch_action',
     BATCH_EXECUTE: 'batch_execute', BATCH_FILL_FORM: 'batch_fill_form', SMART_SELECT_COMBOBOX: 'smart_select_combobox',
     WAIT_FOR_CLICK: 'wait_for_user_click', HIGHLIGHT_ELEMENT: 'highlight_element', UPLOAD_FILE: 'upload_file',
-    DROP_FILES: 'drop_files',
+    DROP_FILES: 'drop_files', HANDLE_DIALOGS: 'handle_dialogs',
     EXECUTE_SCRIPT: 'execute_script', INJECT_CSS: 'inject_css', TOGGLE_LAYOUT_DEBUG: 'toggle_layout_debug_mode',
     MOCK_NETWORK_RESPONSE: 'mock_network_response', CLEAR_NETWORK_MOCKS: 'clear_network_mocks',
     EXPORT_HAR: 'export_har', TRACE_ACTION: 'trace_action_network', TRACE_ACTION_NETWORK: 'trace_action_network',

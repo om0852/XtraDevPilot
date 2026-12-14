@@ -35,7 +35,7 @@ function makeChrome() {
       onChanged: ev()
     },
     tabs: {
-      onRemoved: ev(), onActivated: ev(), onUpdated: ev(),
+      onRemoved: ev(), onActivated: ev(), onUpdated: ev(), onCreated: ev(),
       get: (id, cb) => { const t = tabs.get(id); chrome.runtime.lastError = t ? undefined : { message: 'No tab' }; cb(t); chrome.runtime.lastError = undefined; },
       query: (q, cb) => cb(q && q.active ? [tabs.get(activeId)].filter(Boolean) : [...tabs.values()]),
       create: (o, cb) => { created.tabs.push(o); const t = { id: nextTab++, url: o.url, status: 'complete', windowId: 1, active: o.active !== false }; tabs.set(t.id, t); if (o.active !== false) activeId = t.id; cb(t); },
@@ -724,4 +724,48 @@ test('the background-input note is sent once per tab and agent, inputMode every 
   assert.equal(r1.inputMode, 'synthetic-hidden-tab'); assert.ok(r1.note);
   assert.equal(r2.inputMode, 'synthetic-hidden-tab'); assert.ok(!('note' in r2), 'second click on the same tab has no note');
   assert.ok(r3.note, 'another tab gets the note once');
+});
+
+// --- dialogs and popups ---
+const fireMsg = (env, msg, sender) => new Promise((resolve) => { let done = false; env.chrome.runtime.onMessage._fire(msg, sender, (r) => { done = true; resolve(r); }); setTimeout(() => { if (!done) resolve(undefined); }, 20); });
+
+test('agent tabs dismiss dialogs by default; the user tab shows them; handle_dialogs changes it', async () => {
+  const { ctx, env } = await load();
+  const mine = env.userTab();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', background: true });
+  assert.equal(JSON.stringify(await fireMsg(env, { type: 'GET_DIALOG_POLICY' }, { tab: env.tabs.get(a.tabId), frameId: 0 })), JSON.stringify({ policy: { accept: false } }));
+  assert.equal(JSON.stringify(await fireMsg(env, { type: 'GET_DIALOG_POLICY' }, { tab: mine, frameId: 0 })), JSON.stringify({ policy: null }));
+  const pushed = [];
+  env.chrome.tabs.sendMessage = (id, m, cb) => { if (m && m.action === 'SET_DIALOG_POLICY') pushed.push([id, m.policy]); return cb && cb({ result: { ok: true } }); };
+  const r = await ctx.handleAction('HANDLE_DIALOGS', { tabId: a.tabId, accept: true, promptText: 'yes' });
+  assert.equal(r.dialogs, 'accept');
+  assert.equal(JSON.stringify(pushed), JSON.stringify([[a.tabId, { accept: true, promptText: 'yes' }]]), 'the open page gets the new policy at once');
+  assert.equal(JSON.stringify(await fireMsg(env, { type: 'GET_DIALOG_POLICY' }, { tab: env.tabs.get(a.tabId), frameId: 0 })), JSON.stringify({ policy: { accept: true, promptText: 'yes' } }));
+});
+
+test('page events reach the next result on that tab, once, as data or as text', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', background: true });
+  const sender = { tab: env.tabs.get(a.tabId), frameId: 0 };
+  await fireMsg(env, { type: 'PAGE_EVENT', event: { kind: 'dialog', type: 'confirm', message: 'Delete?', handled: 'auto', result: false } }, sender);
+  await fireMsg(env, { type: 'PAGE_EVENT', event: { kind: 'evil', message: 'x' } }, sender);                       // unknown kind: dropped
+  await fireMsg(env, { type: 'PAGE_EVENT', event: { kind: 'popup_blocked', url: 'https://ads.example' } }, { ...sender, frameId: 3 }); // subframe: dropped
+  const obj = await ctx.withPageEvents('CLICK_ELEMENT', { tabId: a.tabId }, { status: 'clicked' });
+  assert.equal(JSON.stringify(obj.pageEvents), JSON.stringify([{ kind: 'dialog', type: 'confirm', message: 'Delete?', handled: 'auto', result: false }]));
+  assert.equal(await ctx.withPageEvents('CLICK_ELEMENT', { tabId: a.tabId }, 'ok'), 'ok', 'events are handed over only once');
+  await fireMsg(env, { type: 'PAGE_EVENT', event: { kind: 'popup_blocked', url: 'https://x.example/p' } }, sender);
+  const txt = await ctx.withPageEvents('CLICK_TEXT', { tabId: a.tabId }, 'Clicked "Go".');
+  assert.equal(txt, 'Clicked "Go". [page: popup to https://x.example/p blocked by Chrome]');
+  assert.equal(await ctx.withPageEvents('GET_DOM', { tabId: a.tabId }, 'x'), 'x', 'reads never carry events');
+});
+
+test('a popup that opened a tab is reported on its opener and is an agent tab', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', background: true });
+  const pop = { id: 950, url: '', pendingUrl: 'https://a.example/popup', windowId: 1, openerTabId: a.tabId };
+  env.tabs.set(950, pop);
+  env.chrome.tabs.onCreated._fire(pop);
+  const r = await ctx.withPageEvents('CLICK_ELEMENT', { tabId: a.tabId }, { status: 'clicked' });
+  assert.equal(JSON.stringify(r.pageEvents), JSON.stringify([{ kind: 'popup', url: 'https://a.example/popup', tabId: 950 }]));
+  assert.equal(JSON.stringify(await fireMsg(env, { type: 'GET_DIALOG_POLICY' }, { tab: pop, frameId: 0 })), JSON.stringify({ policy: { accept: false } }));
 });
