@@ -74,7 +74,7 @@
   // dialog in a visible tab blocks the page until someone clicks it.
   let dialogPolicy = null; // { accept, promptText } or null = show the native dialog
   const nativeAlert = window.alert, nativeConfirm = window.confirm, nativePrompt = window.prompt, nativeOpen = window.open;
-  const clip = (s) => String(s == null ? '' : s).slice(0, 300);
+  const clip = (s) => { try { return String(s == null ? '' : s).slice(0, 300); } catch (e) { return ''; } };
   const pageEvent = (ev) => { try { window.postMessage({ type: 'DEVPILOT_PAGE_EVENT', event: ev }, '*'); } catch (e) { } };
   // A native dialog that returns at once was never shown: Chrome drops dialogs from
   // background tabs (confirm answers false, prompt null).
@@ -101,10 +101,10 @@
     pageEvent({ kind: 'dialog', type: 'prompt', message: clip(message), handled: how(t0), result: r == null ? null : clip(r) });
     return r;
   };
-  window.open = function (url) {
-    const w = nativeOpen.apply(window, arguments);
+  window.open = function (...args) {
+    const w = nativeOpen.apply(this === undefined ? window : this, args);
     // Opened popups are reported by the extension with their tab id; blocked ones only here.
-    if (!w) pageEvent({ kind: 'popup_blocked', url: clip(url) });
+    if (!w) pageEvent({ kind: 'popup_blocked', url: clip(args[0]) });
     return w;
   };
   window.addEventListener('message', (event) => {

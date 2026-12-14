@@ -137,6 +137,7 @@
     .chip { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: 0.5px; padding: 3px 6px; border-radius: 2px; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
     .chip.ok { background: var(--ok-soft); color: var(--ok); }
     .chip.warn { color: var(--warn); }
+    .version-warn { margin: 0 12px 10px; padding: 8px 10px; border-left: 3px solid var(--warn); background: var(--surface); font-size: 12px; line-height: 1.4; border-radius: var(--r); }
     .chip.danger { background: var(--danger-soft); color: var(--danger); }
 
     /* Switch: square track and knob */
@@ -226,6 +227,7 @@
     <button id="reconnectBtn" class="link-btn hidden">Reconnect</button>
   </header>
 
+  <div id="versionWarn" class="version-warn hidden" role="alert"></div>
   <section id="statusCard" class="status-card" aria-live="polite">
     <div class="status-title" id="automationTitle">Agents can run</div>
     <div class="status-sub" id="automationSub">Stop halts every agent action in every tab.</div>
