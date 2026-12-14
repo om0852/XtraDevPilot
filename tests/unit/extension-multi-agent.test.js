@@ -74,7 +74,9 @@ async function load(seed) {
     chrome: env.chrome, console: { log() {}, error() {}, warn() {} }, WebSocket: FakeWS,
     navigator: { userAgent: 'test', platform: 'test' },
     // Short waits run at once; 60 s+ deadlines (confirmation auto-deny) keep their real length.
-    setTimeout: (f, ms) => { const t = setTimeout(f, ms >= 60000 ? ms : Math.min(ms, 5)); t.unref?.(); timers.push(t); return t; },
+    // Only the long deadlines are unref()ed: a short wait (e.g. for page events) must keep
+    // the test alive, or Node exits mid-test with "Promise resolution is still pending".
+    setTimeout: (f, ms) => { const t = setTimeout(f, ms >= 60000 ? ms : Math.min(ms, 5)); if (ms >= 60000) t.unref?.(); timers.push(t); return t; },
     clearTimeout, setInterval: () => 0, clearInterval: () => {}, Promise, Date, Map, Set, JSON, Math, Error, URL, btoa, atob,
     self: { navigator: { platform: 'test' } },
     importScripts: (...files) => { for (const f of files) vm.runInContext(fs.readFileSync(new URL(`../../extension/${f}`, import.meta.url), 'utf8'), ctx, { filename: f }); }
