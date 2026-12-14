@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Fewer tokens per session and per call.
+
+- **Tool list about 34% smaller** (11,850 to about 7,830 tokens before your first call):
+  - `agentId` is only listed when the license enables multi-agent mode; without one it was ignored anyway.
+  - The rules every tool shares (working tab, Do not disturb, selectors, cheap ways to read a page) are sent once as MCP server instructions instead of on each parameter.
+  - Tool and parameter descriptions are shorter.
+- **Every tool result is capped at about 80,000 characters** (about 20k tokens). Lists keep whole entries (the newest, for console and network logs); a long page keeps its other fields and cuts the HTML. The result says what was cut and how to ask for less, such as `rootSelector`. Set `XTRADEVPILOT_MAX_OUTPUT_CHARS` to change the cap, or `0` to turn it off. This replaces the 200,000-character cap on `execute_script` alone.
+- **`list_tabs` is leaner:** flags appear only when true, `status` only while a tab is loading, and titles are cut at 100 characters.
+- **The background-tab input note is sent once** per tab and agent; later results still carry `inputMode`.
+
 ## 2.12.2 (2026-12-11): QA sweep fixes (agents stay out of your tab, security, input validation)
 
 Fixes from a QA sweep in a real Chrome: five parallel test agents covering performance, security, token cost, invalid input, and unexpected agent and user behaviour.
