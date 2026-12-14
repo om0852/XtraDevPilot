@@ -94,6 +94,7 @@ try {
   await sleep(150);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire-test', version: '1' } });
   check('initialize', init.result && init.result.serverInfo, init.result && init.result.serverInfo);
+  check('initialize sends the shared rules once as server instructions', /working tab/.test(init.result?.instructions || '') && /text=Label/.test(init.result?.instructions || ''), init.result?.instructions);
   srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
   // Schema
@@ -422,6 +423,19 @@ try {
   holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: 'x'.repeat(300000) }));
   const bigScript = textOf(await callTool('execute_script', { script: '1' }));
   check('execute_script result over 200k chars is cut, with a note', bigScript.length < 210000 && /"truncated":\s*true/.test(bigScript) && /300000/.test(bigScript), bigScript.slice(-200));
+  check('execute_script result is cut to the ~80k output cap', bigScript.length < 82000, bigScript.length);
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: Array.from({ length: 3000 }, (_, i) => ({ type: 'log', text: 'entry-' + i + '-' + 'y'.repeat(60) })) }));
+  const bigLogs = JSON.parse(textOf(await callTool('get_console_logs', {})));
+  check('a long log list keeps the newest whole entries and says so', bigLogs.truncated && bigLogs.truncated.total === 3000 && bigLogs.items.at(-1).text.startsWith('entry-2999-') && bigLogs.items.length === bigLogs.truncated.shown && JSON.stringify(bigLogs).length < 82000, bigLogs.truncated);
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: { url: 'https://x.test/', title: 'T', html: '<p>' + 'z'.repeat(200000) + '</p>' } }));
+  const bigDom = JSON.parse(textOf(await callTool('get_clean_dom_snapshot', {})));
+  check('a huge DOM keeps its other fields, cuts the html and hints rootSelector', bigDom.url === 'https://x.test/' && bigDom.truncated === true && bigDom.html.length < 80000 && /rootSelector/.test(bigDom.note), { keys: Object.keys(bigDom), note: bigDom.note });
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: [{ url: 'https://x.test/a', body: 'q'.repeat(150000) }, { url: 'https://x.test/b', body: 'q'.repeat(150000) }] }));
+  const oneHuge = textOf(await callTool('get_network_logs', {}));
+  check('entries each over the cap are cut as text, not dropped to nothing', oneHuge.length < 82000 && /x\.test\/b/.test(oneHuge) && /truncated/.test(oneHuge), oneHuge.slice(0, 200));
+  holdNext = (msg, sock) => sock.send(JSON.stringify({ id: msg.id, result: { ok: true, small: 'a'.repeat(100) } }));
+  const small = JSON.parse(textOf(await callTool('get_clean_dom_snapshot', {})));
+  check('a small result is returned unchanged', small.ok === true && !('truncated' in small), small);
 
   // "type" is dropped when a primary relays a client-mode command; dataType carries it.
   await callTool('extract_structured_data', { type: 'jsonld' });
@@ -496,6 +510,8 @@ try {
   await rpc4('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wire-ce', version: '1' } }, 1);
   const ce = JSON.parse(textOf(await rpc4('tools/call', { name: 'license_status', arguments: {} }, 2)));
   check('unlicensed bridge is the community edition', ce.edition === 'community' && ce.multiAgent === false, ce);
+  const ceTools = (await rpc4('tools/list', {}, 20)).result.tools;
+  check('community: tools do not list agentId (it would be ignored)', ceTools.length > 50 && ceTools.every((t) => !t.inputSchema?.properties?.agentId), ceTools.filter((t) => t.inputSchema?.properties?.agentId).map((t) => t.name));
   await rpc4('tools/call', { name: 'click_element', arguments: { selector: '#ce', agentId: 'sub-1', tabId: 3 } }, 3);
   const ceMsg = received4.find((m) => m.action === 'CLICK_ELEMENT');
   check('community: no agent key is sent (one shared working tab, like 2.8)', ceMsg && !('_agent' in ceMsg) && ceMsg.tabId === 3, ceMsg);

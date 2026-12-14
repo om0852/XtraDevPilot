@@ -1140,19 +1140,23 @@ async function handleAction(action, payload = {}) {
           if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
           const agent = agentKey(payload);
           const mySticky = getSticky(agent);
+          // Flags appear only when true, and status only while not complete: with 30+
+          // tabs open, false flags were most of what an agent read.
+          const TITLE_MAX = 100;
           resolve(tabs.map(t => {
             const lease = activeLease(t.id);
+            const title = tabAllowed(t) ? (t.title || '') : '[blocked by policy]';
             return {
               id: t.id,
-              title: tabAllowed(t) ? t.title : '[blocked by policy]',
+              title: title.length > TITLE_MAX ? title.slice(0, TITLE_MAX - 1) + '…' : title,
               url: tabAllowed(t) ? t.url : '[blocked by policy]',
               ...(t.pendingUrl && tabAllowed(t) ? { pendingUrl: t.pendingUrl } : {}),
-              active: t.active,
-              working: t.id === mySticky,
-              status: t.status,
+              ...(t.active ? { active: true } : {}),
+              ...(t.id === mySticky ? { working: true } : {}),
+              ...(t.status && t.status !== 'complete' ? { status: t.status } : {}),
               windowId: t.windowId,
-              windowFocused: focusedWindowId != null && t.windowId === focusedWindowId,
-              agentWindow: agentWindows.has(t.windowId),
+              ...(focusedWindowId != null && t.windowId === focusedWindowId ? { windowFocused: true } : {}),
+              ...(agentWindows.has(t.windowId) ? { agentWindow: true } : {}),
               ...(t.openerTabId != null ? { openerTabId: t.openerTabId } : {}),
               ...(lease ? { leasedBy: lease.agent, mine: lease.agent === agent } : {})
             };
@@ -2004,6 +2008,8 @@ function serializeInput(tabId, fn) {
 // Fire-and-forget: move the in-page overlay cursor (purely visual).
 // Which agent is driving input in each tab right now (for the cursor's colour/name).
 const cursorAgentByTab = new Map();
+// Background-input notes already sent, per tab, agent and note (see runInput decorate).
+const inputNotesShown = new Set();
 function moveCursor(tabId, x, y, state) {
   try {
     const msg = { action: 'CURSOR', x: Math.round(x), y: Math.round(y), state };
@@ -2703,9 +2709,14 @@ async function runInput(action, payload = {}) {
   if (!wantTrusted) return askContentScript(action, synthPayload);
 
   const tab = await resolveTargetTab(payload);
+  // The long explanation of why synthetic input was used is sent once per tab and
+  // agent; after that inputMode alone says it (agents click background tabs all day).
   const decorate = (res, mode, note) => {
-    if (res && typeof res === 'object' && !Array.isArray(res)) return { ...res, inputMode: mode, note };
-    return typeof res === 'string' ? res + ' [' + mode + ': ' + note + ']' : res;
+    const seenKey = tab.id + '|' + agentKey(payload) + '|' + note;
+    const first = !inputNotesShown.has(seenKey);
+    if (first) { inputNotesShown.add(seenKey); if (inputNotesShown.size > 500) inputNotesShown.clear(); }
+    if (res && typeof res === 'object' && !Array.isArray(res)) return first ? { ...res, inputMode: mode, note } : { ...res, inputMode: mode };
+    return typeof res === 'string' ? res + ' [' + mode + (first ? ': ' + note : '') + ']' : res;
   };
 
   // Chrome never acknowledges real input sent to a hidden tab (it would just hang),
@@ -2735,7 +2746,7 @@ async function runInput(action, payload = {}) {
           pressed.push(String(chord));
           if (payload.delayMs) await sleep(Math.min(Number(payload.delayMs) || 0, 2000));
         }
-        return { status: 'pressed', keys: pressed, inputMode: 'synthetic-hidden-tab', note: 'the tab is in the background, so synthetic key events were used' };
+        return decorate({ status: 'pressed', keys: pressed }, 'synthetic-hidden-tab', 'the tab is in the background, so synthetic key events were used');
       }
       if (action === 'TYPE_TEXT' && payload.keystrokes) {
         const res = await askContentScript('TYPE_TEXT', { ...payload, keystrokes: false, trusted: false, tabId: tab.id });

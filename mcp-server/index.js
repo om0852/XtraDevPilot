@@ -903,7 +903,87 @@ async function listBrowsers() {
   });
 }
 
-const SCRIPT_RESULT_MAX = 200000;
+// Every tool result is capped so one call cannot flood the agent's context (a full
+// Wikipedia DOM is ~116k tokens; Claude Code refuses MCP results over 25k tokens).
+// ~80k characters is ~20k tokens. XTRADEVPILOT_MAX_OUTPUT_CHARS changes it; 0 turns it off.
+const OUTPUT_MAX = (() => {
+  const v = process.env.XTRADEVPILOT_MAX_OUTPUT_CHARS;
+  if (v === undefined || v === '') return 80000;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 80000;
+})();
+// How to ask for less, per tool, shown when a result is cut.
+const NARROW_HINTS = {
+  get_dom_snapshot: 'Use get_clean_dom_snapshot with rootSelector, or get_ax_tree.',
+  get_clean_dom_snapshot: 'Pass rootSelector to read one part of the page, or use get_ax_tree.',
+  get_ax_tree: 'Use get_clean_dom_snapshot with rootSelector to read one part of the page.',
+  extract_structured_data: 'Pass targetSelector (and itemSelector) to extract one table or list.',
+  execute_script: 'Return less (a slice, a count, specific fields).',
+  get_console_logs: 'The oldest entries were dropped; the newest are kept.',
+  get_network_logs: 'The oldest entries were dropped; the newest are kept. export_har writes every request to a file.',
+  list_tabs: 'Close tabs you no longer need.',
+  download_sources: 'Pass selector or types to download less.'
+};
+const KEEP_NEWEST = new Set(['get_console_logs', 'get_network_logs']);
+
+// Cuts a result that would serialize to more than `max` characters. Lists lose whole
+// entries (the oldest for logs); otherwise the longest text is cut. The result says
+// what was cut and how to ask for less.
+function capOutput(tool, result, max = OUTPUT_MAX) {
+  if (!max) return result;
+  const size = (v) => (typeof v === 'string' ? v.length : (JSON.stringify(v) || '').length);
+  const total = size(result);
+  if (total <= max) return result;
+  const hint = NARROW_HINTS[tool] || 'Ask for less (a selector or a narrower query).';
+  const budget = Math.max(1000, max - 400);
+  // A list, or an object whose bulk is one list: keep as many whole entries as fit.
+  let arr = null, key = null;
+  if (Array.isArray(result)) arr = result;
+  else if (result && typeof result === 'object') {
+    for (const [k, v] of Object.entries(result)) if (Array.isArray(v) && size(v) > total / 2) { arr = v; key = k; }
+  }
+  if (arr && arr.length > 1) {
+    const newest = KEEP_NEWEST.has(tool);
+    const rest = key ? size({ ...result, [key]: [] }) : 2;
+    const kept = [];
+    let used = rest;
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[newest ? arr.length - 1 - i : i];
+      const n = size(item) + 1;
+      if (used + n > budget - 500) break; // room for the "truncated" note
+      kept.push(item); used += n;
+    }
+    if (newest) kept.reverse();
+    // Not even one entry fits: return that entry (the newest for logs), itself cut.
+    if (!kept.length) kept.push(capOutput(tool, arr[newest ? arr.length - 1 : 0], Math.max(1000, budget - rest - 300)));
+    const truncated = { shown: kept.length, total: arr.length, note: `Cut to ${kept.length} of ${arr.length} entries to stay under ${max} characters. ${hint}` };
+    const out = key ? { ...result, [key]: kept, truncated } : { items: kept, truncated };
+    if (size(out) <= budget) return out;
+    // The rest of the object is itself too big: fall through and cut it as text.
+  }
+  const note = `Cut to fit ${max} of ${total} characters. ${hint}`;
+  // Longest prefix of `str` whose built result still serializes within the budget.
+  // Measured after JSON escaping: quotes and newlines grow when stringified.
+  const fit = (str, build) => {
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (size(build(str.slice(0, mid))) <= budget) lo = mid; else hi = mid - 1;
+    }
+    return build(str.slice(0, lo));
+  };
+  if (typeof result === 'string') return fit(result, (v) => ({ truncated: true, totalChars: total, value: v, note }));
+  // Cut the longest string field (html, tree, text...) if that is enough.
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    let longKey = null;
+    for (const [k, v] of Object.entries(result)) if (typeof v === 'string' && (!longKey || v.length > result[longKey].length)) longKey = k;
+    if (longKey && size({ ...result, [longKey]: '', truncated: true, totalChars: total, note }) < budget) {
+      return fit(result[longKey], (v) => ({ ...result, [longKey]: v, truncated: true, totalChars: total, note }));
+    }
+  }
+  // Anything else (a nested tree, say): the start of its JSON, as text.
+  return fit(JSON.stringify(result), (v) => ({ truncated: true, totalChars: total, value: v, note: note + ' value is the start of the JSON, cut off.' }));
+}
 
 // URLs for open_tab / navigate. Without a scheme Chrome resolved "127.0.0.1:47140/app" or
 // "not a url" against the extension's own address and reported success.
@@ -1098,16 +1178,18 @@ async function askExtension(action, payload = {}) {
 }
 
 // Shared help text for selector / modifier parameters of the input tools.
-const SEL_DOC = 'Selector: CSS or text=… (see click_element).';
+const SEL_DOC = 'CSS or text=… (see click_element).';
 const SEL_DOC_FULL = 'Selector: CSS, or text=Save / text*=Sav (visible text, aria-label, title, placeholder), iframe#id >>> inner (same-origin iframes, chainable), open shadow roots are searched automatically, and append " >> nth=N" for the Nth match.';
 const MOD_PROPS = {
-  shiftKey: { type: 'boolean', description: 'Hold Shift during the action (e.g. range select)' },
-  ctrlKey: { type: 'boolean', description: 'Hold Ctrl during the action (e.g. multi-select, open in new tab)' },
-  altKey: { type: 'boolean', description: 'Hold Alt/Option during the action (e.g. duplicate-drag in design tools)' },
-  metaKey: { type: 'boolean', description: 'Hold Meta/Cmd during the action' }
+  shiftKey: { type: 'boolean', description: 'Hold Shift' },
+  ctrlKey: { type: 'boolean', description: 'Hold Ctrl' },
+  altKey: { type: 'boolean', description: 'Hold Alt/Option' },
+  metaKey: { type: 'boolean', description: 'Hold Meta/Cmd' }
 };
-const TRUSTED_PROP = { type: 'boolean', description: 'Real (isTrusted) input via DevTools; default true, false = synthetic events.' };
-const FOCUS_PROP = { type: 'boolean', description: 'Bring a hidden tab to front for real input (ignored while Do not disturb is on).' };
+const TRUSTED_PROP = { type: 'boolean', description: 'Real input (default true); false = synthetic events.' };
+// No description: the server instructions say a missing tabId means your working tab.
+const TAB_PROP = { type: 'number' };
+const FOCUS_PROP = { type: 'boolean', description: 'Bring a hidden tab to front (not under Do not disturb).' };
 const DROP_MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.md': 'text/markdown', '.html': 'text/html',
@@ -1126,14 +1208,26 @@ const server = new Server(
     capabilities: {
       tools: {},
     },
+    // Said once here instead of on every tool's parameters.
+    instructions: [
+      'XtraDevPilot drives the user\'s Chrome.',
+      'Start with open_tab: the tab becomes your working tab, and commands without tabId act on it. A tabId from list_tabs targets another tab.',
+      'With Do not disturb on (the default) you cannot act in the tab the user is using unless you pass its tabId.',
+      'Read pages cheaply with get_ax_tree or get_clean_dom_snapshot (rootSelector for one part); get_dom_snapshot is large.',
+      'Selectors: CSS, or text=Label / text*=part; iframe#id >>> inner for same-origin iframes; append " >> nth=N" for the Nth match; open shadow roots are searched.',
+      'Close the tabs you opened when you are done. Errors carry a code and a hint.'
+    ].join(' '),
   }
 );
 
 // Every tool accepts an optional agentId. Parallel subagents that share one MCP
 // connection pass different agentIds to get separate working tabs and tab leases.
-const AGENT_PROP = { type: 'string', description: 'Your agent id (Enterprise multi-agent mode): parallel agents use different ids.' };
+// It is only listed when the license enables multi-agent mode: without it the id is
+// ignored, and listing it on every tool cost each session ~1,800 tokens.
+const AGENT_PROP = { type: 'string', description: 'Your agent id; parallel agents use different ids.' };
 
 function withAgentId(tools) {
+  if (!multiAgentEnabled()) return tools;
   return tools.map((t) => {
     const schema = t.inputSchema || { type: 'object', properties: {} };
     return { ...t, inputSchema: { ...schema, properties: { ...(schema.properties || {}), agentId: AGENT_PROP } } };
@@ -1144,31 +1238,31 @@ function toolDefinitions() {
   return withAgentId([
       {
         name: 'list_browsers',
-        description: 'Lists all connected browser windows/profiles connected to the single bridge port 42819 with their active tab and session IDs.',
+        description: 'Lists connected browsers (profiles) with their ids and active tab.',
         inputSchema: { type: 'object', properties: {} },
       },
       {
         name: 'switch_browser',
-        description: 'Switch active target browser window by browserId (1, 2, ...) so subsequent MCP actions target that specific browser.',
+        description: 'Make later commands target this browser (id from list_browsers).',
         inputSchema: {
           type: 'object',
           properties: {
-            browserId: { type: 'number', description: 'Target browser ID to activate' }
+            browserId: { type: 'number', description: 'Browser id' }
           },
           required: ['browserId']
         },
       },
       {
         name: 'open_tab',
-        description: 'Opens a new browser tab and navigates to the URL. The new tab becomes the calling agent\'s sticky "working tab" that its later commands target by default, and is leased to that agent so other agents cannot drive it. The user switching tabs never redirects automation. Set background:true to open it without stealing focus, newWindow:true to give the agent its own window.',
+        description: 'Opens a tab at the URL. It becomes your working tab (later commands without tabId use it) and is leased to you so other agents cannot drive it. background:true opens it without focus; newWindow:true gives you your own window.',
         inputSchema: {
           type: 'object',
           properties: {
-            url: { type: 'string', description: 'Target URL to open in a new tab (e.g. "https://example.com")' },
-            background: { type: 'boolean', description: 'Open in the background without activating/focusing it (default false).' },
+            url: { type: 'string', description: 'URL to open' },
+            background: { type: 'boolean', description: 'Do not focus the tab (default false)' },
             waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
-            emulateVisible: { type: 'boolean', description: 'Tell the background tab it is visible (and keep animation frames running) for sites that only render when visible, e.g. Google Translate. Default false: it changes page behaviour and can break interactive apps.' },
-            newWindow: { type: 'boolean', description: 'Open in a new browser window. Give each parallel agent its own window when it needs real (trusted) input: Chrome only delivers real input to a visible tab, and each window shows one tab.' }
+            emulateVisible: { type: 'boolean', description: 'Make a background tab report itself visible, for sites that only render when visible. Default false (can break interactive apps).' },
+            newWindow: { type: 'boolean', description: 'Open in a new window: needed for real input in parallel, since Chrome only delivers it to a visible tab.' }
           },
           required: ['url']
         },
@@ -1187,60 +1281,60 @@ function toolDefinitions() {
       },
       {
         name: 'navigate',
-        description: 'Navigates a tab to the URL. With no tabId it navigates the sticky "working tab" DevPilot is operating on — NOT whatever tab the user currently has focused — so it never hijacks the user\'s active tab. The navigated tab becomes the working tab.',
+        description: 'Navigates your working tab (or tabId, which then becomes your working tab) to the URL. Never the tab the user is on unless you pass it.',
         inputSchema: {
           type: 'object',
           properties: {
-            url: { type: 'string', description: 'Target URL to navigate to' },
+            url: { type: 'string', description: 'URL' },
             waitUntil: { type: 'string', enum: ['load', 'none'], description: 'load (default): answer once the page has loaded (max 12 s); none: answer immediately.' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID. When set, it becomes the working tab.' }
+            tabId: { type: 'number', description: 'Default: your working tab.' }
           },
           required: ['url']
         },
       },
       {
         name: 'list_tabs',
-        description: 'Lists all open Chrome tabs with their tab IDs, titles, URLs, active status, and a "working" flag marking the sticky tab DevPilot targets by default.',
+        description: 'Lists open tabs: id, title, url; flags (active, working = your default tab, leasedBy/mine) appear only when true.',
         inputSchema: { type: 'object', properties: {} },
       },
       {
         name: 'get_tab_info',
-        description: 'Get metadata (title, URL, dimensions, favicon, status) of the active or specified Chrome browser tab.',
+        description: 'Title, URL, size and status of your working tab (or tabId).',
         inputSchema: {
           type: 'object',
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'get_dom_snapshot',
-        description: 'Get the current HTML structure (DOM) of the browser tab. Use this to inspect the page layout.',
+        description: 'Full raw HTML of the page. Large: prefer get_clean_dom_snapshot or get_ax_tree.',
         inputSchema: {
           type: 'object',
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'get_clean_dom_snapshot',
-        description: 'Get an LLM-optimized HTML structure of the browser tab. Strips out bloated classes, styles, scripts, and SVGs to save tokens. Optionally targets a specific subtree using rootSelector.',
+        description: 'Compact HTML without classes, styles, scripts and SVGs. Use rootSelector to read one part of the page.',
         inputSchema: {
           type: 'object',
           properties: {
-            rootSelector: { type: 'string', description: 'Optional CSS selector to scope the cleaned DOM subtree (e.g. "form" or "#main-content")' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            rootSelector: { type: 'string', description: 'CSS selector of the part to return, e.g. "form" or "main"' },
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'get_ax_tree',
-        description: 'Get an ultra-compact ARIA Accessibility Tree representation of the page with indexed node handles. Reduces token usage by up to 95%.',
+        description: 'Compact accessibility tree (roles, names, values) of the page: the cheapest way to see what is on it.',
         inputSchema: {
           type: 'object',
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
@@ -1256,27 +1350,27 @@ function toolDefinitions() {
               description: 'Steps, e.g. [{ action: "type", selector: "#q", text: "hello" }, { action: "click", selector: "text=Search" }]'
             },
             stopOnError: { type: 'boolean', description: 'Stop at the first failing step (default false)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['actions']
         },
       },
       {
         name: 'upload_file',
-        description: 'Uploads a local file (e.g. Resume PDF, DOCX) to a file input or drag-and-drop upload zone on the webpage.',
+        description: 'Puts a local file into a file input (use drop_files for drop zones without one).',
         inputSchema: {
           type: 'object',
           properties: {
-            filePath: { type: 'string', description: 'Absolute or workspace-relative path to the local file (e.g. "resume.pdf")' },
+            filePath: { type: 'string', description: 'Path to the file' },
             selector: { type: 'string', description: 'CSS selector of the file input (defaults to "input[type=\'file\']")' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['filePath']
         },
       },
       {
         name: 'batch_fill_form',
-        description: 'Fills multiple form fields in a single rapid roundtrip. Handles text inputs (with React-compatible setters), dropdowns, checkboxes, and radio buttons.',
+        description: 'Fills several form fields in one call: text inputs (React-safe), selects, checkboxes and radios.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1294,52 +1388,52 @@ function toolDefinitions() {
                 required: ['selector']
               }
             },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['actions']
         },
       },
       {
         name: 'wait_for_element',
-        description: 'Waits for an element matching selector to appear, become visible, or be detached from the DOM.',
+        description: 'Waits until an element is visible, attached or detached.',
         inputSchema: {
           type: 'object',
           properties: {
             selector: { type: 'string', description: 'CSS selector of the element' },
             timeoutMs: { type: 'number', description: 'Maximum time to wait in ms (default: 5000)' },
             state: { type: 'string', enum: ['visible', 'attached', 'detached'], description: 'State to wait for (default: visible)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector']
         },
       },
       {
         name: 'smart_select_combobox',
-        description: 'Selects an option from modern searchable custom dropdowns (Workday, Greenhouse, ARIA comboboxes, Phenom dropdowns).',
+        description: 'Picks an option in a custom searchable dropdown (ARIA combobox, Workday, Greenhouse).',
         inputSchema: {
           type: 'object',
           properties: {
             triggerSelector: { type: 'string', description: 'CSS selector for the combobox trigger button/container' },
             optionText: { type: 'string', description: 'Text of the dropdown option to select (case-insensitive)' },
             searchQuery: { type: 'string', description: 'Optional search text to type into the combobox search input' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['triggerSelector', 'optionText']
         },
       },
       {
         name: 'extract_job_details',
-        description: 'Extracts structured job posting details (title, company, location, requisition ID, ATS platform, description summary, apply URL) from the current job page.',
+        description: 'Job posting details (title, company, location, requisition id, ATS, summary, apply URL) from a job page.',
         inputSchema: {
           type: 'object',
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'click_element',
-        description: 'Clicks an element with real (trusted) browser input, so it also works on canvas apps and strict UI frameworks. Waits up to timeoutMs, scrolls it into view (also inside same-origin iframes) and falls back to a direct synthetic click if the element is covered or the debugger is unavailable. Modifier flags give Shift-click range select, Ctrl-click multi-select / open in new tab. ' + SEL_DOC_FULL,
+        description: 'Clicks an element with real input (works on canvas apps). Waits up to timeoutMs and scrolls it into view; falls back to a synthetic click if it is covered. ' + SEL_DOC_FULL,
         inputSchema: {
           type: 'object',
           properties: {
@@ -1350,14 +1444,14 @@ function toolDefinitions() {
             timeoutMs: { type: 'number', description: 'Optional wait timeout in ms (default: 3000)' },
             trusted: TRUSTED_PROP,
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector']
         },
       },
       {
         name: 'click_text',
-        description: 'Clicks the element showing the given visible text (or aria-label / title / placeholder) without needing a CSS selector, e.g. "Sign in", "Rectangle", "Add to cart". Exact matches and clickable elements (buttons, links, menu items) win; otherwise the most specific element containing the text. Same real-input behaviour as click_element.',
+        description: 'Clicks the element showing this text (or aria-label / title / placeholder), e.g. "Sign in". Exact matches and buttons/links win. Same input as click_element.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1371,14 +1465,14 @@ function toolDefinitions() {
             timeoutMs: { type: 'number', description: 'Optional wait timeout in ms (default: 3000)' },
             trusted: TRUSTED_PROP,
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['text']
         },
       },
       {
         name: 'type_text',
-        description: 'Types text into an input, textarea or contenteditable. Default: React-compatible value setters (replaces the value). trusted:true types with real browser text input (Input.insertText). keystrokes:true types it like a person, one real key event per character with small random delays, for code editors (Monaco, CodeMirror), Google Docs, autocomplete boxes and anything listening to keydown. append:true keeps existing text.',
+        description: 'Types into an input, textarea or contenteditable. Default sets the value (React-safe, replaces it). trusted:true uses real text input; keystrokes:true types key by key, for code editors, Google Docs and autocomplete. append:true keeps existing text.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1390,14 +1484,14 @@ function toolDefinitions() {
             append: { type: 'boolean', description: 'With trusted/keystrokes: keep existing text and type at the caret instead of replacing it.' },
             focusTab: FOCUS_PROP,
             timeoutMs: { type: 'number', description: 'Optional wait timeout in ms (default: 3000)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['text']
         },
       },
       {
         name: 'press_key',
-        description: 'Presses one key or chord with real (trusted) keyboard input, shown in the on-page keystroke HUD. Accepts chord strings like "Ctrl+Shift+P", "Cmd+A", "Alt+F4", "Shift+Tab", "Ctrl++", named keys (Enter, Tab, Escape, Backspace, Delete, Space, Arrow*, Home, End, PageUp/Down, F1-F12) or any single character (e.g. "r" for an editor shortcut). The modifier flags are merged with the chord.',
+        description: 'Presses a key or chord with real input: "Enter", "a", "Ctrl+Shift+P", "Shift+Tab", named keys (Escape, Backspace, Arrow*, Home, PageUp, F1-F12…).',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1406,14 +1500,14 @@ function toolDefinitions() {
             ...MOD_PROPS,
             trusted: TRUSTED_PROP,
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['key']
         },
       },
       {
         name: 'press_keys',
-        description: 'Presses a sequence of keys / chords in order with real keyboard input, e.g. ["Ctrl+A", "Delete"] or ["ArrowDown", "ArrowDown", "Enter"]. Every entry is validated before anything is pressed. Optional selector focuses a field first. Each chord shows in the on-page keystroke HUD.',
+        description: 'Presses keys or chords in order, e.g. ["Ctrl+A", "Delete"]. All are checked before any is pressed.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1421,24 +1515,24 @@ function toolDefinitions() {
             selector: { type: 'string', description: 'Optional element to focus first. ' + SEL_DOC },
             delayMs: { type: 'number', description: 'Pause between keys in ms (default 60)' },
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['keys']
         },
       },
       {
         name: 'mouse_action',
-        description: 'Mouse controller with real (trusted) browser input, at viewport coordinates or on selectors, shown by the overlay cursor. Actions: click, dblclick, tripleclick (select a paragraph), move, hover (move + dwell for tooltips/menus), longpress (press and hold), drag, path (freehand stroke through points: signatures, pen tools, whiteboards, curved sliders) and scroll (wheel). Drags work on canvas apps and native HTML5 drag-and-drop; with dropSelector an off-screen target is reached by holding at the viewport edge and auto-scrolling. Modifier flags give Shift/Ctrl/Alt clicks and drags.',
+        description: 'Real mouse input at viewport x/y or on a selector: click, dblclick, tripleclick, move, hover (dwell), longpress, drag (canvas and HTML5 drag-and-drop; dropSelector auto-scrolls to an off-screen target), path (freehand stroke through points) and scroll (wheel).',
         inputSchema: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['click', 'dblclick', 'tripleclick', 'move', 'hover', 'longpress', 'drag', 'path', 'scroll'], description: 'Mouse action type' },
-            x: { type: 'number', description: 'Target X coordinate (viewport pixels)' },
-            y: { type: 'number', description: 'Target Y coordinate (viewport pixels)' },
+            action: { type: 'string', enum: ['click', 'dblclick', 'tripleclick', 'move', 'hover', 'longpress', 'drag', 'path', 'scroll'], description: 'Action' },
+            x: { type: 'number', description: 'Viewport x' },
+            y: { type: 'number', description: 'Viewport y' },
             endX: { type: 'number', description: 'End X coordinate for drag' },
             endY: { type: 'number', description: 'End Y coordinate for drag' },
-            selector: { type: 'string', description: 'Target element (instead of x/y). ' + SEL_DOC },
-            dropSelector: { type: 'string', description: 'Drop destination for drag; off-screen targets are reached by auto-scrolling.' },
+            selector: { type: 'string', description: 'Element instead of x/y: ' + SEL_DOC },
+            dropSelector: { type: 'string', description: 'Drag target element' },
             points: { type: 'array', items: { type: 'array', items: { type: 'number' } }, description: 'For path: [[x, y], ...] viewport points, at least 2' },
             smooth: { type: 'boolean', description: 'For path: draw a smooth curve through the points (default true when 3+ points)' },
             hold: { type: 'boolean', description: 'For path: hold the button down while moving (default true); false just traces the path' },
@@ -1453,14 +1547,14 @@ function toolDefinitions() {
             ...MOD_PROPS,
             trusted: TRUSTED_PROP,
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['action']
         },
       },
       {
         name: 'touch_action',
-        description: 'Real touch input via the DevTools protocol: tap, doubletap, longpress, swipe (x,y to endX,endY) and pinch (two fingers around x,y; scale > 1 zooms in, < 1 zooms out). Touch emulation is switched on just for the gesture so touch-only handlers respond. For mobile sites, maps, carousels and swipeable UIs.',
+        description: 'Real touch gestures: tap, doubletap, longpress, swipe (x,y to endX,endY), pinch (around x,y; scale > 1 zooms in).',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1476,14 +1570,14 @@ function toolDefinitions() {
             steps: { type: 'number', description: 'Move steps for swipe/pinch (default 12)' },
             stepDelayMs: { type: 'number', description: 'Delay between steps in ms (default 16)' },
             focusTab: FOCUS_PROP,
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['action']
         },
       },
       {
         name: 'drop_files',
-        description: 'Drops real files from disk onto a drop zone that has no <input type=file> (Gmail/Drive-style uploaders, react-dropzone, Dropzone.js) by firing dragenter / dragover / drop with a DataTransfer holding the files. result.accepted is true when the page handled the drop. Use upload_file instead when there is a file input.',
+        description: 'Drops files from disk onto a drop zone that has no file input (react-dropzone, Drive-style). result.accepted says if the page took them.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1492,35 +1586,35 @@ function toolDefinitions() {
             x: { type: 'number', description: 'Drop point X instead of a selector' },
             y: { type: 'number', description: 'Drop point Y instead of a selector' },
             timeoutMs: { type: 'number', description: 'Optional wait for the drop zone in ms (default 3000)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['filePaths']
         },
       },
       {
         name: 'highlight_element',
-        description: 'Visually highlight an element on the user screen and scroll to it.',
+        description: 'Highlights an element and scrolls to it.',
         inputSchema: { 
           type: 'object', 
           properties: {
             selector: { type: 'string', description: 'CSS selector of the element to highlight' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector']
         },
       },
       {
         name: 'wait_for_user_click',
-        description: 'Enters "Select Mode" (Pencil Button). Pauses execution until the user clicks an element in the browser. Returns a JSON string containing the clean HTML, original CSS classes, computed CSS styles, and inline JS events of the clicked element.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Waits for the user to click an element, then returns its HTML, classes and computed styles.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'capture_screenshot',
-        description: 'Captures a screenshot of the working tab (or tabId if given) and returns the absolute image path. Uses the DevTools protocol so it captures the tab WITHOUT activating it or stealing window focus, and works even when the tab is in the background (no more blank captures).',
+        description: 'Screenshot of your working tab (or tabId), also in the background; returns the image path.',
         inputSchema: {
           type: 'object',
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID (defaults to the sticky working tab)' },
+            tabId: TAB_PROP,
             fullPage: { type: 'boolean', description: 'Capture the full page beyond the viewport (default false).' },
             outputPath: { type: 'string', description: 'Optional absolute file path to save screenshot (default: .devpilot-screenshot.png in CWD)' }
           }
@@ -1528,11 +1622,11 @@ function toolDefinitions() {
       },
       {
         name: 'mock_network_response',
-        description: 'Mocks network fetch requests matching a URL pattern with a fake JSON response. Ideal for testing UI without a backend.',
+        description: 'Answers fetch requests whose URL contains urlPattern with a fake JSON response.',
         inputSchema: { 
           type: 'object', 
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' }, 
+            tabId: TAB_PROP, 
             urlPattern: { type: 'string', description: 'String to match against the fetch URL (e.g. "/api/users")' },
             responseBody: { type: 'string', description: 'JSON string of the fake response body' },
             status: { type: 'number', description: 'HTTP status code (default: 200)' }
@@ -1543,37 +1637,37 @@ function toolDefinitions() {
       {
         name: 'clear_network_mocks',
         description: 'Clears all active network mocks.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'inject_css',
-        description: 'Injects a raw CSS string dynamically into the active browser tab without reloading. Useful for live design tweaks and testing visual fixes.',
+        description: 'Adds CSS to the page without reloading.',
         inputSchema: { 
           type: 'object', 
           properties: {
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' }, cssString: { type: 'string', description: 'Raw CSS to inject (e.g. "body { background: red; }")' } },
+            tabId: TAB_PROP, cssString: { type: 'string', description: 'Raw CSS to inject (e.g. "body { background: red; }")' } },
           required: ['cssString']
         },
       },
       {
         name: 'toggle_layout_debug_mode',
-        description: 'Toggles a red outline on all elements on the active browser tab to instantly reveal layout boundaries, margins, and overflow issues.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Toggles red outlines on all elements to show layout boundaries.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'get_web_vitals',
-        description: 'Extracts Core Web Vitals metrics (LCP, CLS, FCP) from the active browser tab. Use this to audit and optimize page load performance.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Core Web Vitals (LCP, CLS, FCP) of the page.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'run_security_audit',
-        description: 'Scans the active browser tab for basic security flaws, including insecure HTTP protocols, insecure forms, and plain-text JWTs or secrets in LocalStorage.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Basic security checks: plain HTTP, insecure forms, tokens in storage.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'run_accessibility_audit',
-        description: 'Scans the active browser tab for accessibility (a11y) issues. Checks for missing alt tags, missing aria-labels on buttons/links, and incorrect heading hierarchies.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Accessibility checks: missing alt text and labels, heading order.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'set_viewport_size',
@@ -1591,33 +1685,33 @@ function toolDefinitions() {
       {
         name: 'get_network_logs',
         description: 'Get recent network requests of the working tab (or tabId): API calls (fetch/XHR), page and frame loads, and every failed request of any type (HTTP 4xx/5xx or network error, e.g. a missing image or script). Use it to debug failed API calls and 404s; export_har has every request with headers.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'get_console_logs',
-        description: 'Get recent console logs (errors, warnings, info) from the active browser tab. Use this to see Javascript errors.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'Recent console messages and JavaScript errors of the page.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'get_storage',
-        description: 'Get the local storage and session storage data of the active browser tab. Use this to check auth tokens or saved user state.',
-        inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'Optional target Chrome tab ID (default: the working tab)' } } },
+        description: 'localStorage and sessionStorage of the page.',
+        inputSchema: { type: 'object', properties: { tabId: TAB_PROP } },
       },
       {
         name: 'execute_script',
-        description: 'Executes arbitrary JavaScript in the webpage context and returns the evaluated result. Supports async functions and promises. Ideal for inspecting React/Vue/Redux stores, window globals, or triggering custom events.',
+        description: 'Runs JavaScript in the page and returns the result (await works). Return only what you need.',
         inputSchema: {
           type: 'object',
           properties: {
-            script: { type: 'string', description: 'JavaScript code/expression to evaluate (e.g. "window.__REDUX_STORE__?.getState()" or "document.title")' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            script: { type: 'string', description: 'Expression or statements, e.g. "document.title"' },
+            tabId: TAB_PROP
           },
           required: ['script']
         },
       },
       {
         name: 'scroll_page',
-        description: 'Scrolls the page or a scrollable container. Supports directional scrolling, exact pixel amounts, and scrolling to specific elements.',
+        description: 'Scrolls the page or a container, by direction and pixels or to an element.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1626,26 +1720,26 @@ function toolDefinitions() {
             scrollToSelector: { type: 'string', description: 'Optional selector to scroll into view' },
             containerSelector: { type: 'string', description: 'Optional selector of a scrollable inner container (defaults to window)' },
             smooth: { type: 'boolean', description: 'Whether to use smooth scrolling (default: true)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'extract_structured_data',
-        description: 'Extracts structured data from HTML tables, lists, or repeated card grids into clean JSON. Ideal for scraping dashboards, financial data, and product lists. In auto mode on the whole page it also returns the page\'s schema.org JSON-LD as jsonLd; type "jsonld" returns only that.',
+        description: 'Tables, lists or card grids as JSON. On the whole page in auto mode it also returns schema.org JSON-LD (type "jsonld" returns only that).',
         inputSchema: {
           type: 'object',
           properties: {
             targetSelector: { type: 'string', description: 'CSS selector of the table, list, or container element' },
             type: { type: 'string', enum: ['auto', 'table', 'cards', 'list', 'jsonld'], description: 'Data structure type (default: auto)' },
             itemSelector: { type: 'string', description: 'Optional CSS selector for items within a card grid (e.g. ".product-card")' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         },
       },
       {
         name: 'manage_storage_and_cookies',
-        description: 'Inspects, sets, or clears browser cookies, localStorage, and sessionStorage. Ideal for switching user sessions, mocking auth JWTs, or resetting test state.',
+        description: 'Gets, sets or clears cookies, localStorage and sessionStorage.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1655,71 +1749,71 @@ function toolDefinitions() {
             value: { type: 'string', description: 'Value to set' },
             url: { type: 'string', description: 'URL for cookie operations' },
             domain: { type: 'string', description: 'Domain for cookie operations' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['type', 'operation']
         },
       },
       {
         name: 'assert_element_state',
-        description: 'QA assertion tool to verify element conditions (visibility, enabled/disabled state, text content, attribute values) with deterministic pass/fail reporting.',
+        description: 'Checks an element condition and reports pass/fail.',
         inputSchema: {
           type: 'object',
           properties: {
             selector: { type: 'string', description: 'CSS selector of the element to assert' },
             condition: { type: 'string', enum: ['is_visible', 'is_hidden', 'is_enabled', 'is_disabled', 'contains_text', 'has_value', 'has_attribute'], description: 'Assertion condition' },
             expected: { type: 'string', description: 'Expected text, value, or attribute name (required for contains_text, has_value, has_attribute)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector', 'condition']
         },
       },
       {
         name: 'record_user_flow',
-        description: 'Records user clicks, inputs, and navigations in the browser and compiles them into a ready-to-run Playwright test script.',
+        description: 'Records the user\'s clicks, typing and navigation as a Playwright test.',
         inputSchema: {
           type: 'object',
           properties: {
             action: { type: 'string', enum: ['start', 'stop', 'status'], description: 'Recording lifecycle action' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['action']
         },
       },
       {
         name: 'reload_extension',
-        description: 'Reloads the Xtra DevPilot Chrome extension background service worker and active connections. Useful when updating extension files.',
+        description: 'Reloads the XtraDevPilot extension.',
         inputSchema: { type: 'object', properties: {} }
       },
       {
         name: 'download_page_html',
-        description: 'Downloads the live, complete HTML markup of the active page or a specific feature/component and saves it directly to a local file in your workspace.',
+        description: 'Saves the page HTML (or one element\'s) to a file.',
         inputSchema: {
           type: 'object',
           properties: {
             outputPath: { type: 'string', description: 'Target file path to save the HTML (defaults to "./downloaded-page.html")' },
             selector: { type: 'string', description: 'Optional CSS selector to isolate and download only a specific feature/component subtree' },
             clean: { type: 'boolean', description: 'Optional boolean to strip noisy SVG paths, empty scripts, and comments for cleaner markup (defaults to false)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         }
       },
       {
         name: 'export_har',
-        description: 'Exports captured network requests for the active tab into a standard HAR 1.2 format file and saves it directly to disk for analysis in Chrome DevTools or API clients.',
+        description: 'Saves the captured network requests as a HAR 1.2 file.',
         inputSchema: {
           type: 'object',
           properties: {
             outputPath: { type: 'string', description: 'Target file path to save the .har file (defaults to "./network-traffic.har")' },
             clearAfterExport: { type: 'boolean', description: 'Whether to clear the captured network logs after exporting (defaults to false)' },
             redact: { type: 'string', enum: ['mask', 'off'], description: 'Auth headers and cookies are masked in the file by default ("mask"). "off" writes them raw.' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         }
       },
       {
         name: 'download_sources',
-        description: 'Scans the active page for all referenced source files (JavaScript bundles, CSS stylesheets, Source Maps, images, fonts) and downloads them into an organized local directory.',
+        description: 'Downloads the page\'s scripts, styles, source maps, images and fonts to a folder.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1731,13 +1825,13 @@ function toolDefinitions() {
             },
             selector: { type: 'string', description: 'Optional CSS selector to isolate source files referenced within a specific feature/component' },
             includeSourceMaps: { type: 'boolean', description: 'Whether to detect and download .map source map files (defaults to true)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         }
       },
       {
         name: 'reconstruct_source_tree',
-        description: 'Reconstructs original frontend project source code (TypeScript, React, Vue, Svelte, CSS) from downloaded .map SourceMap files and extracted modules.',
+        description: 'Rebuilds original source files from downloaded source maps.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1748,7 +1842,7 @@ function toolDefinitions() {
       },
       {
         name: 'trace_action_network',
-        description: 'Traces outgoing HTTP/XHR/fetch network requests and payload details triggered by a specific user UI action (click, type) on an element.',
+        description: 'Clicks or types on an element and returns the network requests it caused.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1756,14 +1850,14 @@ function toolDefinitions() {
             action: { type: 'string', enum: ['click', 'type'], description: 'Action type to perform (defaults to "click")' },
             text: { type: 'string', description: 'Text to type if action is "type"' },
             waitDurationMs: { type: 'number', description: 'Observation window in milliseconds after the action (default: 1500)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector']
         }
       },
       {
         name: 'extract_api_endpoints',
-        description: 'Scans downloaded JavaScript source files or HAR logs to discover backend API routes, HTTP methods, and generates an OpenAPI 3.0 draft specification.',
+        description: 'Finds API routes in downloaded sources or a HAR file and writes an OpenAPI 3.0 draft.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1774,12 +1868,12 @@ function toolDefinitions() {
       },
       {
         name: 'export_rea_evidence',
-        description: 'Exports live authenticated browser state (DOM snapshot, HAR requests, cookies, storage, endpoints) into the standard REA (Reverse Engineer Anything) Evidence Bundle format (io.github.morluto/rea).',
+        description: 'Saves the page state (DOM, requests, cookies, storage, endpoints; secrets masked) as an REA evidence bundle.',
         inputSchema: {
           type: 'object',
           properties: {
             outputPath: { type: 'string', description: 'File path to save the REA Evidence bundle JSON (defaults to "./xtradevpilot-rea-evidence.json"). Cookie, storage and auth-header values are masked.' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           }
         }
       },
@@ -1820,7 +1914,7 @@ function toolDefinitions() {
             selector: { type: 'string', description: 'The input or textarea to fill' },
             ref: { type: 'string', description: 'Secret reference, e.g. op://Engineering/staging-admin/password' },
             submit: { type: 'boolean', description: 'Submit the form afterwards (default false)' },
-            tabId: { type: 'number', description: 'Optional target Chrome tab ID' }
+            tabId: TAB_PROP
           },
           required: ['selector', 'ref']
         }
@@ -2438,11 +2532,7 @@ async function handleToolCallInner(request, __t0, __audit) {
           script: scriptToRun,
           tabId: args.tabId
         });
-        // A huge return value (a 10 MB string) went straight into the agent's context.
-        {
-          const txt = typeof result === 'string' ? result : JSON.stringify(result);
-          if (txt && txt.length > SCRIPT_RESULT_MAX) result = { truncated: true, totalChars: txt.length, value: txt.slice(0, SCRIPT_RESULT_MAX), note: `Result cut to ${SCRIPT_RESULT_MAX} of ${txt.length} characters. Return less (a slice, a count, specific fields).` };
-        }
+        // A huge return value is cut by capOutput like every other result.
         break;
       }
       case 'scroll_page':
@@ -2672,6 +2762,7 @@ async function handleToolCallInner(request, __t0, __audit) {
         result = o.value; addCounts(__audit.pii, o.pii); __audit.scrubbed += o.scrubbed;
       }
     }
+    result = capOutput(request.params.name, result);
     if (result && typeof result === 'object' && !Array.isArray(result)) {
       result = { ...result, durationMs };
     }

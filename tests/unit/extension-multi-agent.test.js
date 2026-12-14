@@ -697,3 +697,31 @@ test('do-not-disturb: a read on the active tab does not make it the agent workin
   await ctx.resolveTargetTab({ _agent: 'A' });            // e.g. get_storage / get_dom without a tab
   await assert.rejects(ctx.checkUserActive('CLICK_ELEMENT', { _agent: 'A' }), /NO_WORKING_TAB/);
 });
+
+// --- token savings ---
+test('list_tabs leaves out false flags and a complete status, and shortens long titles', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  env.tabs.set(901, { id: 901, url: 'https://long.example', title: 'T'.repeat(300), status: 'complete', windowId: 1, active: false });
+  const tabs = await ctx.handleAction('LIST_TABS', { _agent: 'A' });
+  const long = tabs.find((x) => x.id === 901);
+  assert.equal(long.title.length, 100);
+  for (const k of ['active', 'working', 'status', 'agentWindow', 'leasedBy']) assert.ok(!(k in long), k + ' should be left out');
+  const mine = tabs.find((x) => x.id === a.tabId);
+  assert.equal(mine.working, true); assert.equal(mine.mine, true);
+});
+
+test('the background-input note is sent once per tab and agent, inputMode every time', async () => {
+  const { ctx, env } = await load();
+  const a = await ctx.handleAction('OPEN_TAB', { url: 'https://a.example', _agent: 'A', background: true });
+  const b = await ctx.handleAction('OPEN_TAB', { url: 'https://b.example', _agent: 'A', background: true });
+  for (const t of [a, b]) env.pageStates.set(t.tabId, { v: 4, visible: false, focused: false, userIdleMs: null });
+  const orig = env.chrome.tabs.sendMessage;
+  env.chrome.tabs.sendMessage = (id, m, cb) => (m && m.action === 'CLICK_ELEMENT' ? cb({ result: { status: 'clicked' } }) : orig(id, m, cb));
+  const r1 = await ctx.handleAction('CLICK_ELEMENT', { tabId: a.tabId, _agent: 'A', selector: '#x' });
+  const r2 = await ctx.handleAction('CLICK_ELEMENT', { tabId: a.tabId, _agent: 'A', selector: '#x' });
+  const r3 = await ctx.handleAction('CLICK_ELEMENT', { tabId: b.tabId, _agent: 'A', selector: '#x' });
+  assert.equal(r1.inputMode, 'synthetic-hidden-tab'); assert.ok(r1.note);
+  assert.equal(r2.inputMode, 'synthetic-hidden-tab'); assert.ok(!('note' in r2), 'second click on the same tab has no note');
+  assert.ok(r3.note, 'another tab gets the note once');
+});
