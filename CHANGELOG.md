@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.13.0 (2026-12-15): fewer tokens, dialog and popup reports, version warnings
 
 Fewer tokens per session and per call.
 
