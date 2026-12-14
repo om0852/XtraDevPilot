@@ -29,6 +29,7 @@ export class WebSocketTransport extends BaseTransport {
     'mock_network_response': 'MOCK_NETWORK_RESPONSE',
     'clear_network_mocks': 'CLEAR_NETWORK_MOCKS',
     'inject_css': 'INJECT_CSS',
+    'handle_dialogs': 'HANDLE_DIALOGS',
     'toggle_layout_debug_mode': 'TOGGLE_LAYOUT_DEBUG',
     'get_web_vitals': 'GET_WEB_VITALS',
     'run_security_audit': 'RUN_SECURITY_AUDIT',

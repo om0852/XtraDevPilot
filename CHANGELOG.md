@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.13.0 (2026-12-15): fewer tokens, dialog and popup reports, version warnings
 
 Fewer tokens per session and per call.
 
@@ -11,6 +11,14 @@ Fewer tokens per session and per call.
 - **Every tool result is capped at about 80,000 characters** (about 20k tokens). Lists keep whole entries (the newest, for console and network logs); a long page keeps its other fields and cuts the HTML. The result says what was cut and how to ask for less, such as `rootSelector`. Set `XTRADEVPILOT_MAX_OUTPUT_CHARS` to change the cap, or `0` to turn it off. This replaces the 200,000-character cap on `execute_script` alone.
 - **`list_tabs` is leaner:** flags appear only when true, `status` only while a tab is loading, and titles are cut at 100 characters.
 - **The background-tab input note is sent once** per tab and agent; later results still carry `inputMode`.
+- With a multi-agent license, `agentId` is listed without per-tool text and explained once in the server instructions (about 8,400 tokens in all with the license).
+
+Agents no longer get stuck on dialogs, popups or mismatched versions.
+
+- **Dialogs and popups are reported.** An `alert`, `confirm` or `prompt`, a popup Chrome blocked, and a popup that opened a tab are reported on the agent's next result on that tab (`pageEvents`, or `[page: …]` after a text result). Before, a click that raised a dialog or a blocked popup simply said it succeeded.
+- **Agent tabs answer dialogs without showing them** (dismissed by default), so a native dialog can no longer block an agent's visible window. The new `handle_dialogs` tool accepts instead (confirm returns true, prompt returns `promptText`). Your own tabs still show their dialogs. Popups opened from an agent's tab count as agent tabs.
+- **Version mismatches are named.** When the extension and the bridge run different versions, or an older bridge from another app owns the port, the next tool result carries a `versionWarning` (once), `get_bridge_status` lists `warnings`, `list_browsers` marks the browser, an unknown-command error says which side to update, and the extension popup shows a warning line.
+- `open_tab` under load: re-measured after the 2.12.2 fixes, 8 tabs at once open and load in about 0.7 s, and 6 bridges at once in about 0.7 s, so no change was needed.
 
 ## 2.12.2 (2026-12-11): QA sweep fixes (agents stay out of your tab, security, input validation)
 

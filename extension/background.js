@@ -18,6 +18,8 @@ let harPendingRequests = {};
 // Commands without `_agent` (older bridges) share the legacy global sticky tab.
 const stickyByAgent = new Map();   // agentKey ('' = legacy) -> tabId
 const tabLeases = new Map();       // tabId -> { agent, at }
+const agentOpenedTabs = new Set();   // tabs agents opened (open_tab, or a popup from one); saved with the agent state
+const dialogPolicyByTab = new Map(); // tabId -> { accept, promptText } set by handle_dialogs; saved with the agent state
 const agentWindows = new Set();   // windows opened by agents (open_tab newWindow); saved with the agent state
 // Agent tabs opened with emulateVisible:true. Some sites only render when visible
 // (e.g. Google Translate's output), so these tabs are told they are visible and get
@@ -36,7 +38,9 @@ function writeAgentState() {
     chrome.storage.session.set({ [AGENT_STATE_KEY]: {
       sticky: Object.fromEntries(stickyByAgent),
       leases: Object.fromEntries([...tabLeases].map(([k, v]) => [String(k), v])),
-      windows: [...agentWindows]
+      windows: [...agentWindows],
+      agentTabs: [...agentOpenedTabs],
+      dialogPolicies: Object.fromEntries([...dialogPolicyByTab].map(([k, v]) => [String(k), v]))
     } });
   } catch (e) {}
 }
@@ -56,6 +60,8 @@ const agentStateReady = new Promise((resolve) => {
         for (const [k, v] of Object.entries(st.sticky || {})) if (!stickyByAgent.has(k)) stickyByAgent.set(k, v);
         for (const [k, v] of Object.entries(st.leases || {})) if (!tabLeases.has(Number(k))) tabLeases.set(Number(k), v);
         for (const w of st.windows || []) agentWindows.add(Number(w));
+        for (const t of st.agentTabs || []) agentOpenedTabs.add(Number(t));
+        for (const [k, v] of Object.entries(st.dialogPolicies || {})) if (!dialogPolicyByTab.has(Number(k))) dialogPolicyByTab.set(Number(k), v);
       }
       resolve();
     });
@@ -113,6 +119,81 @@ const LEASE_READ_ONLY = new Set([
 
 // Actions that must not have a default tab pinned (they treat tabId differently).
 const TAB_PIN_EXEMPT = new Set(['SET_VIEWPORT_SIZE', 'CLOSE_TAB', 'CONFIRM_REQUEST']);
+
+// ---- Dialogs and popups
+// alert/confirm/prompt, blocked popups and popups that opened a tab are kept per tab and
+// handed to the agent with its next result on that tab, so a click that "succeeded" but
+// raised a dialog or was blocked no longer looks like nothing happened.
+// The connected bridge's version (from HELLO_ACK), shown by the popup next to ours.
+let bridgeVersion = null;
+const pageEventsByTab = new Map();   // tabId -> [event]
+const PAGE_EVENTS_MAX = 20;
+const PAGE_EVENT_TTL_MS = 15000;     // older events are stale by the time an agent acts
+const PAGE_EVENT_RATE = 5;           // page-reported events per tab per second, more are dropped
+const pageEventRate = new Map();     // tabId -> { at, n }
+function isAgentTab(tab) {
+  return !!tab && (agentOpenedTabs.has(tab.id) || !!activeLease(tab.id) || agentWindows.has(tab.windowId));
+}
+// Agent tabs dismiss dialogs unless told otherwise; the user's own tabs show them.
+function dialogPolicyFor(tab) {
+  if (!tab) return null;
+  if (dialogPolicyByTab.has(tab.id)) return dialogPolicyByTab.get(tab.id);
+  return isAgentTab(tab) ? { accept: false } : null;
+}
+// The page reports dialogs and blocked popups (it can forge them, so every field is
+// checked and the text is marked as the page's); popups that opened a tab come only from
+// chrome.tabs.onCreated (source 'browser') and are the only events with a tabId.
+function pushPageEvent(tabId, ev, source = 'page') {
+  if (tabId == null || !ev || typeof ev !== 'object') return;
+  const clip = (v) => (v == null ? v : String(v).slice(0, 300));
+  const kind = source === 'browser' ? (ev.kind === 'popup' ? 'popup' : null) : (['dialog', 'popup_blocked'].includes(ev.kind) ? ev.kind : null);
+  if (!kind) return;
+  if (source === 'page') {
+    const now = Date.now(), r = pageEventRate.get(tabId);
+    if (r && now - r.at < 1000) { if (++r.n > PAGE_EVENT_RATE) return; } else pageEventRate.set(tabId, { at: now, n: 1 });
+  }
+  const HANDLED = ['auto', 'suppressed', 'answered by the user'];
+  let clean;
+  if (kind === 'dialog') {
+    const result = ev.result === undefined ? undefined : (typeof ev.result === 'boolean' || ev.result === null ? ev.result : clip(ev.result));
+    clean = { kind, type: ['alert', 'confirm', 'prompt'].includes(ev.type) ? ev.type : 'dialog', pageText: clip(ev.message), handled: HANDLED.includes(ev.handled) ? ev.handled : 'unknown', ...(result !== undefined ? { result } : {}) };
+  } else if (kind === 'popup_blocked') {
+    clean = { kind, url: clip(ev.url) };
+  } else {
+    clean = { kind, url: clip(ev.url), ...(Number.isInteger(ev.tabId) ? { tabId: ev.tabId } : {}) };
+  }
+  clean.at = Date.now();
+  const list = pageEventsByTab.get(tabId) || [];
+  list.push(clean);
+  if (list.length > PAGE_EVENTS_MAX) list.splice(0, list.length - PAGE_EVENTS_MAX);
+  pageEventsByTab.set(tabId, list);
+}
+// Commands after which the page may have raised a dialog or opened a popup.
+const PAGE_EVENT_ACTIONS = new Set(['CLICK_ELEMENT', 'CLICK_TEXT', 'TYPE_TEXT', 'PRESS_KEY', 'PRESS_KEYS', 'MOUSE_ACTION',
+  'TOUCH_ACTION', 'BATCH_EXECUTE', 'BATCH_FILL_FORM', 'SMART_SELECT_COMBOBOX', 'EXECUTE_SCRIPT', 'OPEN_TAB', 'NAVIGATE',
+  'TRACE_ACTION', 'FILL_SECRET', 'SCROLL_PAGE', 'WAIT_FOR_ELEMENT']);
+// No extra wait after these: nothing they do raises a dialog in the same instant.
+const PAGE_EVENT_NO_WAIT = new Set(['OPEN_TAB', 'NAVIGATE', 'WAIT_FOR_ELEMENT', 'SCROLL_PAGE']);
+const pageEventText = (e) => e.kind === 'dialog'
+  ? `${e.type} (page text: "${e.pageText}") ${e.handled === 'auto' ? (e.type === 'alert' ? 'closed' : (e.result === null || e.result === false ? 'dismissed' : 'accepted')) : e.handled}`
+  : e.kind === 'popup_blocked' ? `popup to ${e.url} blocked by Chrome (open it with open_tab)` : `popup opened as tab ${e.tabId} (${e.url})`;
+// Adds the tab's pending page events to a result (and clears them).
+async function withPageEvents(action, payload, result) {
+  if (!PAGE_EVENT_ACTIONS.has(action)) return result;
+  const tabId = payload.tabId != null ? Number(payload.tabId) : (result && typeof result === 'object' && result.tabId != null ? result.tabId : getSticky(agentKey(payload)));
+  if (tabId == null) return result;
+  // The page reports an event one message hop after the click that caused it.
+  if (!pageEventsByTab.has(tabId) && !PAGE_EVENT_NO_WAIT.has(action)) await sleep(25);
+  const all = pageEventsByTab.get(tabId);
+  if (!all || !all.length) return result;
+  pageEventsByTab.delete(tabId);
+  const since = Math.min(payload._t0 || Date.now(), Date.now() - PAGE_EVENT_TTL_MS);
+  const evs = all.filter((e) => e.at >= since).map(({ at, ...e }) => e);
+  if (!evs.length) return result;
+  if (result && typeof result === 'object' && !Array.isArray(result)) return { ...result, pageEvents: evs };
+  if (typeof result === 'string') return result + ' [page: ' + evs.map(pageEventText).join('; ') + ']';
+  return result;
+}
 
 // ---------------------------------------------------------------------------
 // Do not disturb (default ON, popup toggle): automation never takes the user's focus
@@ -903,6 +984,7 @@ function connectWebSocket() {
         if (Array.isArray(message.nodeLayers)) applyNodeLayers(message.nodeLayers);
         if (typeof message.auditEnabled === 'boolean') auditEnabledByBridge = message.auditEnabled;
         if (message.type === 'HELLO_ACK') {
+          if (message.serverVersion) bridgeVersion = String(message.serverVersion);
           // The bridge knows what it already has; send the rest (A.4).
           loadAuditState().then(async (st) => {
             if (typeof message.lastAckedSeq === 'number') { st.lastAcked = Math.min(message.lastAckedSeq, st.seq); await storageSet({ [AUDIT_ACK_KEY]: st.lastAcked }); }
@@ -945,6 +1027,7 @@ function connectWebSocket() {
           await enforcePolicy(action, payload); // the tab may have navigated while the user decided
         }
         let result = await handleAction(action, payload);
+        try { result = await withPageEvents(action, payload, result); } catch (e) {}
         const tabUrl = await commandTabUrl(action, payload, result);
         socket.send(JSON.stringify({ id, result, ...(tabUrl ? { meta: { tabUrl } } : {}) }));
         if (auditThis) recordExtensionAudit({ tool: cmdTool || null, action, agent: payload._agent || null, tabOrigin: tabUrl ? originOfUrl(tabUrl) : null, args: auditArgs, decision: 'allow', outcome: 'ok', errorCode: null, durationMs: Date.now() - cmdT0 });
@@ -1070,6 +1153,7 @@ async function handleAction(action, payload = {}) {
             const tab = win && win.tabs && win.tabs[0];
             if (!tab) return reject(new Error('Could not open a new window.'));
             agentWindows.add(win.id);
+            agentOpenedTabs.add(tab.id);
             saveAgentState(true);
             if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
@@ -1079,6 +1163,7 @@ async function handleAction(action, payload = {}) {
         } else if (action === 'OPEN_TAB' || payload.newTab) {
           // Do not disturb: never switch the user away from the tab they are using.
           createTab({ url, active: doNotDisturb ? false : !payload.background }).then((tab) => {
+            agentOpenedTabs.add(tab.id); saveAgentState();
             if (!tab.active && payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
@@ -1095,6 +1180,7 @@ async function handleAction(action, payload = {}) {
           // working tab yet, open a new background tab instead of taking the user's.
           const stickyId = getSticky(agent);
           const openInstead = () => createTab({ url, active: false }).then((tab) => {
+            agentOpenedTabs.add(tab.id); saveAgentState();
             if (payload.emulateVisible === true) { visibleEmulationTabs.add(tab.id); applyVisibleEmulation(tab.id); }
             setStickyTab(tab.id, agent);
             leaseTab(tab.id, agent);
@@ -1109,6 +1195,14 @@ async function handleAction(action, payload = {}) {
           }).catch(reject);
         }
       }));
+    }
+    case 'HANDLE_DIALOGS': {
+      const tab = await resolveTargetTab(payload);
+      const policy = { accept: payload.accept === true, ...(payload.promptText != null ? { promptText: String(payload.promptText).slice(0, 2000) } : {}) };
+      dialogPolicyByTab.set(tab.id, policy);
+      saveAgentState(true);
+      try { await askContentScript('SET_DIALOG_POLICY', { tabId: tab.id, policy }); } catch (e) { /* applied when the page next loads */ }
+      return { tabId: tab.id, dialogs: policy.accept ? 'accept' : 'dismiss', ...(policy.promptText != null ? { promptText: policy.promptText } : {}) };
     }
     case 'GET_TAB_INFO':
       return new Promise((resolve, reject) => {
@@ -3294,6 +3388,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     setStopped('user'); // the in-page Stop badge; also aborts an in-flight trusted drag
     return false;
   }
+  if (message && message.type === 'PAGE_EVENT' && sender && sender.tab && sender.frameId === 0) {
+    pushPageEvent(sender.tab.id, message.event);
+    return false;
+  }
+  if (message && message.type === 'GET_DIALOG_POLICY' && sender && sender.tab) {
+    sendResponse({ policy: dialogPolicyFor(sender.tab) });
+    return false;
+  }
   if (message && message.type === 'XDP_STOP') {
     setStopped('user');
     sendResponse({ stopped: true });
@@ -3323,7 +3425,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message && message.type === 'XDP_GET_STATE') {
-    Promise.all([stopReady, dndReady, policyReady]).then(() => sendResponse({ ...stopState, stopReason: stopState.reason, doNotDisturb, userScripts: userScriptsReady(),
+    Promise.all([stopReady, dndReady, policyReady]).then(() => sendResponse({ ...stopState, stopReason: stopState.reason, doNotDisturb, userScripts: userScriptsReady(), bridgeVersion,
       agentCanResume: agentCanResume(), policy: { managed: !!managedState.layer, layers: Math.max(0, policyLayers.length - 1), error: managedState.ok ? null : managedState.error } }));
     return true;
   }
@@ -3400,8 +3502,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+// A tab a page opened (window.open, target=_blank) is reported to the agent on the opener
+// tab; a popup from an agent's tab is an agent tab too (its dialogs are answered).
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!tab || tab.openerTabId == null) return;
+  if (!agentOpenedTabs.has(tab.openerTabId) && !activeLease(tab.openerTabId)) return; // the user's own tabs: not ours to report
+  pushPageEvent(tab.openerTabId, { kind: 'popup', tabId: tab.id, url: tab.pendingUrl || tab.url || '' }, 'browser');
+  agentOpenedTabs.add(tab.id);
+  saveAgentState();
+});
+
 // Clean up logs when a tab is closed
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const hadState = agentOpenedTabs.delete(tabId) | dialogPolicyByTab.delete(tabId);
+  pageEventsByTab.delete(tabId);
+  pageEventRate.delete(tabId);
+  if (hadState) saveAgentState();
   delete networkLogsByTab[tabId];
   delete consoleLogsByTab[tabId];
   delete harDataByTab[tabId];

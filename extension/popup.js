@@ -167,9 +167,28 @@ function renderUserScripts(state) {
   });
 }
 
+// The bridge and this extension should run the same version.
+function renderVersion(state) {
+  const el = $('versionWarn');
+  if (!el) return;
+  let mine = '';
+  try { mine = chrome.runtime.getManifest().version; } catch (e) {}
+  const theirs = state && state.bridgeVersion;
+  const num = (v) => (/^(\d+)\.(\d+)\.(\d+)/.exec(String(v || '')) || []).slice(1).map(Number);
+  const a = num(mine), b = num(theirs);
+  let cmp = 0;
+  if (a.length && b.length) for (let i = 0; i < 3 && !cmp; i++) cmp = a[i] === b[i] ? 0 : (a[i] < b[i] ? -1 : 1);
+  if (!cmp) { el.classList.add('hidden'); el.textContent = ''; return; }
+  el.textContent = cmp < 0
+    ? `The bridge is ${theirs}, this extension is ${mine}. Reload or update the extension.`
+    : `This extension is ${mine}, the bridge is ${theirs}. Update the bridge (npm install -g xtradevpilot@latest) and restart your AI app.`;
+  el.classList.remove('hidden');
+}
+
 function refreshState() {
   chrome.runtime.sendMessage({ type: 'XDP_GET_STATE' }, (state) => {
     if (chrome.runtime.lastError) state = null;
+    renderVersion(state);
     renderStop(state);
     renderPolicy(state && state.policy);
     renderDnd(state);

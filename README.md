@@ -3,12 +3,12 @@
 > **The Local-First AI Browser Bridge for Developers & AI Agents (v2.0)**  
 > Seamlessly connect Google Antigravity, Claude Desktop, Cursor, and autonomous AI agents directly to your real, authenticated Google Chrome browser via the Model Context Protocol (MCP).
 
-[![Version](https://img.shields.io/badge/version-2.12.2-blue.svg)](https://github.com/om0852/XtraDevPilot)
+[![Version](https://img.shields.io/badge/version-2.13.0-blue.svg)](https://github.com/om0852/XtraDevPilot)
 [![npm version](https://img.shields.io/npm/v/xtradevpilot.svg?color=cb3837&label=npm%20xtradevpilot)](https://www.npmjs.com/package/xtradevpilot)
 [![npm mcp version](https://img.shields.io/npm/v/xtradevpilot-mcp.svg?color=818cf8&label=npm%20xtradevpilot-mcp)](https://www.npmjs.com/package/xtradevpilot-mcp)
 [![MCP Protocol](https://img.shields.io/badge/MCP-1.0.0-818cf8.svg)](https://modelcontextprotocol.io/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome_Extension-Manifest_V3-34d399.svg)](https://developer.chrome.com/docs/extensions/)
-[![MCP Tools](https://img.shields.io/badge/MCP_Tools-60-brightgreen.svg)](#-master-tools-catalog-60-mcp-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP_Tools-61-brightgreen.svg)](#-master-tools-catalog-61-mcp-tools)
 [![Local First](https://img.shields.io/badge/Architecture-Local--First_ws%3A%2F%2F127.0.0.1%3A42819-orange.svg)](#%EF%B8%8F-system-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -18,7 +18,7 @@
 
 Traditional headless automation tools (Puppeteer, Selenium, raw Playwright) fail when dealing with modern authentication, Cloudflare bot challenges, CAPTCHAs, SSO sessions, and complex React/Vue state.
 
-**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 60 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
+**Xtra DevPilot** operates inside your **real Google Chrome browser** where your logins, cookies, credentials, and extensions already live. With a local sub-12ms WebSocket bridge (`ws://127.0.0.1:42819`) and 61 purpose-built MCP tools, it empowers developers and AI agents to inspect, automate, debug, and scrape any web application with zero bot detection.
 
 ---
 
@@ -68,9 +68,9 @@ flowchart TD
 
 ---
 
-## 🧰 Master Tools Catalog (60 MCP Tools)
+## 🧰 Master Tools Catalog (61 MCP Tools)
 
-The main tools by area (all 60 are listed by your MCP client):
+The main tools by area (all 61 are listed by your MCP client):
 
 ### 1. 🗂️ Tabs & Window Management
 | Tool Name | Description | Key Arguments |
@@ -90,6 +90,7 @@ The main tools by area (all 60 are listed by your MCP client):
 | `get_dom_snapshot` | Returns full raw outerHTML DOM tree for structural analysis. | `tabId` |
 | `get_clean_dom_snapshot` | Returns LLM-optimized structural DOM (strips SVG paths, scripts, styles, saving up to 94% tokens). | `rootSelector`, `tabId` |
 | `highlight_element` | Visually pulses a neon border around the target element on screen and scrolls it into view. | `selector` *(required)*, `tabId` |
+| `handle_dialogs` | Sets how alert / confirm / prompt dialogs on a tab are answered (agent tabs dismiss them by default). Every dialog and popup is reported in `pageEvents` of the next result. | `accept` *(required)*, `promptText`, `tabId` |
 | `wait_for_user_click` | Enters visual "Pencil Mode", pausing until the user clicks an element in Chrome, returning computed CSS and HTML. | _None_ |
 | `capture_screenshot` | Captures a visible screenshot of the active browser tab and saves it as a local PNG artifact. | `tabId` |
 
@@ -240,7 +241,7 @@ After a fill, the field reads back as dots, scripts are disabled on that page un
 | | Community | Team | Enterprise |
 |---|---|---|---|
 | Price | free (MIT) | $10 per user / month, or $100 per year | $30 per user / month, or $300 per year (5 seats minimum) |
-| 60 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
+| 61 MCP tools, CLI, SDK, multi-tab and multi-browser control | ✓ | ✓ | ✓ |
 | Admin policy, audit log, confirmations, Stop, Do not disturb | ✓ | ✓ | ✓ |
 | Multi-agent mode (parallel subagents, tab leases) | - | ✓ | ✓ |
 | `audit export` (CSV / JSONL with manifest), `policy apply` | - | ✓ | ✓ |
@@ -572,7 +573,7 @@ xtradevpilot/
 │   ├── popup.js               # Cockpit action handlers
 │   └── icons/                 # Brand assets
 ├── mcp-server/                # MCP Server Bridge (Node.js)
-│   ├── index.js               # the 60 MCP tool handlers
+│   ├── index.js               # the 61 MCP tool handlers
 │   └── package.json           # Dual bin aliases: xtradevpilot-mcp, xtra-devpilot
 ├── sdk/                       # TypeScript / Node.js Automation SDK
 │   ├── src/                   # Typed client implementation

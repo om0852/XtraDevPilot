@@ -578,6 +578,8 @@ function probeBridge(port, timeoutMs = 1500) {
       let msg; try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
       if (msg.type === 'AUTH_RESULT') {
         clearTimeout(timer);
+        // A primary from before 2.8 sends no version at all: that is the stale case to name.
+        if (msg.ok) primaryServerVersion = msg.serverVersion ? String(msg.serverVersion) : 'older than 2.8';
         if (msg.ok && msg.policy && Array.isArray(msg.policy.layers)) { applyRemoteManaged(msg.policy.layers); notePrimaryLayers(msg.policy.layers); }
         if (msg.ok) finish(sock);
         else { try { sock.close(); } catch (e) {} finish(null); }
@@ -755,6 +757,38 @@ function policyReport() {
   };
 }
 
+// ---- Version mismatch
+// After an update one side often still runs the old code: the extension was not
+// reloaded, or another app still runs an old bridge that owns the port. Commands then
+// fail in confusing ways, so say it plainly.
+let primaryServerVersion = null; // client mode: the version of the bridge that owns the port
+const parseVer = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || '')); return m ? [+m[1], +m[2], +m[3]] : null; };
+function cmpVer(a, b) { const x = parseVer(a), y = parseVer(b); if (!x || !y) return 0; for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1; return 0; }
+function extVersionWarning(extVersion, browserId) {
+  const c = cmpVer(extVersion, PKG_VERSION);
+  if (!c) return null;
+  return c < 0
+    ? `Browser ${browserId} runs extension ${extVersion}, older than this bridge (${PKG_VERSION}). Reload the extension in chrome://extensions (or update it), or new features will fail.`
+    : `Browser ${browserId} runs extension ${extVersion}, newer than this bridge (${PKG_VERSION}). Update the bridge (npm install -g xtradevpilot@latest) and restart your AI app.`;
+}
+function versionWarnings() {
+  const out = [];
+  if (clientModeSocket && primaryServerVersion) {
+    const c = parseVer(primaryServerVersion) ? cmpVer(primaryServerVersion, PKG_VERSION) : -1;
+    if (c < 0) out.push(`The bridge that owns the browser connection (port ${WSS_PORT}) is ${primaryServerVersion}, older than this one (${PKG_VERSION}); it was started by another app or an older session. Quit and restart that app so it runs the new version.`);
+    else if (c > 0) out.push(`This bridge (${PKG_VERSION}) is older than the one that owns the browser connection (${primaryServerVersion}). Update it (npm install -g xtradevpilot@latest) and restart your AI app.`);
+  }
+  if (!clientModeSocket) for (const s of browserSessions.values()) { if (s.ws.readyState === 1) { const w = extVersionWarning(s.extVersion, s.id); if (w) out.push(w); } }
+  return out;
+}
+// Each warning is attached once per bridge run, to the next tool result.
+const versionWarningsShown = new Set();
+function newVersionWarnings() {
+  const fresh = versionWarnings().filter((w) => !versionWarningsShown.has(w));
+  for (const w of fresh) versionWarningsShown.add(w);
+  return fresh;
+}
+
 async function bridgeStatus() {
   const lic = licenseStatus();
   const browsers = await Promise.all([...browserSessions.values()].filter((s) => s.ws.readyState === 1).map(async (s) => {
@@ -763,10 +797,13 @@ async function bridgeStatus() {
       const st = await Promise.race([askExtension('GET_AUTOMATION_STATE', { browserId: s.id }), new Promise((r) => setTimeout(() => r(null), 1500))]);
       if (st && typeof st.stopped === 'boolean') stopped = st.stopped;
     } catch (e) {}
-    return { browserId: s.id, extensionId: (s.meta && s.meta.extensionId) || null, extVersion: s.extVersion, protocol: s.protocol, stopped, policyHash: policy.policyHashFor(s.sessionId) };
+    const vw = extVersionWarning(s.extVersion, s.id);
+    return { browserId: s.id, extensionId: (s.meta && s.meta.extensionId) || null, extVersion: s.extVersion, protocol: s.protocol, stopped, policyHash: policy.policyHashFor(s.sessionId), ...(vw ? { versionWarning: vw } : {}) };
   }));
+  const warnings = versionWarnings();
   return {
     serverVersion: PKG_VERSION,
+    ...(warnings.length ? { warnings } : {}),
     protocol: PROTOCOL_VERSION,
     edition: editionOf(lic),
     licenseExpiresAt: lic && lic.expiresAt ? lic.expiresAt : null,
@@ -897,6 +934,7 @@ async function listBrowsers() {
       lastSeen: new Date(session.lastSeen).toISOString(),
       extensionId: session.meta?.extensionId,
       extVersion: session.extVersion || undefined,
+      ...(extVersionWarning(session.extVersion, id) ? { versionWarning: extVersionWarning(session.extVersion, id) } : {}),
       protocol: session.protocol || 1,
       meta: session.meta || {}
     };
@@ -1215,7 +1253,9 @@ const server = new Server(
       'With Do not disturb on (the default) you cannot act in the tab the user is using unless you pass its tabId.',
       'Read pages cheaply with get_ax_tree or get_clean_dom_snapshot (rootSelector for one part); get_dom_snapshot is large.',
       'Selectors: CSS, or text=Label / text*=part; iframe#id >>> inner for same-origin iframes; append " >> nth=N" for the Nth match; open shadow roots are searched.',
-      'Close the tabs you opened when you are done. Errors carry a code and a hint.'
+      'Close the tabs you opened when you are done. Errors carry a code and a hint.',
+      // Only with a multi-agent license, when agentId is listed (with no text of its own).
+      ...(multiAgentEnabled() ? ['Parallel agents sharing this server: each passes its own agentId on every call, to get its own working tab and tab leases.'] : [])
     ].join(' '),
   }
 );
@@ -1224,7 +1264,8 @@ const server = new Server(
 // connection pass different agentIds to get separate working tabs and tab leases.
 // It is only listed when the license enables multi-agent mode: without it the id is
 // ignored, and listing it on every tool cost each session ~1,800 tokens.
-const AGENT_PROP = { type: 'string', description: 'Your agent id; parallel agents use different ids.' };
+// Explained once in the server instructions.
+const AGENT_PROP = { type: 'string' };
 
 function withAgentId(tools) {
   if (!multiAgentEnabled()) return tools;
@@ -1590,6 +1631,19 @@ function toolDefinitions() {
           },
           required: ['filePaths']
         },
+      },
+      {
+        name: 'handle_dialogs',
+        description: 'How alert/confirm/prompt dialogs on a tab are answered from now on. Agent tabs dismiss them by default; every dialog and popup is reported in pageEvents of the next result.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            accept: { type: 'boolean', description: 'true accepts (confirm returns true, prompt returns promptText), false dismisses' },
+            promptText: { type: 'string', description: 'Answer for prompt() when accepting' },
+            tabId: TAB_PROP
+          },
+          required: ['accept']
+        }
       },
       {
         name: 'highlight_element',
@@ -1977,6 +2031,12 @@ const CODE_HINTS = {
 
 function classifyError(message) {
   const m = String(message || '');
+  // An unknown command from an outdated extension or bridge: name the versions.
+  // (The bracketed [UNKNOWN_ACTION] errors are policy refusals and keep their own hint.)
+  if (/^Unknown action/i.test(m)) {
+    const vw = versionWarnings();
+    if (vw.length) return { code: 'OUTDATED_EXTENSION', hint: vw.join(' ') };
+  }
   // Errors that already carry a code ("[CODE] message") keep it.
   const pre = /^\[([A-Z_]+)\]/.exec(m);
   // A generic [TOOL_ERROR] from another (older) bridge is classified again from its text.
@@ -2131,6 +2191,11 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       case 'get_bridge_status':
         result = clientModeSocket ? await askExtension('GET_BRIDGE_STATUS', {}) : await bridgeStatus();
+        if (clientModeSocket && result && typeof result === 'object') {
+          // The primary only knows its own versions; add this bridge's view.
+          const own = versionWarnings();
+          result = { ...result, clientBridgeVersion: PKG_VERSION, ...(own.length ? { warnings: [...(result.warnings || []), ...own] } : {}) };
+        }
         break;
       case 'list_browsers': {
         result = await listBrowsers();
@@ -2167,6 +2232,9 @@ async function handleToolCallInner(request, __t0, __audit) {
         break;
       case 'batch_execute':
         result = await askExtension('BATCH_EXECUTE', { actions: args.actions, stopOnError: args.stopOnError, tabId: args.tabId });
+        break;
+      case 'handle_dialogs':
+        result = await askExtension('HANDLE_DIALOGS', { accept: args.accept, promptText: args.promptText, tabId: args.tabId });
         break;
       case 'highlight_element':
         result = await askExtension('HIGHLIGHT_ELEMENT', { 
@@ -2765,6 +2833,13 @@ async function handleToolCallInner(request, __t0, __audit) {
     result = capOutput(request.params.name, result);
     if (result && typeof result === 'object' && !Array.isArray(result)) {
       result = { ...result, durationMs };
+    }
+    {
+      const vw = newVersionWarnings();
+      if (vw.length) {
+        if (result && typeof result === 'object' && !Array.isArray(result)) result = { ...result, versionWarning: vw.join(' ') };
+        else if (typeof result === 'string') result = result + ' [version: ' + vw.join(' ') + ']';
+      }
     }
     return {
       // Compact JSON: indentation only costs the model tokens (XTRADEVPILOT_PRETTY=1 restores it).

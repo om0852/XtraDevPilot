@@ -69,6 +69,50 @@
     // and forge it); background.js runs it with chrome.scripting in the MAIN world.
   });
 
+  // Dialogs and popups. Each one is reported to the agent on its next result. On agent
+  // tabs the extension sets a policy that answers dialogs without showing them: a native
+  // dialog in a visible tab blocks the page until someone clicks it.
+  let dialogPolicy = null; // { accept, promptText } or null = show the native dialog
+  const nativeAlert = window.alert, nativeConfirm = window.confirm, nativePrompt = window.prompt, nativeOpen = window.open;
+  const clip = (s) => { try { return String(s == null ? '' : s).slice(0, 300); } catch (e) { return ''; } };
+  const pageEvent = (ev) => { try { window.postMessage({ type: 'DEVPILOT_PAGE_EVENT', event: ev }, '*'); } catch (e) { } };
+  // A native dialog that returns at once was never shown: Chrome drops dialogs from
+  // background tabs (confirm answers false, prompt null).
+  const how = (t0) => (Date.now() - t0 < 25 ? 'suppressed' : 'answered by the user');
+  window.alert = function (message) {
+    if (dialogPolicy) { pageEvent({ kind: 'dialog', type: 'alert', message: clip(message), handled: 'auto' }); return undefined; }
+    const t0 = Date.now(); const r = nativeAlert.apply(window, arguments);
+    pageEvent({ kind: 'dialog', type: 'alert', message: clip(message), handled: how(t0) });
+    return r;
+  };
+  window.confirm = function (message) {
+    if (dialogPolicy) { const r = !!dialogPolicy.accept; pageEvent({ kind: 'dialog', type: 'confirm', message: clip(message), handled: 'auto', result: r }); return r; }
+    const t0 = Date.now(); const r = nativeConfirm.apply(window, arguments);
+    pageEvent({ kind: 'dialog', type: 'confirm', message: clip(message), handled: how(t0), result: r });
+    return r;
+  };
+  window.prompt = function (message, defaultValue) {
+    if (dialogPolicy) {
+      const r = dialogPolicy.accept ? String(dialogPolicy.promptText != null ? dialogPolicy.promptText : (defaultValue != null ? defaultValue : '')) : null;
+      pageEvent({ kind: 'dialog', type: 'prompt', message: clip(message), handled: 'auto', result: r == null ? null : clip(r) });
+      return r;
+    }
+    const t0 = Date.now(); const r = nativePrompt.apply(window, arguments);
+    pageEvent({ kind: 'dialog', type: 'prompt', message: clip(message), handled: how(t0), result: r == null ? null : clip(r) });
+    return r;
+  };
+  window.open = function (...args) {
+    const w = nativeOpen.apply(this === undefined ? window : this, args);
+    // Opened popups are reported by the extension with their tab id; blocked ones only here.
+    if (!w) pageEvent({ kind: 'popup_blocked', url: clip(args[0]) });
+    return w;
+  };
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.type !== 'DEVPILOT_DIALOG_POLICY') return;
+    const p = event.data.policy;
+    dialogPolicy = p && typeof p === 'object' ? { accept: !!p.accept, promptText: p.promptText != null ? String(p.promptText) : null } : null;
+  });
+
   window.addEventListener('error', function (event) {
     sendLog('error', ['Uncaught Error:', event.message, 'at', event.filename + ':' + event.lineno]);
   });
